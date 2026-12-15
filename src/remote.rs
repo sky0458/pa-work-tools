@@ -266,6 +266,8 @@ pub mod native {
     }
 
     pub fn activate(which: &str) -> Result<()> {
+        use std::sync::atomic::{AtomicIsize, Ordering};
+        static LAST: AtomicIsize = AtomicIsize::new(0);
         let list = sessions()?;
         ensure!(!list.is_empty(), "当前没有可切换的 MSTSC 窗口");
         if which == "host" {
@@ -277,7 +279,14 @@ pub mod native {
             return Ok(());
         }
         let current = unsafe { GetForegroundWindow() }.0 as isize;
-        let at = list.iter().position(|w| w.hwnd == current);
+        // The floating picker and the main window temporarily take foreground focus.
+        let at = list
+            .iter()
+            .position(|w| w.hwnd == current)
+            .or_else(|| {
+                list.iter()
+                    .position(|w| w.hwnd == LAST.load(Ordering::Relaxed))
+            });
         let n = list.len();
         let target = match which {
             "next" => &list[at.map_or(0, |i| (i + 1) % n)],
@@ -305,6 +314,7 @@ pub mod native {
                 bail!("Windows 未允许切换到前台，请点选任务栏")
             }
         }
+        LAST.store(target.hwnd, Ordering::Relaxed);
         Ok(())
     }
 }

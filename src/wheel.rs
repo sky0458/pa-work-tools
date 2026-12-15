@@ -66,13 +66,21 @@ pub struct Wheel {
     state: Arc<Mutex<State>>,
 }
 impl Wheel {
+    pub fn activate(&self) {
+        let _ = self.tx.send(Command::Activate);
+    }
     pub fn start(root: &Path) -> Result<Self> {
+        let wheel = Self::prepare(root)?;
+        wheel.activate();
+        Ok(wheel)
+    }
+    pub fn prepare(root: &Path) -> Result<Self> {
         let instance = Instance::acquire()
             .map_err(|e| anyhow!(e))?
             .context("Logi+ 正在使用接收器，请先退出原工具再重试")?;
         std::fs::create_dir_all(root)?;
         let mut worker =
-            Worker::start(root.join("logi.toml"), false, false).map_err(|e| anyhow!(e))?;
+            Worker::prepare(root.join("logi.toml"), false, false).map_err(|e| anyhow!(e))?;
         let tx = worker.tx.clone();
         let state = Arc::new(Mutex::new(State::default()));
         let shared = state.clone();

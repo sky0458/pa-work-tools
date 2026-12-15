@@ -19,6 +19,8 @@ use std::{
 };
 
 pub enum Command {
+    /// Do not open a physical device until the host settings transaction commits.
+    Activate,
     Scan,
     Capture(Candidate),
     Recapture,
@@ -51,13 +53,17 @@ pub struct Worker {
     join: Option<JoinHandle<()>>,
 }
 impl Worker {
-    pub fn start(path: PathBuf, console: bool, override_dry: bool) -> Result<Self> {
+    pub fn prepare(path: PathBuf, console: bool, override_dry: bool) -> Result<Self> {
         let (tx, commands) = mpsc::channel();
         let (events, rx) = mpsc::channel();
         let signal = Arc::new(Signal::new(tx.clone()));
         let join = thread::Builder::new()
             .name("logi-hid-worker".into())
-            .spawn(move || run(path, console, override_dry, commands, events, signal))
+            .spawn(move || {
+                if matches!(commands.recv(), Ok(Command::Activate)) {
+                    run(path, console, override_dry, commands, events, signal)
+                }
+            })
             .map_err(|e| e.to_string())?;
         Ok(Self {
             tx,
@@ -565,6 +571,7 @@ fn run(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let result = match command {
+            Command::Activate => continue,
             Command::Stop => break,
             Command::DeviceChanged => {
                 if let Some(t) = r.signal.take() {
@@ -619,4 +626,15 @@ fn run(
     }
     r.log("INFO", "Logi+ stopped");
     r.emit(Event::Stopped);
+}
+
+#[cfg(test)]
+mod activation_tests {
+    use super::*;
+    #[test]
+    fn cancelled_preparation_never_runs_the_device_loop() {
+        let mut worker = Worker::prepare(PathBuf::new(), false, true).unwrap();
+        worker.stop();
+        assert!(worker.rx.try_recv().is_err());
+    }
 }

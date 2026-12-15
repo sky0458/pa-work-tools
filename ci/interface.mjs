@@ -21,6 +21,7 @@ function install(windows) {
     event:{listen:async(k,cb)=>{listeners[k]=cb;}},
     core:{invoke:async(cmd,{op,data})=>{
       window.bridge.events.push({cmd,op,data});
+      if(cmd==='choose'&&op==='catalog')return [{name:'Demo',target:'https://example.invalid/demo'}];
       if(cmd!=='request') throw Error('Unexpected file request');
       if(op==='save'){
         if(state.revision!==data.revision) throw Error('Stale write');
@@ -32,7 +33,7 @@ function install(windows) {
         for(const i of data.prefs.library.items)state.keys[i.id]=['gongju','gj'];
       }
       if(op==='save'||op==='state')return JSON.parse(JSON.stringify(state));
-      if(op==='id')return '3b0b5625-9952-43e8-a30c-7be6f6856263';
+      if(op==='id')return '3b0b5625-9952-43e8-a30c-7be6f685626'+state.prefs.library.items.length;
       if(op==='launch')return null;
       if(op==='monitor')return {revision:state.revision,power:'已启动',sessions:[{pid:7,hwnd:123,title:'Local demo'}],
         wheel:{config:null,devices:['Test HID++'],generation:1,summary:{},message:'模拟设备'}};
@@ -56,6 +57,7 @@ for(const [name, engine, windows] of [['chromium',chromium,true],['webkit',webki
     const action=key=>page.locator('[data-do="'+key+'"]').first().click();
     await page.locator('.deck .card').first().waitFor();
     assert.equal(await page.locator('.deck .card').count(),4);
+    assert.equal(await page.locator('#status-wheel').innerText(),windows?'未启用':'仅 Windows');
     await page.screenshot({path:'captures/'+name+'-flat.png'});
     const module=(k,field)=>page.locator('[data-module="'+k+'"][data-field="'+field+'"]');
     await module('power','enabled').click();
@@ -65,15 +67,26 @@ for(const [name, engine, windows] of [['chromium',chromium,true],['webkit',webki
     await module('power','enabled').click();
     assert.equal(await page.evaluate(()=>bridge.state.login),false);
     await go('launcher');
+    assert.equal(await page.locator('#query').evaluate(el=>document.activeElement===el),true);
+    await action('catalog');
+    await page.locator('[name="ids"]').first().check();
+    await page.locator('#submit').click();
+    await page.locator('.tile').waitFor();
     await action('add');
     await page.locator('[name="name"]').fill('工具 <img src=x>');
     await page.locator('#target').fill('https://example.invalid/');
     await page.locator('#submit').click();
-    await page.locator('.tile').waitFor();
+    await page.locator('.tile').nth(1).waitFor();
     assert.equal(await page.locator('.tile img').count(),0);
     await page.locator('#query').fill('gj');
     await page.locator('#query').press('Enter');
     await page.waitForFunction(()=>bridge.events.some(e=>e.op==='launch'));
+    await page.locator('#query').fill('');
+    await action('library');
+    await action('organize');
+    await action('select-all');
+    assert.equal(await page.locator('[name="ids"]:checked').count(),2);
+    await page.locator('#cancel').click();
     await action('lock');
     assert.equal(await page.locator('[data-do="add"]').isDisabled(),true);
     await go('settings');

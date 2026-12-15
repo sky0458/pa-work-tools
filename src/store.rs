@@ -134,7 +134,9 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     file.as_file().sync_all()?;
     file.persist(path)?;
     #[cfg(unix)]
-    fs::File::open(dir)?.sync_all()?;
+    // Once persist succeeded the new state is authoritative. A filesystem that
+    // does not support directory fsync must not trigger an inconsistent OS rollback.
+    let _ = fs::File::open(dir).and_then(|directory| directory.sync_all());
     Ok(())
 }
 

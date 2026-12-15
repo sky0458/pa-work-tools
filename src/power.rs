@@ -126,21 +126,32 @@ impl Drop for Assertion {
 }
 
 pub struct Power {
-    pub plan: Plan,
     pub status: Arc<Mutex<String>>,
-    stop: mpsc::Sender<()>,
+    stop: mpsc::Sender<bool>,
     join: Option<thread::JoinHandle<()>>,
 }
 impl Power {
+    pub fn activate(&self) {
+        let _ = self.stop.send(true);
+    }
     pub fn start(plan: Plan) -> Result<Self> {
+        let power = Self::prepare(plan)?;
+        power.activate();
+        Ok(power)
+    }
+    pub fn prepare(plan: Plan) -> Result<Self> {
         plan.validate()?;
         let (stop, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new("正在启动".to_owned()));
         let out = status.clone();
-        let spec = plan.clone();
+        let spec = plan;
         let join = thread::Builder::new()
             .name("desk-power".into())
             .spawn(move || {
+                // A cancelled settings transaction must never assert system power.
+                if !matches!(rx.recv(), Ok(true)) {
+                    return;
+                }
                 let mut assertion: Option<Assertion> = None;
                 loop {
                     let now = Local::now();
@@ -170,7 +181,6 @@ impl Power {
                 }
             })?;
         Ok(Self {
-            plan,
             status,
             stop,
             join: Some(join),
@@ -179,7 +189,7 @@ impl Power {
 }
 impl Drop for Power {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        let _ = self.stop.send(false);
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
@@ -202,6 +212,14 @@ mod tests {
             );
         }
         assert!(Plan::default().scheduled(100));
+    }
+    #[test]
+    fn cancelled_transaction_never_asserts_power() {
+        let p = Power::prepare(Plan::default()).unwrap();
+        let status = p.status.clone();
+        let initial = status.lock().unwrap().clone();
+        drop(p);
+        assert_eq!(*status.lock().unwrap(), initial);
     }
     #[test]
     fn rejects_ambiguous_or_invalid_times() {

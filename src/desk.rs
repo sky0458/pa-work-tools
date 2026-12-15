@@ -3,10 +3,12 @@ use crate::{
     shortcuts::{self, Bindings},
     store::{self, Settings},
 };
-use anyhow::{anyhow, bail, ensure, Context, Result};
+#[cfg(windows)]
+use anyhow::Context;
+use anyhow::{bail, ensure, Result};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Mutex};
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
@@ -177,14 +179,14 @@ impl Desk {
         #[cfg(windows)]
         let wheel = if start_wheel && s.wheel.is_none() {
             // Acquire the legacy mutex before committing a new activation.
-            Some(crate::wheel::Wheel::start(&self.root)?)
+            Some(crate::wheel::Wheel::prepare(&self.root)?)
         } else {
             None
         };
         #[cfg(not(windows))]
         let _ = start_wheel;
         let power = if start_power {
-            Some(Power::start(next.plan.clone())?)
+            Some(Power::prepare(next.plan.clone())?)
         } else {
             None
         };
@@ -207,6 +209,14 @@ impl Desk {
             |enable| set_login(app, enable),
             || next.save(&self.root),
         )?;
+        // Activation is gated on the successful OS + persistence transaction.
+        if let Some(p) = &power {
+            p.activate();
+        }
+        #[cfg(windows)]
+        if let Some(w) = &wheel {
+            w.activate();
+        }
         s.bound = keys;
         if !next.active("power", s.login_only) {
             s.power = None;
@@ -227,29 +237,41 @@ impl Desk {
     pub fn restore(&self, app: &AppHandle, revision: u64) -> Result<()> {
         let prior = self.root.join("previous.json");
         let target = self.root.join("settings.json");
-        let mut prev: Settings = serde_json::from_slice(&store::read(&prior)?)?;
-        prev.validate()?;
-        let (blocked, current) = {
+        let (blocked, locked) = {
             let s = self.locked();
-            (s.blocked, s.prefs.clone())
+            ensure!(s.revision == revision, "配置已变更，重新打开设置后再试");
+            (s.blocked, s.prefs.library.locked)
         };
-        if blocked {
-            // Restore a safe copy without re-enabling background tasks after corruption.
-            for module in prev.modules.values_mut() {
-                module.login = false;
-                module.enabled = false;
-            }
-            prev.keys.clear();
-            std::fs::rename(
-                &target,
-                self.root
-                    .join(format!("invalid-{}.json", uuid::Uuid::new_v4())),
-            )?;
-            self.locked().blocked = false;
+        let mut prev = if prior.try_exists()? {
+            serde_json::from_slice::<Settings>(&store::read(&prior)?)?
         } else {
-            ensure!(!current.library.locked, "请先解锁启动台");
+            ensure!(blocked, "没有可还原的配置");
+            Settings::default()
+        };
+        prev.validate()?;
+        if !blocked {
+            ensure!(!locked, "请先解锁启动台");
+            return self.save(app, prev, revision, true);
         }
-        self.save(app, prev, revision, true)
+        // A damaged file is quarantined, never overwritten or uploaded.
+        for module in prev.modules.values_mut() {
+            module.login = false;
+            module.enabled = false;
+        }
+        prev.keys.clear();
+        let kept = self
+            .root
+            .join(format!("invalid-{}.json", uuid::Uuid::new_v4()));
+        std::fs::rename(&target, &kept)?;
+        self.locked().blocked = false;
+        if let Err(e) = self.save(app, prev, revision, true) {
+            self.locked().blocked = true;
+            if !target.try_exists()? {
+                std::fs::rename(kept, target)?;
+            }
+            return Err(e);
+        }
+        Ok(())
     }
     pub fn toggle_power(&self) -> Result<()> {
         let mut s = self.locked();
@@ -352,7 +374,7 @@ impl Desk {
     }
     #[cfg(not(windows))]
     pub fn remote(&self, _: &str, _: Value) -> Result<Value> {
-        Err(anyhow!("MSTSC 仅支持 Windows"))
+        Err(anyhow::anyhow!("MSTSC 仅支持 Windows"))
     }
 }
 
@@ -373,7 +395,7 @@ mod tests {
                 seen.borrow_mut().push(("login", enable));
                 Ok(())
             },
-            || Err(anyhow!("disk full"))
+            || Err(anyhow::anyhow!("disk full"))
         )
         .is_err());
         assert_eq!(
@@ -391,7 +413,7 @@ mod tests {
         assert!(commit(
             true,
             false,
-            |_| Err(anyhow!("busy")),
+            |_| Err(anyhow::anyhow!("busy")),
             |_| panic!("login should be untouched"),
             || panic!("store should be untouched")
         )

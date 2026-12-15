@@ -32,7 +32,7 @@ function dashboard(){
     }).join('')}</div>`;
 }
 function settings(){
-  setHeaders(btn('restore','还原上一份配置','',view.backup?'':'disabled'));
+  setHeaders(btn('restore',view.blocked&&!view.backup?'恢复默认设置':'还原上一份配置','',view.backup||view.blocked?'':'disabled'));
   const actions={home:'打开工作台',launcher:'搜索启动台','power-toggle':'暂停 / 恢复保持唤醒',settings:'打开设置'};
   if(view.windows) Object.assign(actions,{remote:'打开远程桌面',previous:'上一个会话',next:'下一个会话',host:'返回本机',
     'wheel-pause':'暂停 / 恢复滚轮修复','wheel-fix':'按当前策略检查滚轮'},
@@ -56,9 +56,11 @@ function settings(){
 }
 function draw(){
   generation++;
+  document.body.dataset.page=page;
   document.body.classList.toggle('glass',view.prefs.glass);
   $('menu').innerHTML=nav('home')+'<label>常用</label>'+nav('launcher')+nav('power')+'<label>连接与设备</label>'+nav('remote')+nav('wheel');
   $('bottom').innerHTML=nav('settings');
+  document.querySelector('nav .active')?.setAttribute('aria-current','page');
   $('resident').textContent=(view.windows?'Windows':'macOS')+' · '+(view.tray?'托盘常驻':'窗口模式');
   const message=view.error || (view.login!==null&&view.login!==view.expected?'系统登录项与设置不同，可在设置中重新同步。':'');
   $('warning').hidden=!message;
@@ -80,6 +82,8 @@ function draw(){
 async function go(next){
   if(!titles[next])return;
   if($('modal').open)$('modal').close();
+  clearTimeout(toastTimer);
+  $('toast').hidden=true;
   page=next;
   search='';
   $('content').scrollTop=0;
@@ -95,7 +99,7 @@ async function poll(){
   status=live;
   if(page==='power'&&$('power-state'))$('power-state').textContent=live.power||'已暂停';
   if(page==='home'&&view.prefs.modules.power.enabled)$('status-power').textContent=live.power||'已暂停';
-  if(page==='home'&&live.wheel)$('status-wheel').textContent=live.wheel.config?(live.wheel.config.dry_run?'只读':'已绑定'):'待采集';
+  if(page==='home'&&view.windows&&view.prefs.modules.wheel.enabled&&live.wheel)$('status-wheel').textContent=live.wheel.config?(live.wheel.config.dry_run?'只读':'已绑定'):'待采集';
   if(page==='wheel')updateWheel(live.wheel);
   if(page==='remote')drawSessions(live.sessions);
 }
@@ -108,7 +112,7 @@ async function click(e){
   if(op==='enable')return save(p=>p.modules[page].enabled=true);
   if(op==='sync')return save(()=>{},true);
   if(op==='power-toggle'){await api('action','power-toggle');return poll();}
-  if(op==='restore')return confirmAction('还原上一份配置','将恢复工作台布局、启动台和快捷键等偏好，不修改独立连接库和滚轮基准。损坏恢复时会先关闭所有模块。',async()=>{
+  if(op==='restore')return confirmAction('还原配置',view.blocked?'损坏文件将单独保留。没有上次快照时恢复默认值，并关闭所有模块。':'将恢复工作台布局、启动台和快捷键等偏好，不修改独立连接库和滚轮基准。',async()=>{
     view=await api('restore',{revision:view.revision});draw();
   },'还原');
   if(op==='save-keys'){
@@ -125,11 +129,23 @@ async function change(e){
   const input=e.target;
   if(input.closest('dialog'))return;
   const key=input.dataset.module;
-  if(key)return save(p=>{
-    const m=p.modules[key];m[input.dataset.field]=input.checked;
-    if(!m.enabled)m.login=false;
-  });
-  if(input.id==='glass')return save(p=>p.glass=input.checked);
+  if(key){
+    const field=input.dataset.field;
+    try {
+      await save(p=>{
+        const m=p.modules[key];m[field]=input.checked;
+        if(!m.enabled)m.login=false;
+      });
+    } finally {
+      document.querySelector('[data-module="'+key+'"][data-field="'+field+'"]')?.focus({preventScroll:true});
+    }
+    return;
+  }
+  if(input.id==='glass') {
+    await save(p=>p.glass=input.checked);
+    $('glass')?.focus({preventScroll:true});
+    return;
+  }
   if(input.id==='floating')return save(p=>p.floating=input.checked);
 }
 async function init(){

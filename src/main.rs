@@ -1,10 +1,12 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod catalog;
 #[cfg(windows)]
 mod crypto;
 mod desk;
 mod launcher;
 mod power;
+#[cfg(any(windows, test))]
 mod remote;
 mod shortcuts;
 mod store;
@@ -258,6 +260,18 @@ fn request(window: WebviewWindow, op: String, data: Value) -> Result<Value, Stri
 
 async fn file_request(win: WebviewWindow, op: String) -> Result<Value> {
     ensure!(win.label() == "main", "仅主窗口可选择文件");
+    if op == "catalog" {
+        let desk = win.state::<Desk>();
+        {
+            let s = desk.locked();
+            ensure!(
+                s.prefs.active("launcher", s.login_only) && !s.prefs.library.locked,
+                "请先开启并解锁启动台"
+            );
+        }
+        let apps = tauri::async_runtime::spawn_blocking(catalog::applications).await?;
+        return Ok(json!(apps));
+    }
     let dialog = rfd::AsyncFileDialog::new();
     match op.as_str() {
         "file" | "folder" => {
