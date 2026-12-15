@@ -3009,7 +3009,10 @@ impl RolanApp {
     fn gate_button(&self, label:&'static str, accepted:bool, cx:&mut Context<Self>)->impl IntoElement {
         let theme=self.theme;
         let control=if accepted{CheckControl::Confirm}else{CheckControl::Cancel};
-        div().id(if accepted{"rolan-gate-confirm"}else{"rolan-gate-cancel"})
+        let id=SharedString::from(format!("rolan-gate-{accepted}-{label}"));
+        let kind=self.jobs.pending.as_ref().map(std::mem::discriminant);
+        let locked=self.restricted();
+        div().id(id)
             .relative().h(px(34.)).min_w(px(86.)).px_2().rounded(radius_keycap())
             .flex().items_center().justify_center().cursor_pointer()
             .border_1().border_color(theme.separator())
@@ -3021,11 +3024,17 @@ impl RolanApp {
                     if let Some(probe)=&this.package_controls{probe.gate_press.set(Some(accepted));}
                 })))
             .on_click(cx.listener(move|this,_,_,cx|{
+                cx.stop_propagation();
+                // A writer error/lock change may replace the decision between
+                // press and release. Do not apply this click to a different gate.
+                if this.restricted()!=locked || this.jobs.pending.as_ref().map(std::mem::discriminant)!=kind{
+                    cx.notify();
+                    return;
+                }
                 if let Some(probe)=&this.package_controls{probe.gate_click.set(Some(accepted));}
-                if this.restricted(){
+                if locked{
                     if accepted{this.authenticate();}else{this.hide_panel();}
                 }else{this.decide(accepted);}
-                cx.stop_propagation();
                 cx.notify();
             }))
     }
