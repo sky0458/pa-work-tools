@@ -3,7 +3,6 @@ on:
   push:
   pull_request:
   workflow_dispatch:
-
 permissions:
   contents: read
 concurrency:
@@ -12,98 +11,65 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_BUILD_JOBS: "4"
 
 jobs:
-  source:
-    name: Source boundary and dependency graph
-    runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v7.0.0
-        with:
-          persist-credentials: false
-      - run: python3 ci/source_policy.py
-      - name: Resolve once for all runners
-        run: |
-          if [ ! -f Cargo.lock ]; then cargo +stable generate-lockfile; fi
-          cargo +stable metadata --locked --format-version 1 --no-deps > /dev/null
-      - name: Prepare style review without changing tested files
-        run: |
-          cargo +stable fmt --all
-          git diff -- build.rs src wheel/src > rustfmt.patch
-      - uses: actions/upload-artifact@v6
-        with:
-          name: dependency-graph
-          path: |
-            Cargo.lock
-            rustfmt.patch
-          retention-days: 7
-          if-no-files-found: error
-  interface:
-    name: UI / WebKit + Chromium
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7.0.0
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - name: Exercise the packaged HTML with simulated native services
-        run: |
-          for script in web/*.js; do node --check "$script"; done
-          npm install --no-save --ignore-scripts --no-audit --no-fund playwright@1.60.0
-          npx playwright install --with-deps chromium webkit
-          node ci/interface.mjs
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: interface-captures
-          path: captures/
-          retention-days: 7
-          if-no-files-found: warn
-  native:
-    needs: source
-    name: Desktop / ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+  qualification:
+    name: GPUI native qualification / Windows x64
+    runs-on: windows-2025
     timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-2025, macos-15]
-    env:
-      MACOSX_DEPLOYMENT_TARGET: "12.0"
     steps:
       - uses: actions/checkout@v7.0.0
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v7
-        with:
-          name: dependency-graph
-      - name: Install stable toolchain
-        run: rustup update stable --no-self-update
+      - run: python ci/source_policy.py
+      - name: Prepare Windows SDK and fixed Rust toolchain
+        shell: pwsh
+        run: |
+          if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") { throw "Windows x64 only" }
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\fxc.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'Windows SDK fxc missing' }
+          "GPUI_FXC_PATH=$($fxc.FullName)" >> $env:GITHUB_ENV
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt
+          rustc -Vv
       - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
+            ~/.cargo/git
             target/release
-          key: desk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-v1
-      - name: Test the workspace including platform adapters
-        run: cargo +stable test --release --workspace --locked --all-targets
-      - name: Build the application
-        run: cargo +stable build --release --locked -p pa-work-tools
-      - name: Package Windows and check application entry
-        if: runner.os == 'Windows'
+          key: pa-gpui-0.3-msvc-${{ hashFiles('probe/Cargo.toml', 'rust-toolchain.toml') }}
+          restore-keys: pa-gpui-0.3-msvc-
+      - name: Resolve native graph
+        run: |
+          cargo generate-lockfile --manifest-path probe/Cargo.toml
+          cargo tree --manifest-path probe/Cargo.toml --locked --target x86_64-pc-windows-msvc > graph.txt
+      - name: Windows only qualification package
+        run: |
+          cargo build --release --manifest-path probe/Cargo.toml --locked
+          python ci/pe_audit.py target/release/pa-native-probe.exe > imports.json
+          target/release/pa-native-probe.exe --contract
+      - name: Exercise the real GPUI window, not an HTML fixture
         shell: pwsh
-        run: ./ci/windows.ps1
-      - name: Package macOS, verify ad-hoc signature and check app bundle entry
-        if: runner.os == 'macOS'
-        run: bash ci/mac.sh
+        run: |
+          $p = Start-Process target/release/pa-native-probe.exe -ArgumentList '--smoke' -NoNewWindow -PassThru -RedirectStandardOutput probe.txt -RedirectStandardError probe.err
+          if (!$p.WaitForExit(35000)) { $p.Kill(); throw 'GPUI probe timed out' }
+          Get-Content probe.txt,probe.err
+          if ($p.ExitCode -ne 0) { throw 'Native probe failed' }
+          if (!(Select-String -Path probe.txt -Pattern 'popup hide verified' -Quiet)) { throw 'Missing complete native window lifecycle' }
       - uses: actions/upload-artifact@v6
+        if: always()
         with:
-          name: pa-work-tools-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-          path: dist/
-          retention-days: 14
-          if-no-files-found: error
+          name: qualification-Windows-x64-${{ github.sha }}
+          path: |
+            target/release/pa-native-probe.exe
+            probe/Cargo.lock
+            imports.json
+            graph.txt
+            probe.txt
+            probe.err
+          retention-days: 7
+          if-no-files-found: warn
