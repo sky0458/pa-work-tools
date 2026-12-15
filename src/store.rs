@@ -1,6 +1,11 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io::{Read, Write}, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
 use tempfile::NamedTempFile;
 
 use crate::{launcher::Library, power::Plan, shortcuts};
@@ -32,11 +37,27 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let modules = MODULES.into_iter()
-            .map(|key| (key.to_owned(), Module { enabled: key == "launcher", login: false }))
+        let modules = MODULES
+            .into_iter()
+            .map(|key| {
+                (
+                    key.to_owned(),
+                    Module {
+                        enabled: key == "launcher",
+                        login: false,
+                    },
+                )
+            })
             .collect();
-        Self { version: 1, modules, keys: BTreeMap::new(), glass: false, plan: Plan::default(),
-            library: Library::default(), floating: false }
+        Self {
+            version: 1,
+            modules,
+            keys: BTreeMap::new(),
+            glass: false,
+            plan: Plan::default(),
+            library: Library::default(),
+            floating: false,
+        }
     }
 }
 
@@ -57,15 +78,20 @@ impl Settings {
         Ok(())
     }
     pub fn active(&self, key: &str, login_only: bool) -> bool {
-        supported(key) && self.modules.get(key)
-            .is_some_and(|m| m.enabled && (!login_only || m.login))
+        supported(key)
+            && self
+                .modules
+                .get(key)
+                .is_some_and(|m| m.enabled && (!login_only || m.login))
     }
     pub fn login(&self) -> bool {
         MODULES.iter().any(|key| self.active(key, true))
     }
     pub fn load(root: &Path) -> Result<Self> {
         let p = root.join("settings.json");
-        if !p.try_exists()? { return Ok(Self::default()) }
+        if !p.try_exists()? {
+            return Ok(Self::default());
+        }
         let s: Self = serde_json::from_slice(&read(&p)?)?;
         s.validate()?;
         Ok(s)
@@ -86,15 +112,21 @@ impl Settings {
 
 pub fn read(path: &Path) -> Result<Vec<u8>> {
     let f = fs::File::open(path)?;
-    if !f.metadata()?.is_file() { bail!("需要普通文件") }
+    if !f.metadata()?.is_file() {
+        bail!("需要普通文件")
+    }
     let mut bytes = Vec::new();
     f.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > 4 * 1024 * 1024 { bail!("文件不能超过 4 MB") }
+    if bytes.len() > 4 * 1024 * 1024 {
+        bail!("文件不能超过 4 MB")
+    }
     Ok(bytes)
 }
 
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if bytes.len() > 4 * 1024 * 1024 { bail!("配置过大") }
+    if bytes.len() > 4 * 1024 * 1024 {
+        bail!("配置过大")
+    }
     let dir = path.parent().context("没有父目录")?;
     fs::create_dir_all(dir)?;
     let mut file = NamedTempFile::new_in(dir)?;
@@ -114,7 +146,13 @@ mod tests {
         let mut s = Settings::default();
         assert!(!s.login());
         for k in MODULES {
-            s.modules.insert(k.into(), Module { enabled: true, login: true });
+            s.modules.insert(
+                k.into(),
+                Module {
+                    enabled: true,
+                    login: true,
+                },
+            );
             assert_eq!(s.validate().is_ok(), supported(k));
             for other in MODULES {
                 assert_eq!(s.active(other, true), supported(k) && other == k);
@@ -134,7 +172,8 @@ mod tests {
         s.glass = true;
         s.save(root).unwrap();
         assert_eq!(s, Settings::load(root).unwrap());
-        let before: Settings = serde_json::from_slice(&read(&root.join("previous.json")).unwrap()).unwrap();
+        let before: Settings =
+            serde_json::from_slice(&read(&root.join("previous.json")).unwrap()).unwrap();
         assert!(!before.glass);
         fs::write(root.join("settings.json"), b"not json").unwrap();
         assert!(s.save(root).is_err());

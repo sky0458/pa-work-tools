@@ -1,7 +1,7 @@
 //! Connection metadata only; Windows owns interactive credentials, including remembered passwords.
+use crate::launcher::clean;
 use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
-use crate::launcher::clean;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Profile {
@@ -18,27 +18,47 @@ pub struct Profile {
     #[serde(default)]
     pub admin: bool,
 }
-fn rdp_port() -> u16 { 3389 }
+fn rdp_port() -> u16 {
+    3389
+}
 
 impl Profile {
     fn validate(&self) -> Result<()> {
         ensure!(clean(&self.name, 80), "请输入连接名称");
         ensure!(self.port != 0, "无效端口");
-        ensure!(self.username.is_empty() || clean(&self.username, 256), "用户名无效");
-        let dns = self.host.split('.').all(|part| (1..=63).contains(&part.len())
-            && !part.starts_with('-') && !part.ends_with('-')
-            && part.bytes().all(|b| b == b'-' || b.is_ascii_alphanumeric()));
-        ensure!(self.host.len() <= 253 && (dns || self.host.parse::<std::net::IpAddr>().is_ok()),
-            "主机需为 DNS 名称或 IP 地址，端口请单独填写");
+        ensure!(
+            self.username.is_empty() || clean(&self.username, 256),
+            "用户名无效"
+        );
+        let dns = self.host.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b == b'-' || b.is_ascii_alphanumeric())
+        });
+        ensure!(
+            self.host.len() <= 253 && (dns || self.host.parse::<std::net::IpAddr>().is_ok()),
+            "主机需为 DNS 名称或 IP 地址，端口请单独填写"
+        );
         Ok(())
     }
     fn document(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        let screen = if self.fullscreen || self.multimon { 2 } else { 1 };
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let screen = if self.fullscreen || self.multimon {
+            2
+        } else {
+            1
+        };
         let mut s = format!("\u{feff}full address:s:{host}:{}\r\nscreen mode id:i:{screen}\r\nuse multimon:i:{}\r\n",
             self.port, u8::from(self.multimon));
-        if !self.username.is_empty() { s.push_str(&format!("username:s:{}\r\n", self.username)); }
+        if !self.username.is_empty() {
+            s.push_str(&format!("username:s:{}\r\n", self.username));
+        }
         s.push_str("authentication level:i:2\r\nenablecredsspsupport:i:1\r\n");
         Ok(s.encode_utf16().flat_map(u16::to_le_bytes).collect())
     }
@@ -61,12 +81,17 @@ impl Profiles {
     }
     pub fn decode(data: &[u8]) -> Result<Self> {
         #[derive(Deserialize)]
-        struct Envelope { format_version: u32, connections: Vec<Profile> }
+        struct Envelope {
+            format_version: u32,
+            connections: Vec<Profile>,
+        }
         // v1 mstsc-mgr payloads may contain legacy passwords and arguments.
         // Deserialize *only* the connection fields above; never surface the old secrets.
         let value: Envelope = serde_json::from_slice(data)?;
         ensure!(value.format_version == 1, "不支持的连接库版本");
-        let profiles = Self { connections: value.connections };
+        let profiles = Self {
+            connections: value.connections,
+        };
         profiles.validate()?;
         Ok(profiles)
     }
@@ -76,21 +101,30 @@ impl Profiles {
 pub mod native {
     use super::*;
     use crate::{crypto, store};
+    use anyhow::{bail, Context};
     use std::{io::Write, path::Path, process::Command};
-    use windows::{Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM},
-        System::{SystemInformation::GetSystemDirectoryW, Threading::{
-            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
-        }},
-        UI::WindowsAndMessaging::{
-            EnumWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
-            GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow, SW_MINIMIZE, SW_RESTORE,
+    use windows::{
+        core::{BOOL, PWSTR},
+        Win32::{
+            Foundation::{CloseHandle, HWND, LPARAM},
+            System::{
+                SystemInformation::GetSystemDirectoryW,
+                Threading::{
+                    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+                    PROCESS_QUERY_LIMITED_INFORMATION,
+                },
+            },
+            UI::WindowsAndMessaging::{
+                EnumWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW,
+                GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow, ShowWindow,
+                SW_MINIMIZE, SW_RESTORE,
+            },
         },
-    }, core::{BOOL, PWSTR}};
-    use anyhow::{Context, bail};
+    };
 
     pub fn load(path: &Path) -> Result<Profiles> {
-        let clear = crypto::unprotect(&store::read(path)?).context("无法解密，需使用原 Windows 账户")?;
+        let clear =
+            crypto::unprotect(&store::read(path)?).context("无法解密，需使用原 Windows 账户")?;
         Profiles::decode(&clear)
     }
 
@@ -110,15 +144,25 @@ pub mod native {
         ensure!(len > 0 && len < dir.len(), "无法定位系统 MSTSC");
         let exe = Path::new(&String::from_utf16(&dir[..len])?).join("mstsc.exe");
         std::fs::create_dir_all(root)?;
-        let mut file = tempfile::Builder::new().prefix("session-").suffix(".rdp").tempfile_in(root)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("session-")
+            .suffix(".rdp")
+            .tempfile_in(root)?;
         file.write_all(&bytes)?;
         file.as_file().sync_all()?;
         let path = file.into_temp_path();
         let mut command = Command::new(exe);
         command.arg(&*path as &Path);
-        if profile.admin { command.arg("/admin"); }
-        let mut child = command.spawn().context("未找到或无法启动 Microsoft 远程桌面")?;
-        std::thread::spawn(move || { let _ = child.wait(); drop(path); });
+        if profile.admin {
+            command.arg("/admin");
+        }
+        let mut child = command
+            .spawn()
+            .context("未找到或无法启动 Microsoft 远程桌面")?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            drop(path);
+        });
         Ok(())
     }
 
@@ -226,7 +270,9 @@ pub mod native {
         ensure!(!list.is_empty(), "当前没有可切换的 MSTSC 窗口");
         if which == "host" {
             for w in list {
-                unsafe { let _ = ShowWindow(HWND(w.hwnd as *mut _), SW_MINIMIZE); }
+                unsafe {
+                    let _ = ShowWindow(HWND(w.hwnd as *mut _), SW_MINIMIZE);
+                }
             }
             return Ok(());
         }
@@ -234,22 +280,30 @@ pub mod native {
         let at = list.iter().position(|w| w.hwnd == current);
         let n = list.len();
         let target = match which {
-            "next" => &list[at.map_or(0, |i| (i+1) % n)],
-            "previous" => &list[at.map_or(n-1, |i| (i+n-1) % n)],
+            "next" => &list[at.map_or(0, |i| (i + 1) % n)],
+            "previous" => &list[at.map_or(n - 1, |i| (i + n - 1) % n)],
             key if key.starts_with("slot:") => {
                 let i = key[5..].parse::<usize>()?;
-                list.get(i.checked_sub(1).context("无效编号")?).context("此编号暂无会话")?
+                list.get(i.checked_sub(1).context("无效编号")?)
+                    .context("此编号暂无会话")?
             }
-            _ => list.iter().find(|w| format!("{}:{}", w.pid, w.hwnd) == which)
+            _ => list
+                .iter()
+                .find(|w| format!("{}:{}", w.pid, w.hwnd) == which)
                 .context("会话已关闭，请刷新")?,
         };
         let hwnd = HWND(target.hwnd as *mut _);
         let mut pid = 0;
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            ensure!(pid == target.pid && process_is_mstsc(pid), "会话已变更，请刷新");
+            ensure!(
+                pid == target.pid && process_is_mstsc(pid),
+                "会话已变更，请刷新"
+            );
             let _ = ShowWindow(hwnd, SW_RESTORE);
-            if !SetForegroundWindow(hwnd).as_bool() { bail!("Windows 未允许切换到前台，请点选任务栏") }
+            if !SetForegroundWindow(hwnd).as_bool() {
+                bail!("Windows 未允许切换到前台，请点选任务栏")
+            }
         }
         Ok(())
     }
@@ -259,12 +313,26 @@ pub mod native {
 mod tests {
     use super::*;
     fn sample() -> Profile {
-        Profile { name: "local".into(), host: "example.invalid".into(), port: 3389,
-            username: String::new(), fullscreen: true, multimon: false, admin: false }
+        Profile {
+            name: "local".into(),
+            host: "example.invalid".into(),
+            port: 3389,
+            username: String::new(),
+            fullscreen: true,
+            multimon: false,
+            admin: false,
+        }
     }
     #[test]
     fn no_extra_rdp_directives() {
-        for host in ["x\r\nusername:s:other","--help","user@host","x/drive","x:123",""] {
+        for host in [
+            "x\r\nusername:s:other",
+            "--help",
+            "user@host",
+            "x/drive",
+            "x:123",
+            "",
+        ] {
             let mut p = sample();
             p.host = host.into();
             assert!(p.document().is_err());
@@ -275,8 +343,13 @@ mod tests {
         p.username.clear();
         p.host = "::1".into();
         let s = p.document().unwrap();
-        assert_eq!(&s[..2], &[0xff,0xfe]);
-        let text = String::from_utf16(&s.chunks_exact(2).map(|b| u16::from_le_bytes([b[0],b[1]])).collect::<Vec<_>>()).unwrap();
+        assert_eq!(&s[..2], &[0xff, 0xfe]);
+        let text = String::from_utf16(
+            &s.chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
         assert!(text.contains("[::1]:3389\r\n"));
     }
 
@@ -286,16 +359,22 @@ mod tests {
             {"id":1,"name":"a","host":"example.invalid","password":"discard-me","mstsc_args":["/v:ignored"]}
         ]}"#).unwrap();
         let raw = serde_json::to_string(&p).unwrap();
-        assert!(!raw.contains("password") && !raw.contains("discard-me") && !raw.contains("ignored"));
+        assert!(
+            !raw.contains("password") && !raw.contains("discard-me") && !raw.contains("ignored")
+        );
     }
     #[cfg(windows)]
     #[test]
     fn windows_vault_is_user_protected() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("test.dat");
-        let p = Profiles { connections: vec![sample()] };
-        native::save(&path,&p).unwrap();
-        assert!(!String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains("example.invalid"));
+        let p = Profiles {
+            connections: vec![sample()],
+        };
+        native::save(&path, &p).unwrap();
+        assert!(
+            !String::from_utf8_lossy(&std::fs::read(&path).unwrap()).contains("example.invalid")
+        );
         assert_eq!(p, native::load(&path).unwrap());
     }
 }
