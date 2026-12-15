@@ -206,19 +206,18 @@ mod tests {
 
     #[test]
     fn capabilities_drive_material_resolution() {
-        let win10 = Capabilities::from_windows_version(rolan_platform::OsVersion::new(
-            10, 0, 19045,
-        ));
-        assert_eq!(
-            win10.resolve_material(BackdropMaterial::Mica),
-            BackdropMaterial::LegacyAcrylic
-        );
-        let win11 = Capabilities::from_windows_version(rolan_platform::OsVersion::new(
-            10, 0, 22631,
-        ));
-        assert_eq!(
-            win11.resolve_material(BackdropMaterial::Mica),
-            BackdropMaterial::Mica
-        );
+        // UI and actual platform policy must agree: no undocumented legacy
+        // material even when an old profile explicitly requested that style.
+        for build in [17763,19045,22000,22620,22621,22631] {
+            let caps=Capabilities::from_windows_version(rolan_platform::OsVersion::new(10,0,build));
+            assert!(caps.meets_minimum_os());
+            assert!(!caps.supports_legacy_acrylic && !caps.supports_legacy_mica);
+            for requested in [BackdropMaterial::Acrylic,BackdropMaterial::Mica]{
+                let actual=if build>=22621{requested}else{BackdropMaterial::SolidTranslucent};
+                assert_eq!(caps.resolve_material(requested),actual,"build={build} {requested:?}");
+            }
+            assert_eq!(caps.resolve_material(BackdropMaterial::SolidTranslucent),BackdropMaterial::SolidTranslucent);
+            assert_eq!(caps.resolve_material(BackdropMaterial::LegacyAcrylic),BackdropMaterial::SolidTranslucent);
+        }
     }
 }

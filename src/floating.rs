@@ -138,6 +138,7 @@ impl Surface {
             let style=GetWindowLongPtrW(h,GWL_STYLE) as u32;
             SetWindowLongPtrW(h,GWL_STYLE,((style&!(WS_CAPTION|WS_THICKFRAME|WS_SYSMENU|WS_MAXIMIZEBOX|WS_MINIMIZEBOX))|WS_POPUP) as isize);
         }
+        crate::popup::install(hwnd as u64,crate::popup::Role::Controller)?;
         Ok(Self{handle,hwnd,kind,current:None})
     }
     fn hide(&mut self){
@@ -331,6 +332,8 @@ impl Deck {
         }
         self.menu_open=true;self.paint(cx)?;
         ensure!(self.menu.current.is_some() && self.list.current.is_none(),"菜单未独立显示");
+        for surface in [&self.ball,&self.list,&self.menu]{crate::popup::check_controller(surface.hwnd)?;}
+        observations.push("controller WM_MOUSEACTIVATE: 3 windows x 2 buttons = MA_NOACTIVATE (click retained)".to_string());
         let foreground=unsafe{GetForegroundWindow()};
         ensure!(foreground==original || ![self.ball.hwnd,self.list.hwnd,self.menu.hwnd].contains(&(foreground as isize)),"浮窗抢占焦点");
         self.configure(false,&Options::default());self.paint(cx)?;

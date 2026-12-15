@@ -81,16 +81,19 @@ unsafe extern "system" fn callback(
     }
     // SAFETY: CM supplies an event buffer of size bytes for the lifetime of this call.
     // The flexible UTF-16 tail is bounded by that size, not the nominal one-element array.
-    if (*data).FilterType != CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE {
+    if unsafe { (*data).FilterType } != CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE {
         return 0;
     }
     let length = ((size as usize - offset) / 2).min(4096);
-    let units = std::slice::from_raw_parts(data.cast::<u8>().add(offset).cast::<u16>(), length);
+    // SAFETY: the CM event above is aligned for its UTF-16 field and
+    // size/offset bound both the pointer and this callback-scoped slice.
+    let units = unsafe {std::slice::from_raw_parts(data.cast::<u8>().add(offset).cast::<u16>(), length)};
     let Some(end) = units.iter().position(|u| *u == 0) else {
         return 0;
     };
     let path = String::from_utf16_lossy(&units[..end]);
-    let signal = &*context.cast::<Signal>();
+    // SAFETY: Registration retains the Arc until callbacks are drained.
+    let signal = unsafe {&*context.cast::<Signal>()};
     let pid = signal.target_pid();
     if path_matches(&path, pid) {
         signal.publish(pid, kind);

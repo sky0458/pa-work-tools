@@ -215,12 +215,17 @@ impl Home {
                 let _=self.panel.update(cx,|p,w,cx|{p.toggle_panel(None);if p.session.is_visible(){p.focus_panel(w,cx);}cx.notify();});
             }
             "choose-summon"=>{
+                self.form=None;self.selected.clear();
                 self.page="settings";self.show(win,cx);
                 let current=self.prefs.keys.get("launcher").cloned().unwrap_or_default();
                 let form=Form::new("召唤启动台 · 保存后按一下组合键测试",Editor::Hotkey("launcher".into())).field(cx,"如 Ctrl+Alt+Space",current);
                 self.present(form,win,cx);
             }
             "settings"|"remote"|"home"|"wheel"|"power"|"workbench-launcher"=>{
+                if key!="home"{
+                    self.form=None;self.selected.clear();self.status.clear();
+                    self.alpha=self.prefs.controller.floating_opacity_percent;
+                }
                 if key=="workbench-launcher"{self.page="launcher";}
                 else if key!="home"{self.page=PAGES.iter().find(|v|v.0==key).unwrap().0;}
                 self.show(win,cx);
@@ -700,7 +705,12 @@ impl Render for Home {
         }
         rail=rail.child(div().flex_1()).child(tag(if self.login{"仅登录模块"}else{"工作台已就绪"}))
             .child(button(cx,"hide",if self.tray_ready{"收至托盘"}else{"最小化"},false,|s,w,c|s.hide(w,c)));
-        let lock=self.page=="launcher" && self.panel.read(cx).is_ok_and(|p|p.restricted());
+        let restricted=self.panel.read(cx).map_or(true,|p|p.restricted());
+        if restricted{
+            self.selected.clear();
+            if self.form.as_ref().is_some_and(|f|matches!(&f.mode,Editor::Group(_)|Editor::Url|Editor::Accent)){self.form=None;}
+        }
+        let lock=self.page=="launcher" && restricted;
         let mut content=if lock && self.active("launcher"){self.launcher(cx)}
         else if let Some(form)=&self.form{vec![self.render_form(form,cx)]}
         else if self.page!="settings" && !self.active(self.page){

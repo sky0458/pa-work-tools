@@ -1,8 +1,7 @@
 use anyhow::{bail, ensure, Context, Result};
-use pinyin::ToPinyinMulti;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     path::Path,
 };
 use url::Url;
@@ -96,43 +95,6 @@ impl Library {
         Ok(())
     }
 
-    pub fn search_keys(&self) -> BTreeMap<&str, Vec<String>> {
-        self.items
-            .iter()
-            .map(|i| (i.id.as_str(), variants(&i.name)))
-            .collect()
-    }
-
-}
-
-/// Full spelling and initials, bounded even for adversarial polyphonic names.
-fn variants(name: &str) -> Vec<String> {
-    let mut words = vec![(String::new(), String::new())];
-    for c in name.chars().filter(|c| !c.is_whitespace()) {
-        let choices: Vec<_> = match c.to_pinyin_multi() {
-            Some(list) => list
-                .into_iter()
-                .map(|p| p.plain().to_owned())
-                .take(8)
-                .collect(),
-            None => vec![c.to_lowercase().to_string()],
-        };
-        let mut next = BTreeSet::new();
-        'expand: for (full, head) in &words {
-            for opt in &choices {
-                let mut initial = head.clone();
-                if let Some(ch) = opt.chars().next() {
-                    initial.push(ch);
-                }
-                next.insert((format!("{full}{opt}"), initial));
-                if next.len() == 16 {
-                    break 'expand;
-                }
-            }
-        }
-        words = next.into_iter().collect();
-    }
-    words.into_iter().flat_map(|(a, b)| [a, b]).collect()
 }
 
 #[derive(Deserialize)]
@@ -218,10 +180,11 @@ mod tests {
     use super::*;
     #[test]
     fn search_is_bounded_and_chinese_friendly() {
-        let entries = variants("工具");
-        assert!(entries.contains(&"gongju".to_owned()));
-        assert!(entries.contains(&"gj".to_owned()));
-        assert!(variants(&"重行".repeat(25)).len() <= 32);
+        use rolan_core::search::PinyinIndex;
+        let entries = PinyinIndex::build("工具");
+        assert!(entries.fulls.contains(&"gongju".to_owned()));
+        assert!(entries.initials.contains(&"gj".to_owned()));
+        assert!(PinyinIndex::build_with_limit(&"重行".repeat(25),16).variant_count()<=32);
     }
     #[test]
     fn never_imports_script_urls_or_system_actions() {

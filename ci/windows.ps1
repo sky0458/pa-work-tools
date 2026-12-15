@@ -4,8 +4,19 @@ Copy-Item target/release/pa-work-tools.exe dist/
 Copy-Item README.md,docs/*.txt,docs/*.md,Cargo.lock dist/
 $exe = (Resolve-Path dist/pa-work-tools.exe).Path
 $smoke = Start-Process -FilePath $exe -WorkingDirectory (Resolve-Path dist).Path -ArgumentList '--check-package' -PassThru
+# A separate CI-only observer cannot hold the shipping process timeout.
+# Do not grant extra access or use a desktop grab if composition is unsupported.
+$views = Start-ThreadJob -ArgumentList $PWD.Path,$smoke.Id -ScriptBlock {
+    param($repo, $processId)
+    Set-Location -LiteralPath $repo
+    . ./ci/isolated_views.ps1
+    $app = Get-Process -Id $processId -ErrorAction SilentlyContinue
+    if ($null -ne $app) { Watch-IsolatedViews $app }
+}
 $finished = $smoke.WaitForExit(60000)
 if (!$finished) { $smoke.Kill(); $smoke.WaitForExit() }
+if (Wait-Job $views -Timeout 4) { Receive-Job $views -ErrorAction Continue }
+else { Write-Warning 'Isolated client print was unavailable; visual review is outstanding' }
 if (Test-Path dist/desktop-smoke.txt) {
     Move-Item dist/desktop-smoke.txt .
     Get-Content desktop-smoke.txt

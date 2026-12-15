@@ -87,6 +87,7 @@ jobs:
             imports.json
             desktop-imports.json
             desktop-smoke.txt
+            isolated-views/*.png
             graph.txt
             probe.txt
             probe.err

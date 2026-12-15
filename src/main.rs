@@ -10,6 +10,7 @@ mod home;
 mod migration;
 mod launcher;
 mod power;
+mod popup;
 mod remote;
 mod shortcuts;
 mod store;
@@ -38,8 +39,11 @@ fn main()->anyhow::Result<()>{
             }
         }));
     }
-    let _guard=WindowsSingleInstance.acquire();
-    if !_guard.is_primary(){return Ok(());}
+    let _guard=if smoke{WindowsSingleInstance.acquire_for_check()}else{WindowsSingleInstance.acquire()};
+    if !_guard.is_primary(){
+        anyhow::ensure!(!smoke,"A running instance prevented the isolated package check");
+        return Ok(());
+    }
     let scratch=smoke.then(tempfile::tempdir).transpose()?;
     let version=rolan_platform_windows::capability::os_version();
     anyhow::ensure!(version.meets_minimum(),"Windows 10 1809 or newer required");
@@ -95,6 +99,11 @@ fn main()->anyhow::Result<()>{
         cx.spawn(async move |cx|{
             let panel=open.await.expect("GPUI launcher window");
             let tray=panel.update(cx,|p,_,_|{
+                if let Some(hwnd)=p.native_window {
+                    if popup::install(hwnd,popup::Role::Launcher).is_err(){
+                        p.warn("系统未接受面板缩放边界，请检查窗口环境");
+                    }else{p.restore_position(false);}
+                }
                 let installed=p.services.tray.install().is_ok();
                 if !smoke && p.jobs.enabled {
                     p.jobs.verifier_status();
@@ -142,9 +151,13 @@ fn main()->anyhow::Result<()>{
                 let mut controller=floating::Deck::new(cx).await.expect("native controller");
                 let observed=controller.smoke(cx).expect("physical popup contract");
                 let mut report=observed.join("\n");
+                let inspect=std::env::var_os("GITHUB_ACTIONS").is_some();
                 for page in ["settings","remote","wheel","power","workbench-launcher"]{
-                    main.update(cx,|h,w,cx|h.command(page,w,cx)).unwrap();
-                    cx.background_executor().timer(std::time::Duration::from_millis(90)).await;
+                    main.update(cx,|h,w,cx|{
+                        h.command(page,w,cx);
+                        if inspect{w.set_window_title(&format!("PA isolated view: {page}"));}
+                    }).unwrap();
+                    cx.background_executor().timer(std::time::Duration::from_millis(if inspect{420}else{90})).await;
                 }
                 main.update(cx,|h,w,cx|h.hide(w,cx)).unwrap();
                 let shell_ready=panel.update(cx,|p,_,_|p.services.tray.poll_commands().into_iter().find_map(|c|if let TrayCommand::Presence(v)=c{Some(v)}else{None})).unwrap();
@@ -172,7 +185,23 @@ fn main()->anyhow::Result<()>{
                     let us=at.elapsed().as_micros();
                     sample_us.push(us);
                     report.push_str(&format!("\nsummon[{index}] gpui_synthetic_character_and_search_us={us}"));
+                    if index==0{
+                        let hwnd=panel.update(cx,|p,_,_|p.native_window.unwrap()).unwrap();
+                        report.push_str(&format!("\n{}",popup::check_launcher(hwnd).expect("launcher resize/focus contract")));
+                    }
                     cx.background_executor().timer(std::time::Duration::from_millis(65)).await;
+                    // Only after ALL timing samples; never include diagnostic
+                    // printing in the operator's latency measurements.
+                    if inspect && index==30{
+                        for stage in ["rolan-search","rolan-browse"]{
+                            panel.update(cx,|p,w,cx|{
+                                if stage=="rolan-browse"{p.session.clear_query();}
+                                w.set_window_title(&format!("PA isolated view: {stage}"));
+                                cx.notify();
+                            }).unwrap();
+                            cx.background_executor().timer(std::time::Duration::from_millis(450)).await;
+                        }
+                    }
                     panel.update(cx,|p,_,cx|{p.hide_panel();cx.notify();}).unwrap();
                     cx.background_executor().timer(std::time::Duration::from_millis(32)).await;
                 }

@@ -34,7 +34,12 @@ impl Drop for MutexHandle {
 pub struct WindowsSingleInstance;
 
 impl SingleInstance for WindowsSingleInstance {
-    fn acquire(&self) -> InstanceGuard {
+    fn acquire(&self)->InstanceGuard {self.acquire_inner(true)}
+}
+impl WindowsSingleInstance{
+    /// A diagnostic must never wake a regular profile or claim a false pass.
+    pub fn acquire_for_check(&self)->InstanceGuard {self.acquire_inner(false)}
+    fn acquire_inner(&self,notify:bool)->InstanceGuard{
         let name = WideString::new(MUTEX_NAME);
         // SAFETY: name 是合法宽字符串；失败时返回无效句柄
         let handle = unsafe { CreateMutexW(None, false, name.as_pcwstr()) };
@@ -52,7 +57,7 @@ impl SingleInstance for WindowsSingleInstance {
             unsafe {
                 let _ = CloseHandle(handle);
             }
-            let woke = wake_existing();
+            let woke = notify && wake_existing();
             return InstanceGuard::AlreadyRunning {
                 woke_existing: woke,
             };
@@ -95,6 +100,7 @@ mod tests {
         let svc = WindowsSingleInstance;
         let first = svc.acquire();
         assert!(first.is_primary(), "首个实例应拿到守卫");
+        assert!(matches!(svc.acquire_for_check(),InstanceGuard::AlreadyRunning{woke_existing:false}));
         let second = svc.acquire();
         assert!(!second.is_primary(), "第二个实例必须被挡住");
         drop(first);
