@@ -13,6 +13,7 @@ impl Field {
         Self{label:label.into(),input:SearchInput::new(text),focus:cx.focus_handle(),mark:None}
     }
     pub fn text(&self)->String{self.input.text().to_string()}
+    pub fn focused(&self,win:&Window)->bool{self.focus.is_focused(win)}
     pub fn focus(&self,win:&mut Window,cx:&mut gpui::App){win.focus(&self.focus,cx);}
     fn key(&mut self,e:&KeyDownEvent,_:&mut Window,cx:&mut Context<Self>){
         let k=e.keystroke.key.as_str();

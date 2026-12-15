@@ -6,6 +6,8 @@ compile_error!("PA desktop targets Windows x64 MSVC only");
 mod crypto;
 mod desk;
 mod floating;
+mod home;
+mod migration;
 mod launcher;
 mod power;
 mod remote;
@@ -14,28 +16,40 @@ mod store;
 mod wheel;
 
 use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},path::PathBuf};
-use gpui::{App,Window,Context,prelude::*};
+use gpui::{App,Window,Context,WindowOptions,WindowBackgroundAppearance,WindowBounds,Bounds,size,px,prelude::*};
 use rolan_core::{store::AppStore,persist::{Repository,DataPaths}};
 use rolan_platform::{SingleInstance,HotkeyBinding,TrayCommand};
 use rolan_platform_windows::{single_instance::WindowsSingleInstance,monitors};
-use rolan_ui::{RolanApp,Screen,FaviconHttpClient};
+use rolan_ui::{RolanApp,FaviconHttpClient};
 use desk::Desk;
+
+static HOME_REFRESH:AtomicBool=AtomicBool::new(false);
+fn status_changed(){HOME_REFRESH.store(true,Ordering::Relaxed);rolan_platform_windows::wake();}
 
 fn main()->anyhow::Result<()>{
     let _guard=WindowsSingleInstance.acquire();
     if !_guard.is_primary(){return Ok(());}
+    let smoke=std::env::args().any(|a|a=="--check-package");
+    let scratch=smoke.then(tempfile::tempdir).transpose()?;
+    let version=rolan_platform_windows::capability::os_version();
+    anyhow::ensure!(version.meets_minimum(),"Windows 10 1809 or newer required");
+    monitors::enable_per_monitor_dpi_v2();
     let login=std::env::args().any(|arg|arg=="--autostart");
     let root=PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(||anyhow::anyhow!("需要本机用户数据目录"))?).join("io.github.sky0458.pa-work-tools").join("gpui-v2");
-    let base=std::env::current_exe()?.parent().map(|p|p.to_owned()).filter(|p|p.join("portable.flag").is_file()).unwrap_or_else(||root.clone());
+    let root=scratch.as_ref().map(|p|p.path().to_owned()).unwrap_or(root);
+    let sources=if smoke{migration::Sources::default()}else{migration::Sources::detect(&root)};
+    let base=std::env::current_exe()?.parent().map(|p|p.to_owned()).filter(|p|!smoke&&p.join("portable.flag").is_file()).unwrap_or_else(||root.clone());
     let paths=DataPaths::with_root(base.join("Launcher"));
     let (store,_,warnings)=AppStore::load(Repository::new(paths.clone()));
     let wake=rolan_platform_windows::listen();
     let desk=Arc::new(Desk::start(root,login));
-    desk.activate(false);
+    if !smoke{desk.activate(false);}
+    let services=rolan_platform_windows::services(&paths);
+    let completed=Arc::new(AtomicBool::new(false));
+    let passed=completed.clone();
     let active={let state=desk.locked();!state.blocked && state.prefs.active("launcher",login)};
     let favicon=Arc::new(AtomicBool::new(active && store.settings().general.fetch_favicons));
     let restart=Arc::new(AtomicBool::new(false)); let signal=restart.clone();
-    monitors::enable_per_monitor_dpi_v2();
     let app=gpui_platform::application().with_assets(rolan_ui::RolanAssets);
     let http=Arc::new(FaviconHttpClient::new(app.background_executor(),favicon.clone()));
     app.with_http_client(http).run(move|cx:&mut App|{
@@ -43,7 +57,6 @@ fn main()->anyhow::Result<()>{
         let screens=monitors::enumerate();
         let options=rolan_ui::panel_window_options(store.settings(),&screens,cx);
         let open=cx.open_window(options,move|win,cx|{
-            let services=rolan_platform_windows::services(&paths);
             cx.new(|cx:&mut Context<RolanApp>| {
                 let mut panel=RolanApp::new(store,services,cx);
                 panel.native_window=rolan_ui::window::native_handle(win);
@@ -51,6 +64,7 @@ fn main()->anyhow::Result<()>{
                 panel.monitors=screens;
                 panel.jobs.enabled=active;
                 panel.register_hotkeys();
+                panel.restore_position(false);
                 if !warnings.is_empty() {panel.warn("启动台从备用数据恢复，请检查数据页");}
                 bind_lifecycle(&mut panel,win,cx);
                 panel
@@ -58,53 +72,164 @@ fn main()->anyhow::Result<()>{
         });
         cx.spawn(async move |cx|{
             let panel=open.await.expect("GPUI launcher window");
-            panel.update(cx,|p,w,cx|{
-                let tray=p.services.tray.install().is_ok();
-                desk.locked().tray=tray;
-                if p.jobs.enabled && p.store.settings().search.search_installed_apps {p.jobs.scan(false);}
-                if !login || !tray {p.show_panel(None);p.focus_panel(w);cx.notify();}
+            let tray=panel.update(cx,|p,_,_|{
+                let installed=p.services.tray.install().is_ok();
+                if !smoke && p.jobs.enabled && p.store.settings().search.search_installed_apps {p.jobs.scan(false);}
+                installed
             }).unwrap();
+            desk.locked().tray=tray;
+            let initial=cx.update(|cx|Bounds::centered(None,size(px(1010.),px(704.)),cx));
+            let host=desk.clone();
+            let main=cx.open_window(WindowOptions{
+                window_bounds:Some(WindowBounds::Windowed(initial)),window_min_size:Some(size(px(800.),px(545.))),
+                window_background:WindowBackgroundAppearance::Transparent,show:false,focus:false,
+                ..Default::default()
+            },move|win,cx|{
+                win.set_window_title("PA Work Tools");
+                cx.new(|cx:&mut Context<home::Home>|{
+                    let weak=cx.weak_entity();
+                    win.on_window_should_close(cx,move |w,cx|{
+                        let _=weak.update(cx,|h,cx|{
+                            if tray{h.hide(w,cx);}else{h.tray(TrayCommand::Quit,w,cx);rolan_platform_windows::wake();}
+                        });
+                        false
+                    });
+                    if let Ok(root)=panel.entity(cx){
+                        cx.observe(&root,|h,_,cx|{if h.shown{cx.notify();}}).detach();
+                    }
+                    home::Home::new(host,panel,signal,sources,cx)
+                })
+            }).await.expect("GPUI workbench");
+            main.update(cx,|h,w,cx|{
+                h.reconfigure(w,cx);
+                if !login||h.prefs.login_visible||!tray{h.show(w,cx);}
+                if !tray{h.feedback("托盘不可用，关闭主窗将退出",cx);}
+            }).unwrap();
+
+            let mut deck:Option<floating::Deck>=None;
+            if smoke{
+                let mut controller=floating::Deck::new(cx).await.expect("native controller");
+                let observed=controller.smoke(cx).expect("physical popup contract");
+                let mut report=observed.join("\n");
+                for page in ["settings","remote","wheel","home"]{
+                    main.update(cx,|h,w,cx|h.command(page,w,cx)).unwrap();
+                    cx.background_executor().timer(std::time::Duration::from_millis(90)).await;
+                }
+                main.update(cx,|h,w,cx|h.hide(w,cx)).unwrap();
+                for index in 0..6{
+                    let at=std::time::Instant::now();
+                    panel.update(cx,|p,w,cx|{
+                        p.show_panel(None);p.focus_panel(w,cx);cx.notify();
+                        assert!(p.session.is_visible()&&p.services.window.is_visible(p.native_window.unwrap()));
+                    }).unwrap();
+                    report.push_str(&format!("\nsummon[{index}] dispatch_to_visible_and_focus_requested_us={}",at.elapsed().as_micros()));
+                    cx.background_executor().timer(std::time::Duration::from_millis(130)).await;
+                    panel.update(cx,|p,_,_|{p.hide_panel();}).unwrap();
+                }
+                panel.update(cx,|p,_,_|{p.save_before_exit();p.services.tray.remove();}).unwrap();
+                report.push_str("\nGPUI desktop lifecycle completed; no 17763, visual or true input latency claim\n");
+                if std::env::var_os("GITHUB_ACTIONS").is_some(){std::fs::write("desktop-smoke.txt",report).unwrap();}
+                passed.store(true,Ordering::Release);cx.update(|cx|cx.quit());return;
+            }
+
+            let mut edge_deadline=None;
+            rolan_platform_windows::wake();
             while wake.recv().await.is_ok(){
-                let r=panel.update(cx,|p,w,cx|{
+                let Ok(commands)=panel.update(cx,|p,w,cx|{
                     let mut dirty=p.finish_work();
+                    if p.jobs.enabled && p.store.settings().summon.edge_dock.enabled {
+                        if !p.dock.is_docked(){
+                            if let Some(edge)=p.store.settings().summon.edge_dock.docked_edge{p.dock_current_panel(edge);}
+                        }
+                        if p.dock.is_docked(){
+                            let now=std::time::Instant::now();
+                            if edge_deadline.is_none_or(|deadline|now>=deadline){
+                                dirty|=p.tick_edge_dock(now);
+                                let delay=std::time::Duration::from_millis(32);
+                                edge_deadline=Some(now+delay);
+                                let timer=cx.background_executor().timer(delay);
+                                cx.background_executor().spawn(async move{timer.await;rolan_platform_windows::wake();}).detach();
+                            }
+                        }
+                    }
                     for event in p.services.hotkeys.poll_events(){
-                        match event.binding{
+                        match event.binding {
                             HotkeyBinding::Summon|HotkeyBinding::Search=>p.show_panel(None),
                             HotkeyBinding::Item(id)=>{
-                                if p.restricted(){p.show_panel(None);} else {p.activate_item(&id);if p.jobs.pending.is_some(){p.show_panel(None);}}
+                                if p.restricted(){p.show_panel(None);}
+                                else if p.jobs.pending.is_none(){p.activate_item(&id);if p.jobs.pending.is_some(){p.show_panel(None);}}
                             }
                         }
+                        if p.session.is_visible(){p.focus_panel(w,cx);}
                         dirty=true;
                     }
-                    for action in desk.events(){
-                        if action=="launcher"{p.toggle_panel(None);dirty=true;}
+                    if dirty{p.save_if_changed(false);if p.session.is_visible(){cx.notify();}}
+                    p.services.tray.poll_commands()
+                })else{break};
+                let actions=desk.events();
+                let floating_events=floating::collect();
+                let Ok((enabled,config,refresh,quit))=main.update(cx,|h,w,cx|{
+                    for command in commands{
+                        if command==TrayCommand::Host{if let Some(d)=deck.as_mut(){floating::Deck::collapse(d);}}
+                        h.tray(command,w,cx);
                     }
-                    for command in p.services.tray.poll_commands(){
-                        match command{
-                            TrayCommand::Toggle=>p.toggle_panel(None),
-                            TrayCommand::OpenDataFolder=>p.open_data_folder(),
-                            TrayCommand::Quit|TrayCommand::Restart=>{
-                                signal.store(command==TrayCommand::Restart,Ordering::Release);
-                                p.save_before_exit();p.services.tray.remove();cx.quit();
+                    for action in actions {
+                        if action=="host"{if let Some(d)=deck.as_mut(){d.collapse();}}
+                        h.command(&action,w,cx);
+                    }
+                    if let Some(d)=deck.as_mut(){
+                        use floating::Action;
+                        for a in floating_events{
+                            match d.react(a){
+                                Some(Action::Pick(key))=>h.command(&key,w,cx),
+                                Some(Action::Home)=>h.show(w,cx),Some(Action::Host)=>h.command("host",w,cx),
+                                Some(Action::Close)=>h.command("controller",w,cx),Some(Action::Quit)=>h.tray(TrayCommand::Quit,w,cx),
+                                Some(Action::Position(p))=>h.moved(p,cx),
+                                _=>{}
                             }
-                            TrayCommand::OpenSettings=>{p.show_panel(None);p.screen=Screen::Settings;}
-                            _=>p.show_panel(None),
                         }
-                        dirty=true;
                     }
-                    if dirty{p.save_if_changed(false);if p.session.is_visible(){p.focus_panel(w);cx.notify();}}
-                });
-                if r.is_err(){break;}
+                    let refresh=std::mem::take(&mut h.display_changed);
+                    if h.pending_refresh{h.reconfigure(w,cx);}
+                    if std::mem::take(&mut h.quit){return (false,h.prefs.controller.clone(),refresh,true);}
+                    if HOME_REFRESH.swap(false,Ordering::Relaxed){h.refresh_status(cx);}
+                    (h.active("remote")&&h.prefs.floating,h.prefs.controller.clone(),refresh,false)
+                })else{break};
+                if quit{
+                    panel.update(cx,|p,_,_|{p.save_before_exit();p.services.tray.remove();}).ok();
+                    cx.update(|cx|cx.quit());break;
+                }
+                if refresh{
+                    let _=panel.update(cx,|p,_,cx|{
+                        p.refresh_monitors();p.restore_position(false);
+                        p.set_system_dark(p.services.backdrop.system_is_dark());cx.notify();
+                    });
+                }
+                if enabled && deck.is_none(){
+                    match floating::Deck::new(cx).await{
+                        Ok(d)=>deck=Some(d),
+                        Err(_)=>{let _=main.update(cx,|h,_,cx|h.feedback("创建浮窗失败；可关闭后重试",cx));}
+                    }
+                }
+                if let Some(d)=deck.as_mut(){
+                    if refresh{d.refresh();}
+                    d.configure(enabled,&config);
+                    if let Err(err)=d.paint(cx){
+                        d.configure(false,&config);let _=d.paint(cx);
+                        let _=main.update(cx,|h,_,cx|h.feedback(err.to_string(),cx));
+                    }
+                }
             }
         }).detach();
     });
+    if smoke {anyhow::ensure!(completed.load(Ordering::Acquire),"Native desktop smoke did not finish");}
     drop(_guard);
     if restart.load(Ordering::Acquire){std::process::Command::new(std::env::current_exe()?).spawn()?;}
     Ok(())
 }
 
 fn bind_lifecycle(panel:&mut RolanApp,win:&mut Window,cx:&mut Context<RolanApp>){
-    panel.focus_panel(win);
+    panel.focus_panel(win,cx);
     let weak=cx.weak_entity();
     win.on_window_should_close(cx,move |_,cx|{
         let _=weak.update(cx,|p,cx|{p.hide_panel();cx.notify();});

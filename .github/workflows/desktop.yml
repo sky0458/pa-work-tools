@@ -45,16 +45,19 @@ jobs:
           restore-keys: pa-gpui-0.3-msvc-
       - name: Resolve native graph
         run: |
-          if (!(Test-Path Cargo.lock)) { cargo generate-lockfile }
-          if ($LASTEXITCODE) { throw 'Cargo graph rejected' }
+          if (!(Test-Path Cargo.lock)) { throw 'Missing committed dependency lock' }
           cargo tree --workspace --locked --target x86_64-pc-windows-msvc > graph.txt
           if ($LASTEXITCODE -or (Select-String -Path graph.txt -Pattern 'tauri(-| )|wry v|webview2-com' -Quiet)) { throw 'Unexpected web runtime or unresolved graph' }
       - name: Native workspace tests (no real user profiles)
         run: cargo test --release --workspace --all-targets --locked --no-fail-fast
       - name: Windows only qualification package
         run: |
-          cargo build --release --manifest-path probe/Cargo.toml --locked
+          cargo build --workspace --release --locked
+          if ($LASTEXITCODE) { throw 'Release build failed' }
           python ci/pe_audit.py target/release/pa-native-probe.exe > imports.json
+          if ($LASTEXITCODE) { throw 'Probe PE audit failed' }
+          python ci/pe_audit.py target/release/pa-work-tools.exe > desktop-imports.json
+          if ($LASTEXITCODE) { throw 'Desktop PE audit failed' }
           target/release/pa-native-probe.exe --contract
       - name: Exercise the real GPUI window, not an HTML fixture
         shell: pwsh
@@ -64,6 +67,9 @@ jobs:
           Get-Content probe.txt,probe.err
           if ($p.ExitCode -ne 0) { throw 'Native probe failed' }
           if (!(Select-String -Path probe.txt -Pattern 'popup hide verified' -Quiet)) { throw 'Missing complete native window lifecycle' }
+      - name: Launch the shipping desktop from its extracted directory
+        shell: pwsh
+        run: ./ci/windows.ps1
       - name: Generate formatting changes for the exact revision
         if: always()
         run: |
@@ -79,8 +85,17 @@ jobs:
             Cargo.lock
             rustfmt.patch
             imports.json
+            desktop-imports.json
+            desktop-smoke.txt
             graph.txt
             probe.txt
             probe.err
           retention-days: 7
           if-no-files-found: warn
+      - uses: actions/upload-artifact@v6
+        if: success()
+        with:
+          name: PA-Work-Tools-Windows-x64-${{ github.sha }}
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error

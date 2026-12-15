@@ -187,6 +187,7 @@ fn tray_loop(shared: Arc<Shared>, hwnd_slot: Arc<Mutex<isize>>, control: Receive
             continue;
         }
         match msg.message {
+            WM_PA_DISPLAY=>push_command(&shared,TrayCommand::Refresh),
             WM_ROLAN_TRAY_REBUILD => {
                 while let Ok(cmd) = control.try_recv() {
                     match cmd {
@@ -382,12 +383,18 @@ fn create_tray_window(_shared: Arc<Shared>) -> Option<HWND> {
     hwnd.ok()
 }
 
+const WM_PA_DISPLAY:u32=WM_APP+14;
 unsafe extern "system" fn tray_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    // WM_DISPLAYCHANGE, WM_SETTINGCHANGE, WM_POWERBROADCAST may be sent
+    // synchronously and therefore bypass the GetMessageW command dispatch.
+    if matches!(msg,0x007e|0x001a|0x0218){
+        unsafe{let _=PostMessageW(Some(hwnd),WM_PA_DISPLAY,WPARAM(0),LPARAM(0));}
+    }
     // SAFETY: 由系统调用，参数由系统保证有效
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }

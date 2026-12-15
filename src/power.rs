@@ -144,7 +144,7 @@ impl Power {
                         }
                     };
                     if let Ok(mut s) = out.lock() {
-                        *s = message;
+                        if *s!=message{*s=message;crate::status_changed();}
                     }
                     // No spin loop; re-evaluate after sleep, DST and time-zone changes.
                     let delay = Duration::from_secs(u64::from((60 - now.second()).min(30)));

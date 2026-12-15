@@ -271,7 +271,7 @@ impl RolanApp {
 
     /// 是否应该播放动效（PRD §5.3.6：遵循系统"动画效果"开关）。
     pub fn animations_enabled(&self) -> bool {
-        self.store.settings().appearance.respect_system_animation
+        self.jobs.glass && self.store.settings().appearance.respect_system_animation
             && self.services.capabilities.animations_enabled
     }
 
@@ -419,7 +419,14 @@ impl RolanApp {
                 );
             }
         }
-        if after.summon != before.summon {self.register_hotkeys();}
+        if after.summon.search_hotkey != before.summon.search_hotkey {self.register_hotkeys();}
+        if after.summon.edge_dock!=before.summon.edge_dock {rolan_platform_windows::wake();}
+        if after.general.exclude_from_capture!=before.general.exclude_from_capture {
+            if let Some(hwnd)=self.native_window{
+                if !self.services.backdrop.set_exclude_from_capture(hwnd,after.general.exclude_from_capture){self.warn("系统未应用防截屏偏好");}
+            }
+        }
+        if after.search.search_installed_apps && !before.search.search_installed_apps{self.jobs.scan(false);}
         self.save_if_changed(false);
     }
 
@@ -448,6 +455,17 @@ impl RolanApp {
     /// 呼出面板。`foreground` 为 None 时自动向平台层询问当前前台窗口。
     ///
     /// 走 `SW_SHOWNA`/`SW_SHOW` 而不是重建窗口（PRD §5.1.7 离屏预热的另一半）。
+    pub fn restore_position(&mut self, summon:bool){
+        let Some(handle)=self.native_window else{return;};
+        let mut geometry=self.store.settings().panel.clone();
+        if summon {
+            geometry.monitor_key=self.monitors.target_monitor(self.store.settings().summon.monitor_strategy,self.services.window.cursor_position()).map(|m|m.key.clone());
+        }
+        if let Some((_,rect))=rolan_core::geometry::resolve_panel_rect(&geometry,&self.monitors){
+            self.services.window.set_bounds(handle,rect);
+        }
+    }
+
     pub fn show_panel(&mut self, foreground: Option<u64>) {
         if !self.jobs.enabled{return;}
         if self.should_suppress_for_fullscreen() {
@@ -458,7 +476,10 @@ impl RolanApp {
         let foreground = foreground.or_else(|| self.services.foreground.current());
         let lock = self.store.settings().general.lock_when_hidden;
         let was_hidden = !self.session.is_visible();
-        self.session.show(foreground, lock);
+        if was_hidden {
+            self.restore_position(true);
+            self.session.show(foreground, lock);
+        }
         if was_hidden {
             self.summon_epoch = self.summon_epoch.wrapping_add(1);
         }
@@ -473,7 +494,7 @@ impl RolanApp {
                 .window
                 .show(handle, rolan_platform::ShowMode::Activate);
         }
-        if lock {
+        if lock && self.session.is_locked() {
             self.try_unlock();
         }
     }
@@ -497,9 +518,10 @@ impl RolanApp {
 
     /// 呼出 / 隐藏切换（托盘左键与呼出键）。
     pub fn toggle_panel(&mut self, foreground: Option<u64>) {
-        if self.session.is_visible() {
+        if self.session.is_visible() && !self.is_peeking() {
             self.hide_panel();
         } else {
+            if self.is_peeking(){self.undock();}
             self.show_panel(foreground);
         }
     }
@@ -536,12 +558,24 @@ impl RolanApp {
     }
 
     /// 当前应该画出来的格子。
-    pub fn cells(&mut self) -> Vec<CellView> {
+    pub fn cell_count(&self)->usize{
+        if self.session.mode()==PanelMode::Search {self.session.hits().len()}
+        else {self.store.selected_group().map_or(0,|g|g.items.len())}
+    }
+    pub fn reveal_cursor(&mut self){
+        let metrics=self.grid_metrics();
+        let y=metrics.cell_origin(self.session.cursor()).1;
+        let bottom=y+metrics.cell_height;
+        if y<self.scroll_top{self.scroll_top=y.max(0.);}
+        else if bottom>self.scroll_top+self.grid_viewport_h{self.scroll_top=(bottom-self.grid_viewport_h).max(0.);}
+    }
+    pub fn cells(&mut self)->Vec<CellView>{self.cells_range(0..self.cell_count())}
+    pub fn cells_range(&mut self,range:std::ops::Range<usize>) -> Vec<CellView> {
         let allow_favicon = self.store.settings().general.fetch_favicons;
         let icon_pixels = self.theme.icon_size.pixel_request(2.0);
         match self.session.mode() {
             PanelMode::Search => {
-                let hits: Vec<_> = self.session.hits().to_vec();
+                let hits: Vec<_> = self.session.hits().get(range).unwrap_or_default().to_vec();
                 hits.into_iter()
                     .map(|hit| {
                         let icon = icons::fallback_icon_for(hit.kind);
@@ -565,7 +599,7 @@ impl RolanApp {
                 let items: Vec<_> = self
                     .store
                     .selected_group()
-                    .map(|g| g.items.clone())
+                    .map(|g| g.items.get(range).unwrap_or_default().to_vec())
                     .unwrap_or_default();
                 items
                     .into_iter()
@@ -574,8 +608,8 @@ impl RolanApp {
                             .system_action
                             .map(SystemAction::icon_name)
                             .unwrap_or_else(|| icons::fallback_icon_for(item.kind));
-                        let request = IconRequest::from_item(&item, icon_pixels);
-                        let icon_file = self.resolve_icon_file(&request);
+                        let icon_file=if item.needs_review || item.is_broken() || item.target.starts_with(r"\\") || matches!(item.kind,ItemKind::Url|ItemKind::SystemAction|ItemKind::ShellUri) && item.custom_icon.is_none(){None}
+                        else {self.resolve_icon_file(&IconRequest::from_item(&item,icon_pixels))};
                         let hotkey_label = item.hotkey.map(|hk| hk.display());
                         CellView {
                             item_id: item.id.clone(),
@@ -703,7 +737,7 @@ impl RolanApp {
 
     /// 滚动网格。返回是否需要重绘。
     pub fn scroll_grid(&mut self, delta: f32, viewport_height: f32) -> bool {
-        let count = self.cells().len();
+        let count = self.cell_count();
         let content = self.grid_metrics().content_height(count);
         let max = (content - viewport_height).max(0.0);
         let next = (self.scroll_top - delta).clamp(0.0, max);
@@ -742,6 +776,7 @@ impl RolanApp {
 
     /// 重算搜索结果。
     pub fn refresh_search(&mut self) {
+        self.scroll_top=0.;
         let query = self.session.query().to_string();
         let hits = match QueryMode::parse(&query) {
             QueryMode::Empty | QueryMode::Command(_) => Vec::new(),
@@ -767,8 +802,8 @@ impl RolanApp {
 
     /// 启动第 `index` 个格子。
     pub fn activate_index(&mut self, index: usize) {
-        let cells = self.cells();
-        let Some(cell) = cells.get(index) else {
+        let cells=self.cells_range(index..index+1);
+        let Some(cell)=cells.first() else {
             return;
         };
         if cell.from_installed {
@@ -833,8 +868,8 @@ impl RolanApp {
     // ---------------- 右键菜单 ----------------
 
     pub fn open_context_menu(&mut self, index: usize, position: Point<Pixels>) {
-        let cells = self.cells();
-        if let Some(cell) = cells.get(index) {
+        let cells=self.cells_range(index..index+1);
+        if let Some(cell)=cells.first() {
             self.context_menu = Some(ContextMenu {
                 index,
                 item_id: cell.item_id.clone(),
@@ -1181,8 +1216,8 @@ impl RolanApp {
 
     /// 当前面板所在显示器。
     pub fn current_monitor(&self) -> Option<&rolan_core::geometry::MonitorInfo> {
-        self.monitors
-            .target_monitor(self.store.settings().summon.monitor_strategy, None)
+        self.store.settings().panel.monitor_key.as_deref().and_then(|key|self.monitors.by_key(key))
+           .or_else(||self.monitors.target_monitor(self.store.settings().summon.monitor_strategy,self.services.window.cursor_position()))
     }
 
     /// 把面板吸附到某条边。
@@ -1228,7 +1263,9 @@ impl RolanApp {
             return false;
         };
         // 排序模式与拖拽中冻结（PRD §5.1.3b）
-        let frozen = self.session.mode() == PanelMode::Reorder || self.session.is_reordering();
+        let frozen = self.session.mode() == PanelMode::Reorder || self.session.is_reordering() || self.reorder_mod_held
+            || self.jobs.verifying||self.jobs.dialog||self.jobs.pending.is_some()||self.screen!=Screen::Panel;
+        if self.should_suppress_for_fullscreen(){return false;}
         // 每次 tick 前刷新鼠标坐标（不装钩子，只主动查询）
         self.cursor_position = self.services.window.cursor_position();
         let cursor = self.cursor_position;
@@ -1247,6 +1284,10 @@ impl RolanApp {
         };
         match action {
             DockAction::Reveal(rect) => {
+                if !self.session.is_visible(){
+                    let lock=self.store.settings().general.lock_when_hidden;
+                    self.session.show(None,lock);self.summon_epoch=self.summon_epoch.wrapping_add(1);
+                }
                 self.services.window.set_bounds(handle, rect);
                 // 滑出不抢焦点（PRD §5.3.2 是鼠标操作，不该打断打字）
                 self.services
@@ -1254,6 +1295,7 @@ impl RolanApp {
                     .show(handle, rolan_platform::ShowMode::NoActivate);
             }
             DockAction::Conceal(rect) => {
+                self.session.note_launch();self.session.hide();
                 self.services.window.set_bounds(handle, rect);
             }
         }
@@ -1274,6 +1316,7 @@ impl RolanApp {
         if self.context_menu.is_some() {
             return false;
         }
+        self.session.note_launch(); // Blur must not steal focus from the new target.
         self.hide_panel();
         true
     }
@@ -1344,7 +1387,7 @@ impl RolanApp {
     pub fn on_grid_mouse_move(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
         let point = self.to_grid_point(event.position);
         let metrics = self.grid_metrics();
-        let count = self.cells().len();
+        let count = self.cell_count();
         let mut dirty = false;
         if event.pressed_button == Some(MouseButton::Left) {
             // 拖动过程中实时复核：漏掉 modifiers_changed 也能起拖
@@ -1390,7 +1433,7 @@ impl RolanApp {
         }
         let point = self.to_grid_point(event.position);
         let metrics = self.grid_metrics();
-        let count = self.cells().len();
+        let count = self.cell_count();
         if metrics.hit_test(point, count).is_none() {
             let multi = multi_select_held(
                 event.modifiers.control,
@@ -1541,7 +1584,7 @@ impl RolanApp {
             }
             return;
         }
-        let count = self.cells().len();
+        let count = self.cell_count();
         self.session.move_cursor(delta, count);
     }
 
@@ -1561,8 +1604,8 @@ impl RolanApp {
     }
 
     /// 供窗口初始化时把焦点交给面板。
-    pub fn focus_panel(&self, window: &mut Window) {
-        window.focus(&self.focus);
+    pub fn focus_panel(&self, window: &mut Window, cx:&mut gpui::App) {
+        window.focus(&self.focus,cx);
     }
 }
 

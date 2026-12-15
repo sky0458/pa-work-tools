@@ -3,7 +3,12 @@ New-Item -ItemType Directory -Path dist | Out-Null
 Copy-Item target/release/pa-work-tools.exe dist/
 Copy-Item README.md,docs/*.txt,docs/*.md,Cargo.lock dist/
 $exe = (Resolve-Path dist/pa-work-tools.exe).Path
-$smoke = Start-Process -FilePath $exe -ArgumentList '--check-package' -Wait -PassThru
+$smoke = Start-Process -FilePath $exe -WorkingDirectory (Resolve-Path dist).Path -ArgumentList '--check-package' -PassThru
+if (!$smoke.WaitForExit(60000)) { $smoke.Kill(); throw 'Desktop smoke timed out' }
 if ($smoke.ExitCode -ne 0) { throw "Application entry point failed: $($smoke.ExitCode)" }
+Move-Item dist/desktop-smoke.txt .
+Get-Content desktop-smoke.txt
+if (!(Select-String -Path desktop-smoke.txt -Pattern 'GPUI desktop lifecycle completed' -Quiet)) { throw 'GPUI smoke did not finish' }
+if (@(Select-String -Path desktop-smoke.txt -SimpleMatch -Pattern 'dispatch_to_visible_and_focus_requested_us=').Count -ne 6) { throw 'Missing summon probes' }
 $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
 "$hash  pa-work-tools.exe" | Set-Content dist/SHA256SUMS -Encoding ascii

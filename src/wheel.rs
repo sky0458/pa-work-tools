@@ -108,6 +108,7 @@ impl Wheel {
                         Event::Message(msg) | Event::Notice(msg) => s.message = msg,
                         Event::Stopped => break,
                     }
+                    drop(s);crate::status_changed();
                 }
                 worker.stop();
                 drop(instance);

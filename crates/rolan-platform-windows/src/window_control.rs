@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 面板窗口的显隐与几何控制（PRD §5.1.7、§5.1.5、§5.3.4）。
 //!
 //! `SW_SHOWNA` / `SW_HIDE` 是 PRD 指定的呼出路径：**不重建窗口**，
@@ -113,7 +114,7 @@ impl WindowControl for WindowsWindowControl {
                 rect.top,
                 rect.width(),
                 rect.height(),
-                SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0),
+                SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER,
             )
             .is_ok()
         }

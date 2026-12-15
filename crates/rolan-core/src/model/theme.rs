@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 主题与设计令牌（PRD §5.7.1–5.7.3、§8.3）。
 //!
 //! 7 套主题沿用 macOS 版的 id 与配色：
@@ -28,7 +29,7 @@ pub mod tokens {
     /// 自适应列宽摊回上限（Swift `adaptive maximum = min + 24`）
     pub const GRID_MAX_STRETCH: f32 = 24.0;
     /// 呼出动效时长（毫秒）
-    pub const ANIM_SUMMON_MS: u64 = 160;
+    pub const ANIM_SUMMON_MS: u64 = 100;
     /// 隐藏动效时长（毫秒）
     pub const ANIM_HIDE_MS: u64 = 120;
     /// 悬停动效时长（毫秒）
@@ -586,7 +587,7 @@ mod tests {
         assert_eq!(tokens::RADIUS_KEYCAP, 5.0);
         assert_eq!(tokens::PANEL_DEFAULT, (720.0, 460.0));
         assert_eq!(tokens::PANEL_MIN, (420.0, 300.0));
-        assert_eq!(tokens::ANIM_SUMMON_MS, 160);
+        assert!(tokens::ANIM_SUMMON_MS<=120);
         assert_eq!(tokens::ANIM_HIDE_MS, 120);
     }
 }

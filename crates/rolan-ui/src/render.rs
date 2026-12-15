@@ -35,6 +35,7 @@ const HEADER_HEIGHT: f32 = 44.0;
 impl Render for RolanApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.save_if_changed(false);
+        self.store.drain_events();
         let theme=self.theme;
         if self.restricted() || self.jobs.pending.is_some() {
             return self.gate(cx).into_any_element();
@@ -102,13 +103,13 @@ impl Render for RolanApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::actions::MoveDown, _window, cx| {
-                let count = this.cells().len();
-                this.session.move_cursor(1, count);
+                let count = this.cell_count();
+                this.session.move_cursor(1, count);this.reveal_cursor();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::actions::MoveUp, _window, cx| {
-                let count = this.cells().len();
-                this.session.move_cursor(-1, count);
+                let count = this.cell_count();
+                this.session.move_cursor(-1, count);this.reveal_cursor();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::actions::MoveRight, _window, cx| {
@@ -140,7 +141,7 @@ impl Render for RolanApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::actions::SelectAll, _window, cx| {
-                let count = this.cells().len();
+                let count = this.cell_count();
                 this.session.select_all(count);
                 cx.notify();
             }))
@@ -548,13 +549,18 @@ impl RolanApp {
     /// 内容区：空态 / 网格 / 搜索结果（PRD §8.2）。
     fn render_content(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        let cells = self.cells();
+        let count=self.cell_count();
         let metrics = self.grid_metrics();
+        let step=metrics.cell_height+metrics.gap_y;
+        let viewport=self.grid_viewport_h.max(1.);
+        let start=((self.scroll_top/step) as usize).saturating_sub(1).saturating_mul(metrics.columns).min(count);
+        let end=(((self.scroll_top+viewport)/step) as usize+2).saturating_mul(metrics.columns).min(count);
+        let cells=self.cells_range(start..end);
         let mode = self.session.mode();
         let scroll_top = self.scroll_top;
         let bounds_slot = self.grid_bounds_slot();
 
-        if cells.is_empty() {
+        if count==0 {
             return div()
                 .id("rolan-empty")
                 .flex_1()
@@ -605,19 +611,19 @@ impl RolanApp {
         let (slots, placeholder_slot, drag_offset, dragged) = match self.session.reorder.as_ref() {
             Some(session) if session.started => (
                 rolan_core::reorder::GridMetrics::displaced_slots(
-                    cells.len(),
+                    count,
                     session.from,
                     session.to,
                 ),
                 Some(rolan_core::reorder::GridMetrics::placeholder_slot(
-                    cells.len(),
+                    count,
                     session.from,
                     session.to,
                 )),
                 session.drag_offset(),
                 Some(session.from),
             ),
-            _ => ((0..cells.len()).collect(), None, (0.0, 0.0), None),
+            _ => (Vec::new(), None, (0.0, 0.0), None),
         };
 
         let marquee = self.session.marquee_rect();
@@ -685,7 +691,8 @@ impl RolanApp {
                     .border_dashed()
                     .border_color(theme.accent())
             }))
-            .children(cells.iter().enumerate().map(|(index, cell)| {
+            .children(cells.iter().enumerate().map(|(local, cell)| {
+                let index=start+local;
                 let slot = slots.get(index).copied().unwrap_or(index);
                 let (mut x, mut y) = metrics.cell_origin(slot);
                 let is_dragged = dragged == Some(index);
@@ -1378,6 +1385,9 @@ impl RolanApp {
                     "外观",
                     vec![
                         self.theme_picker(cx).into_any_element(),
+                        div().flex().justify_between().items_center().child("面板背景")
+                            .child(crate::slider::slider("panel-alpha",60,1,(settings.appearance.clamped_opacity()*100.).round() as u8,cx,
+                            |this,n,_|this.update_settings(|s|s.appearance.opacity=n as f32/100.))).into_any_element(),
                         self.icon_size_picker(cx).into_any_element(),
                         self.name_position_picker(cx).into_any_element(),
                     ],

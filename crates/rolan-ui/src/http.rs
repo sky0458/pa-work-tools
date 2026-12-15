@@ -10,7 +10,7 @@
 //! - 只允许在设置里打开 favicon 抓取时使用；
 //! - 不带 Cookie、不带任何本机数据，只发一个 UA；
 //! - 响应体有大小上限，避免恶意站点拖垮内存；
-//! - 跟随重定向但**不允许跨主机**：PRD §5.2.3 要求"直连目标站点，不经第三方服务"，
+//! - 关闭重定向且**不允许跨主机**：PRD §5.2.3 要求"直连目标站点，不经第三方服务"，
 //!   所以被重定向到别的域名时直接放弃；
 //! - 只接受 2xx 响应，避免把 404 页面当图片解码。
 //!
@@ -28,7 +28,7 @@ use ureq::ResponseExt as _;
 pub const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// 请求超时。favicon 不值得让后台线程等太久。
 pub const TIMEOUT_SECS: u64 = 5;
-/// 允许的重定向跳数（http→https 这类很常见）。
+/// 显式禁用自动重定向，避免首次请求即跳到第三方。
 pub const MAX_REDIRECTS: u32 = 0;
 /// User-Agent。
 pub const USER_AGENT: &str = concat!("Rolan/", env!("CARGO_PKG_VERSION"));
@@ -57,10 +57,6 @@ impl FaviconHttpClient {
 }
 
 impl HttpClient for FaviconHttpClient {
-    fn type_name(&self) -> &'static str {
-        "FaviconHttpClient"
-    }
-
     fn user_agent(&self) -> Option<&http_client::http::HeaderValue> {
         Some(&self.user_agent)
     }
