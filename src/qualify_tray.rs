@@ -6,7 +6,7 @@ use rolan_platform::{TrayCommand,tray::TrayProtocol};
 use rolan_platform_windows::tray::{TRAY_CALLBACK_MESSAGE,TRAY_ICON_ID,TRAY_KEY_SELECT};
 use windows_sys::Win32::{
     Foundation::HWND,System::Threading::GetCurrentProcessId,
-    UI::{Input::KeyboardAndMouse::{VK_ESCAPE,VK_HOME,VK_RETURN},
+    UI::{Input::KeyboardAndMouse::VK_ESCAPE,
         Shell::{NIM_DELETE,NIN_SELECT,NOTIFYICONDATAW,Shell_NotifyIconW},
         WindowsAndMessaging::*},
 };
@@ -69,6 +69,53 @@ async fn cycle_context(raw:u64,cx:&mut AsyncApp)->Result<()>{
     v4(raw,WM_CONTEXTMENU)?;
     wait(cx,Duration::from_secs(2),"WM_CONTEXTMENU did not open an actual USER32 tray menu",|_|native_menu(raw)).await
 }
+fn invoke_native_menu_item(raw:u64,label:&str)->Result<()>{
+    use windows::{core::Interface,Win32::Foundation::HWND as RustHwnd,Win32::System::Variant::VARIANT,
+        Win32::UI::Accessibility::{AccessibleObjectFromWindow,IAccessible}};
+    let (_,thread)=owned(raw)?;
+    ensure!(native_menu(raw)?,"no real native popup precedes accessibility invocation");
+    let mut menu:HWND=std::ptr::null_mut();
+    // SAFETY: pass a local output slot for enumeration on our tray thread only.
+    unsafe{EnumThreadWindows(thread,Some(find_menu),(&mut menu as *mut HWND) as isize);}
+    ensure!(!menu.is_null(),"USER32 popup window #32768 not found");
+    owned(menu as u64)?;
+    let _com=rolan_platform_windows::util::ComGuard::new();
+    let mut found=Vec::new();
+    for id in [OBJID_CLIENT,OBJID_MENU,OBJID_WINDOW]{
+        let mut acc=std::ptr::null_mut();
+        // Query the system-generated accessibility object of the test's real
+        // popup. No HWND outside this process and no synthesized system input.
+        if unsafe{AccessibleObjectFromWindow(RustHwnd(menu),id as u32,&IAccessible::IID,&mut acc)}.is_err()
+            || acc.is_null(){continue;}
+        let acc=unsafe{IAccessible::from_raw(acc)};
+        let count=unsafe{acc.accChildCount()}.unwrap_or(0).min(64);
+        for i in 1..=count{
+            let child=VARIANT::from(i);
+            let Ok(name)=unsafe{acc.get_accName(&child)}else{continue;};
+            let name=name.to_string();
+            if name!=label {found.push(name);continue;}
+            if unsafe{acc.accDoDefaultAction(&child)}.is_ok(){return Ok(());}
+            if let Ok(child)=unsafe{acc.get_accChild(&child)}.and_then(|c|c.cast::<IAccessible>()){
+                unsafe{child.accDoDefaultAction(&VARIANT::from(0_i32))}?;
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!("native menu item {label} is not invokable; system menu labels={found:?}");
+}
+unsafe extern "system" fn find_menu(hwnd:HWND,output:isize)->i32{
+    let mut name=[0u16;24];
+    // SAFETY: writable local buffers, synchronous EnumThreadWindows callback.
+    unsafe{
+        let length=GetClassNameW(hwnd,name.as_mut_ptr(),name.len() as i32).max(0) as usize;
+        if length!=0 && String::from_utf16_lossy(&name[..length])=="#32768" && IsWindowVisible(hwnd)!=0{
+            *(output as *mut HWND)=hwnd;
+            return 0;
+        }
+    }
+    1
+}
+
 async fn close_context(raw:u64,cx:&mut AsyncApp)->Result<()>{
     wait(cx,Duration::from_secs(2),"native tray menu did not close",|_|Ok(!native_menu(raw)?)).await
 }
@@ -90,8 +137,7 @@ pub async fn exercise(main:WindowHandle<Home>,panel:Panel,cx:&mut AsyncApp,home:
     close_context(raw,cx).await?;
     ensure!(commands(panel,cx)?.is_empty(),"Escape selected a command or a duplicate menu remained");
     cycle_context(raw,cx).await?;
-    menu_key(raw,VK_HOME)?;
-    menu_key(raw,VK_RETURN)?;
+    invoke_native_menu_item(raw,"显示工作台")?;
     close_context(raw,cx).await?;
     take(panel,cx,TrayCommand::Workbench,"native menu selection did not return the Workbench command").await?;
     main.update(cx,|h,w,cx|h.tray(TrayCommand::Workbench,w,cx))?;
