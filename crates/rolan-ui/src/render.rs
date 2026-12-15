@@ -51,14 +51,19 @@ fn menu_bounds(at:Point<Pixels>, viewport:Size<Pixels>, count:usize)->Bounds<Pix
 pub enum CheckControl { RemoveRow, Confirm, Cancel, Pin }
 #[doc(hidden)]
 #[derive(Clone, Default)]
-pub struct PackageControls(Rc<Cell<[Option<Bounds<Pixels>>;4]>>);
+pub struct PackageControls{
+    marks:Rc<Cell<[Option<Bounds<Pixels>>;4]>>,
+    stale_blur:Rc<Cell<usize>>,
+}
 impl PackageControls {
     pub fn take(&self, control:CheckControl)->Option<Bounds<Pixels>> {
-        let mut all=self.0.get();
+        let mut all=self.marks.get();
         let value=all[control as usize].take();
-        self.0.set(all);
+        self.marks.set(all);
         value
     }
+    pub fn stale_blur_count(&self)->usize{self.stale_blur.get()}
+    pub fn record_stale_blur(&self){self.stale_blur.set(self.stale_blur.get()+1);}
 }
 
 #[derive(Clone)]
@@ -1029,9 +1034,9 @@ impl RolanApp {
     fn measure(&self, control:CheckControl)->Option<gpui::AnyElement>{
         let probe=self.package_controls.clone()?;
         Some(canvas(move|bounds,_,_|{
-            let mut all=probe.0.get();
+            let mut all=probe.marks.get();
             all[control as usize]=Some(bounds);
-            probe.0.set(all);
+            probe.marks.set(all);
         },|_,_,_,_|{}).absolute().size_full().into_any_element())
     }
 

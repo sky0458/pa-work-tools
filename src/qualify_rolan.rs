@@ -19,9 +19,10 @@ const NATIVE_DEADLINE:Duration=Duration::from_secs(2);
 
 pub struct Reopen {
     paths:DataPaths, drop_group:Id, removed:[Id;2], kept:[Id;2], source:PathBuf, position:(i32,i32),
+    stale_blur:usize,
 }
 impl Reopen {
-    pub fn reopen_profile(self)->Result<()>{
+    pub fn reopen_profile(self)->Result<usize>{
         let loaded=Repository::new(self.paths).load();
         ensure!(matches!(loaded.source,LoadSource::DataFile),"expected actual primary profile");
         let saved=loaded.database;
@@ -32,7 +33,7 @@ impl Reopen {
         ensure!(std::fs::read(self.source)?==b"NOT A PROGRAM","removal touched the source shortcut");
         ensure!(saved.settings.summon.desktop_entry_position==Some(self.position),"badge drag did not persist");
         ensure!(!saved.settings.summon.pinned,"unpin did not persist");
-        Ok(())
+        Ok(self.stale_blur)
     }
 }
 
@@ -477,5 +478,5 @@ pub async fn exercise(main:Workbench,panel:Panel,cx:&mut AsyncApp,root:&Path,pee
         cx.notify();
     })?;
     let paths=panel.update(cx,|p,_,_|p.store.paths().unwrap().clone())?;
-    Ok(Reopen{paths,drop_group,removed,kept,source,position})
+    Ok(Reopen{paths,drop_group,removed,kept,source,position,stale_blur:probe.stale_blur_count()})
 }

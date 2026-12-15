@@ -1512,6 +1512,14 @@ impl RolanApp {
         }
     }
 
+    /// GPUI queues Windows activation notifications. By delivery a window
+    /// might have been hidden and reopened, so the notification is a wake,
+    /// not a verdict on which HWND still has the foreground.
+    pub fn activation_now(&self, win:&Window)->bool {
+        self.native_window.and_then(|hwnd|self.services.foreground.current().map(|current|current==hwnd))
+            .unwrap_or_else(||win.is_window_active())
+    }
+
     /// Called from the native activation observer, only for this Rolan view.
     pub fn on_window_active_changed(&mut self, active: bool) -> bool {
         let down=!active && self.eligible_for_automatic_blur()

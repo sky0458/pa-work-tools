@@ -243,7 +243,8 @@ fn main()->anyhow::Result<()>{
                     sample_us.len(),sample_us[sample_us.len()/2],sample_us[(sample_us.len()*95).div_ceil(100)-1],sample_us.last().unwrap()));
                 let check=qualify_rolan::exercise(main,panel,cx,&desk.root,peer).await.expect("native Rolan desktop contract");
                 assert!(close_if_durable(panel,cx).await,"temporary profile was not flushed");
-                check.reopen_profile().expect("durable Rolan add/remove verification");
+                let stale_blur=check.reopen_profile().expect("durable Rolan add/remove verification");
+                report.push_str(&format!("\nRolan stale GPUI blur notifications ignored using current Win32 foreground: {stale_blur}"));
                 report.push_str("\nRolan R: real Win32 clicks open only the focused, searchable quick-launch HWND; hidden and visible Workbench page/placement/activation untouched");
                 report.push_str("\nRolan context menu: actual right-click and release, isolated remove confirmation/cancel, Browse/Search, source sentinels and reopened data");
                 report.push_str("\nRolan feedback: actual drop and removal toasts clear on idle; close/reopen drops transient feedback");
@@ -265,7 +266,8 @@ fn main()->anyhow::Result<()>{
                     let now=std::time::Instant::now();
                     if p.waiting_for_ctrl_release() && ctrl_deadline.is_none_or(|at|now>=at){
                         ctrl_deadline=None;
-                        dirty|=p.tick_ctrl_release(w.is_window_active(),now);
+                        let active=p.activation_now(w);
+                        dirty|=p.tick_ctrl_release(active,now);
                         if p.waiting_for_ctrl_release(){
                             let delay=std::time::Duration::from_millis(24);
                             ctrl_deadline=Some(now+delay);
@@ -422,8 +424,12 @@ fn bind_lifecycle(panel:&mut RolanApp,win:&mut Window,cx:&mut Context<RolanApp>)
     let record=panel.hotkey_focus_handle();
     cx.on_blur(&record,win,|p,_,cx|{p.end_item_capture();cx.notify();}).detach();
     cx.observe_window_activation(win,|panel,win,cx|{
-        if !win.is_window_active(){panel.end_item_capture();}
-        if panel.on_window_active_changed(win.is_window_active()){cx.notify();}
+        let active=panel.activation_now(win);
+        if active && !win.is_window_active(){
+            if let Some(probe)=&panel.package_controls{probe.record_stale_blur();}
+        }
+        if !active{panel.end_item_capture();}
+        if panel.on_window_active_changed(active){cx.notify();}
     }).detach();
     cx.observe_window_bounds(win,|panel,win,_|{
         if !panel.session.is_visible() || panel.is_peeking(){return;}
