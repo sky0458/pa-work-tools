@@ -175,7 +175,7 @@ async function launcherAction(action, button) {
 function reorderHandles() {
   const root=$('items');
   if(library().locked||search)return;
-  for(const knob of root.querySelector('[data-drag]')) {
+  for(const knob of root.querySelectorAll('[data-drag]')) {
     knob.onpointerdown=event=>{
       if(event.button!==0)return;
       const source=knob.closest('.tile');

@@ -55,6 +55,12 @@ for(const [name, engine, windows] of [['chromium',chromium,true],['webkit',webki
     await page.goto(pathToFileURL(resolve('web/index.html')).href);
     const go=key=>page.locator('nav [data-page="'+key+'"]').click();
     const action=key=>page.locator('[data-do="'+key+'"]').first().click();
+    const checkTiles=async count=>{
+      await page.locator('#modal').waitFor({state:'hidden'});
+      const handles=page.locator('#items [data-drag]');
+      assert.equal(await handles.count(),count);
+      assert.equal(await handles.evaluateAll(all=>all.every(el=>typeof el.onpointerdown==='function')),true);
+    };
     await page.locator('.deck .card').first().waitFor();
     assert.equal(await page.locator('.deck .card').count(),4);
     assert.equal(await page.locator('#status-wheel').innerText(),windows?'未启用':'仅 Windows');
@@ -72,11 +78,13 @@ for(const [name, engine, windows] of [['chromium',chromium,true],['webkit',webki
     await page.locator('[name="ids"]').first().check();
     await page.locator('#submit').click();
     await page.locator('.tile').waitFor();
+    await checkTiles(1);
     await action('add');
     await page.locator('[name="name"]').fill('工具 <img src=x>');
     await page.locator('#target').fill('https://example.invalid/');
     await page.locator('#submit').click();
     await page.locator('.tile').nth(1).waitFor();
+    await checkTiles(2);
     assert.equal(await page.locator('.tile img').count(),0);
     await page.locator('#query').fill('gj');
     await page.locator('#query').press('Enter');
@@ -88,6 +96,7 @@ for(const [name, engine, windows] of [['chromium',chromium,true],['webkit',webki
     assert.equal(await page.locator('[name="ids"]:checked').count(),2);
     await page.locator('#cancel').click();
     await action('lock');
+    await checkTiles(0);
     assert.equal(await page.locator('[data-do="add"]').isDisabled(),true);
     await go('settings');
     await page.locator('#glass').click();
