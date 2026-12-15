@@ -116,15 +116,15 @@ function Hold-Until([Diagnostics.Stopwatch]$timer,[int]$milliseconds) {
         Start-Sleep -Milliseconds ([Math]::Max(1,[Math]::Min(200,$milliseconds-$timer.ElapsedMilliseconds)))
     }
 }
-function Assert-WindowState([IntPtr]$home,[IntPtr]$panel,[bool]$wantHome,[bool]$wantPanel) {
-    if ([PaMemoryProbe]::IsWindowVisible($home) -ne $wantHome -or
-        [PaMemoryProbe]::IsIconic($home) -or
+function Assert-WindowState([IntPtr]$workbenchWindow,[IntPtr]$panel,[bool]$wantHome,[bool]$wantPanel) {
+    if ([PaMemoryProbe]::IsWindowVisible($workbenchWindow) -ne $wantHome -or
+        [PaMemoryProbe]::IsIconic($workbenchWindow) -or
         [PaMemoryProbe]::IsWindowVisible($panel) -ne $wantPanel) {
         throw "Window state mismatch: expected Workbench=$wantHome and Rolan=$wantPanel."
     }
 }
 function Measure-Stage([Diagnostics.Process]$proc,[string]$variant,[int]$repeat,[string]$stage,
-                       [double]$phaseMs,[bool]$home,[bool]$panel) {
+                       [double]$phaseMs,[bool]$workbenchVisible,[bool]$panel) {
     $proc.Refresh()
     if ($proc.HasExited) { throw "Isolated process exited at $stage." }
     $counters = [PaMemoryProbe+Ex2]::new()
@@ -144,7 +144,7 @@ function Measure-Stage([Diagnostics.Process]$proc,[string]$variant,[int]$repeat,
     }
     $rows.Add([pscustomobject][ordered]@{
         variant=$variant; repeat=$repeat; stage=$stage; processAgeMs=[Math]::Round(([DateTime]::Now-$proc.StartTime).TotalMilliseconds)
-        phaseMs=[Math]::Round($phaseMs); workbenchVisible=$home; rolanVisible=$panel; extendedCounters=$extended
+        phaseMs=[Math]::Round($phaseMs); workbenchVisible=$workbenchVisible; rolanVisible=$panel; extendedCounters=$extended
         workingSetMiB=[Math]::Round($resident/1MB,3)
         privateWorkingSetMiB=$(if($null -ne $privateResident){[Math]::Round($privateResident/1MB,3)})
         privateCommitMiB=[Math]::Round($commit/1MB,3)
@@ -178,30 +178,30 @@ function Run-Variant([string]$variant,[string]$exe,[int]$repeat) {
     $proc = [Diagnostics.Process]::Start($psi)
     try {
         $id = [uint32]$proc.Id
-        $home = Wait-State $proc "$variant initial visible Workbench" {
+        $workbenchWindow = Wait-State $proc "$variant initial visible Workbench" {
             [PaMemoryProbe]::Find($id,'PA Work Tools',$false,$true)
         }
         $startup = $start.Elapsed.TotalMilliseconds
         $panel = Wait-State $proc "$variant prewarmed launcher HWND" {
             [PaMemoryProbe]::Find($id,'Rolan · 快速启动台',$false,$false)
         }
-        Assert-WindowState $home $panel $true $false
+        Assert-WindowState $workbenchWindow $panel $true $false
         Measure-Stage $proc $variant $repeat 'cold-main' $startup $true $false
         Hold-Until $start ([int]$startup + 2000)
-        Assert-WindowState $home $panel $true $false
+        Assert-WindowState $workbenchWindow $panel $true $false
         Measure-Stage $proc $variant $repeat 'cold-main+2s' ($start.Elapsed.TotalMilliseconds-$startup) $true $false
 
         $tray = Wait-State $proc "$variant notification owner" {
             [PaMemoryProbe]::Find($id,'RolanTrayWindow',$true,$false)
         }
-        [PaMemoryProbe]::Signal($id,$home,[PaMemoryProbe]::WM_CLOSE,0,0)
+        [PaMemoryProbe]::Signal($id,$workbenchWindow,[PaMemoryProbe]::WM_CLOSE,0,0)
         $null = Wait-State $proc "$variant close Workbench to tray" {
-            ![PaMemoryProbe]::IsWindowVisible($home) -and ![PaMemoryProbe]::IsIconic($home)
+            ![PaMemoryProbe]::IsWindowVisible($workbenchWindow) -and ![PaMemoryProbe]::IsIconic($workbenchWindow)
         }
         $idle = [Diagnostics.Stopwatch]::StartNew()
         foreach ($seconds in @(0,30,60)) {
             Hold-Until $idle ($seconds*1000)
-            Assert-WindowState $home $panel $false $false
+            Assert-WindowState $workbenchWindow $panel $false $false
             Measure-Stage $proc $variant $repeat "tray+${seconds}s" $idle.Elapsed.TotalMilliseconds $false $false
         }
 
@@ -215,7 +215,7 @@ function Run-Variant([string]$variant,[string]$exe,[int]$repeat) {
         $summonMs = $summon.Elapsed.TotalMilliseconds
         $stay = [Diagnostics.Stopwatch]::StartNew()
         Hold-Until $stay 1000
-        Assert-WindowState $home $panel $false $true
+        Assert-WindowState $workbenchWindow $panel $false $true
         Measure-Stage $proc $variant $repeat 'rolan+1s' $stay.Elapsed.TotalMilliseconds $false $true
         [PaMemoryProbe]::Signal($id,$panel,[PaMemoryProbe]::WM_CLOSE,0,0)
         $null = Wait-State $proc "$variant close first launcher" { ![PaMemoryProbe]::IsWindowVisible($panel) }
@@ -224,17 +224,17 @@ function Run-Variant([string]$variant,[string]$exe,[int]$repeat) {
             [PaMemoryProbe]::Signal($id,$tray,[PaMemoryProbe]::WM_APP_TRAY,$w,$l)
             $null = Wait-State $proc "$variant cycle $n reveal" { [PaMemoryProbe]::IsWindowVisible($panel) }
             Start-Sleep -Milliseconds 120 # expose several frames, not an invisible create/destroy loop
-            Assert-WindowState $home $panel $false $true
+            Assert-WindowState $workbenchWindow $panel $false $true
             [PaMemoryProbe]::Signal($id,$panel,[PaMemoryProbe]::WM_CLOSE,0,0)
             $null = Wait-State $proc "$variant cycle $n close" { ![PaMemoryProbe]::IsWindowVisible($panel) }
             if ($n -in @(5,10,20)) {
-                Assert-WindowState $home $panel $false $false
+                Assert-WindowState $workbenchWindow $panel $false $false
                 Measure-Stage $proc $variant $repeat "closed-$n" 0 $false $false
             }
         }
         $post = [Diagnostics.Stopwatch]::StartNew()
         Hold-Until $post 10000
-        Assert-WindowState $home $panel $false $false
+        Assert-WindowState $workbenchWindow $panel $false $false
         Measure-Stage $proc $variant $repeat 'post-cycles+10s' $post.Elapsed.TotalMilliseconds $false $false
         $runs.Add([pscustomobject]@{variant=$variant;repeat=$repeat;startupFirstVisibleMs=[Math]::Round($startup,1);
             trayToFirstVisibleMs=[Math]::Round($summonMs,1)})
@@ -268,7 +268,7 @@ try {
         Run-Variant 'candidate' $candidate 2
     }
 } catch {
-    $runFailure = $_.Exception.Message
+    $runFailure = 'Line {0}: {1}' -f $_.InvocationInfo.ScriptLineNumber, $_.Exception.Message
 } finally {
     $summary = foreach ($stage in $stages) {
         foreach ($variant in @('baseline','candidate')) {
