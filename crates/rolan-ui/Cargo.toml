@@ -1,0 +1,29 @@
+[package]
+name = "rolan-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Rolan GPUI 界面层：面板 / 分组 / 网格 / 搜索 / 设置"
+
+[dependencies]
+rolan-core.workspace = true
+rolan-platform-windows.workspace = true
+async-channel.workspace = true
+serde_json.workspace = true
+url = "2"
+rolan-platform.workspace = true
+anyhow.workspace = true
+gpui.workspace = true
+raw-window-handle.workspace = true
+ureq.workspace = true
+futures.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+image.workspace = true
+
+[lints]
+workspace = true

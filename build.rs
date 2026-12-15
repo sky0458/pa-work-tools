@@ -42,10 +42,32 @@ fn main() {
     }
     fs::write("icons/icon.png", &png).unwrap();
     let mut ico = fs::File::create("icons/icon.ico").unwrap();
-    ico.write_all(&[0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 32, 0])
-        .unwrap();
-    ico.write_all(&(png.len() as u32).to_le_bytes()).unwrap();
-    ico.write_all(&22u32.to_le_bytes()).unwrap();
-    ico.write_all(&png).unwrap();
-    tauri_build::build();
+    let mut images = Vec::new();
+    let mut offset = 6 + 16 * 5;
+    ico.write_all(&[0,0,1,0,5,0]).unwrap();
+    for n in [16,20,24,32,256] {
+        let mut scaled = Vec::new();
+        for y in 0..n {
+            for x in 0..n {
+                let at = ((y * side / n) * side + x * side / n) * 4;
+                scaled.extend_from_slice(&pixels[at..at+4]);
+            }
+        }
+        let mut bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut bytes,n as u32,n as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&scaled).unwrap();
+        }
+        ico.write_all(&[n as u8,n as u8,0,0,1,0,32,0]).unwrap();
+        ico.write_all(&(bytes.len() as u32).to_le_bytes()).unwrap();
+        ico.write_all(&(offset as u32).to_le_bytes()).unwrap();
+        offset += bytes.len();
+        images.push(bytes);
+    }
+    for bytes in images { ico.write_all(&bytes).unwrap(); }
+    drop(ico);
+    println!("cargo:rerun-if-changed=build.rs");
+    winresource::WindowsResource::new().set_icon("icons/icon.ico").compile().expect("application icon");
 }

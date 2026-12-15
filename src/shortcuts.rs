@@ -1,11 +1,13 @@
 use crate::store::{supported, Settings};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
-use tauri_plugin_global_shortcut::Shortcut;
+use rolan_core::model::Hotkey as Shortcut;
+trait NativeKey { fn id(&self) -> u32; }
+impl NativeKey for Shortcut { fn id(&self) -> u32 { self.modifiers << 16 | self.vk_code } }
 
 pub type Bindings = BTreeMap<u32, (Shortcut, String)>;
 
-fn parse(input: &str) -> Result<Shortcut> {
+pub fn parse(input: &str) -> Result<Shortcut> {
     ensure!(input.is_ascii() && input.len() <= 70, "快捷键格式无效");
     let upper = input.to_ascii_uppercase();
     let mut parts: Vec<_> = upper.split('+').map(str::trim).collect();
@@ -31,7 +33,7 @@ fn parse(input: &str) -> Result<Shortcut> {
         (key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric())
             || matches!(
                 key,
-                "SPACE" | "ARROWLEFT" | "ARROWRIGHT" | "ARROWUP" | "ARROWDOWN"
+                "SPACE" | "LEFT" | "RIGHT" | "UP" | "DOWN" | "ARROWLEFT" | "ARROWRIGHT" | "ARROWUP" | "ARROWDOWN"
             )
             || key
                 .strip_prefix('F')
@@ -47,9 +49,7 @@ fn parse(input: &str) -> Result<Shortcut> {
         bail!("该组合由系统保留")
     }
     let canonical = format!("{}+{key}", mods.into_iter().collect::<Vec<_>>().join("+"));
-    canonical
-        .parse::<Shortcut>()
-        .map_err(|_| anyhow!("快捷键无效：{input}"))
+    Shortcut::parse(&canonical.replace("ARROW", "")).filter(|v| v.is_valid()).ok_or_else(|| anyhow!("快捷键无效：{input}"))
 }
 
 fn owner(action: &str) -> Result<&'static str> {
@@ -90,7 +90,9 @@ pub fn bindings(settings: &Settings, login: bool) -> Result<Bindings> {
         Ok(())
     };
     for (action, raw) in &settings.keys {
-        add(owner(action)?, action.clone(), raw)?;
+        let module=owner(action)?;
+        if module=="remote" && !settings.controller.global_hotkeys {continue;}
+        add(module, action.clone(), raw)?;
     }
     for item in &settings.library.items {
         add("launcher", format!("item:{}", item.id), &item.hotkey)?;

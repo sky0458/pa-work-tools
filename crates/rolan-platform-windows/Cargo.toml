@@ -1,0 +1,63 @@
+[package]
+name = "rolan-platform-windows"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Rolan Windows 平台实现：RegisterHotKey / Shell_NotifyIcon / ShellExecuteEx / AppsFolder / DWM 材质"
+
+[dependencies]
+rolan-core.workspace = true
+async-channel.workspace = true
+image.workspace = true
+rolan-platform.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62.2"
+features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Shutdown",
+    "Win32_System_DataExchange",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_System_SystemInformation",
+    "Win32_System_SystemServices",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Controls",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Environment",
+    "Win32_System_Memory",
+    "Foundation",
+    "Security_Credentials_UI",
+    "UI_ViewManagement",
+]
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.62.0"
+windows-strings = "0.5.0"
+windows-future = "0.3.2"
+
+[lints]
+workspace = true

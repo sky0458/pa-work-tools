@@ -1,0 +1,26 @@
+[package]
+name = "rolan-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Rolan 平台无关核心：数据模型、持久化、拼音搜索、拖拽排序几何"
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+time.workspace = true
+tracing.workspace = true
+pinyin.workspace = true
+uuid.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+tempfile = "3.24.0"
+
+[lints]
+workspace = true

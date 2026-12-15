@@ -1,44 +1,89 @@
 [workspace]
-members = ["wheel"]
+members = ["wheel", "probe", "crates/rolan-core", "crates/rolan-platform", "crates/rolan-platform-windows", "crates/rolan-ui"]
 resolver = "2"
+
+[workspace.package]
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.100.0"
+license = "Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.dependencies]
+rolan-core = { path = "crates/rolan-core" }
+rolan-platform = { path = "crates/rolan-platform" }
+rolan-platform-windows = { path = "crates/rolan-platform-windows" }
+
+rolan-ui = { path = "crates/rolan-ui" }
+
+anyhow = "1.0.104"
+thiserror = "2.0.19"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["preserve_order"] }
+parking_lot = "0.12.5"
+time = { version = "0.3.54", features = ["formatting", "parsing", "macros", "local-offset", "serde", "serde-well-known"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2.3"
+pinyin = "0.11.0"
+uuid = { version = "1.18.1", features = ["v4", "serde"] }
+directories = "6.0.0"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico", "bmp"] }
+smallvec = "1.15.1"
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", default-features = false }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", default-features = false }
+raw-window-handle = "0.6.2"
+ureq = { version = "3.3.0", default-features = false, features = ["rustls", "gzip"] }
+futures = "0.3.33"
+
+async-channel = "2"
 
 [package]
 name = "pa-work-tools"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
 publish = false
-description = "One local desk for launching, presentation power, Windows sessions and wheel recovery"
+description = "Windows x64 native launcher, session switcher, wheel and power workbench"
 
 [build-dependencies]
-tauri-build = { version = "2" }
 png = "0.17"
+winresource = "0.1"
 
 [dependencies]
-anyhow = "1"
+gpui.workspace = true
+gpui_platform.workspace = true
+raw-window-handle.workspace = true
+rolan-core.workspace = true
+rolan-platform.workspace = true
+rolan-platform-windows.workspace = true
+rolan-ui.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-channel.workspace = true
+uuid.workspace = true
+image.workspace = true
+tracing.workspace = true
+futures.workspace = true
 chrono = "0.4"
-pinyin = "0.11"
-rfd = "0.15"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tauri = { version = "2", features = ["tray-icon", "image-png"] }
-tauri-plugin-autostart = "2"
-tauri-plugin-global-shortcut = "2"
-tauri-plugin-single-instance = "2"
+pinyin.workspace = true
+rfd = { version = "0.15", default-features = false }
 tempfile = "3"
 url = "2"
-uuid = { version = "1", features = ["v4"] }
-
-[target.'cfg(windows)'.dependencies]
 pa-wheel = { path = "wheel" }
-windows = { version = "0.61", features = [
+windows = { version = "0.62.2", features = [
     "Win32_Foundation", "Win32_Security_Cryptography",
     "Win32_System_Threading", "Win32_System_Power", "Win32_System_SystemInformation",
     "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"
 ] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm",
+    "Win32_UI_HiDpi", "Win32_UI_Controls", "Win32_System_Threading", "Win32_Security", "Win32_System_LibraryLoader"
+] }
 
 [profile.release]
 strip = "symbols"
-
-[features]
-default = ["custom-protocol"]
-custom-protocol = ["tauri/custom-protocol"]

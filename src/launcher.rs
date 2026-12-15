@@ -103,56 +103,6 @@ impl Library {
             .collect()
     }
 
-    pub fn launch(&self, id: &str, reveal: bool) -> Result<()> {
-        let item = self
-            .items
-            .iter()
-            .find(|i| i.id == id)
-            .context("启动项已不存在")?;
-        let path = Path::new(&item.target);
-        ensure!(valid_target(&item.target), "目标不合法");
-        let target = if path.is_absolute() {
-            ensure!(path.try_exists()?, "本地项目已移动或删除，请编辑路径");
-            if reveal {
-                path.parent()
-                    .and_then(Path::to_str)
-                    .context("没有上级目录")?
-            } else {
-                &item.target
-            }
-        } else {
-            ensure!(!reveal, "网址没有本地目录");
-            &item.target
-        };
-        // One validated argument. No expansion, no shell command line, no elevation.
-        #[cfg(target_os = "macos")]
-        {
-            let mut child = std::process::Command::new("/usr/bin/open")
-                .arg(target)
-                .spawn()?;
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        #[cfg(windows)]
-        unsafe {
-            use windows::{
-                core::{HSTRING, PCWSTR},
-                Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
-            };
-            let text = HSTRING::from(target);
-            let result = ShellExecuteW(
-                None,
-                PCWSTR::null(),
-                &text,
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            );
-            ensure!(result.0 as isize > 32, "Windows 无法打开此目标");
-        }
-        Ok(())
-    }
 }
 
 /// Full spelling and initials, bounded even for adversarial polyphonic names.

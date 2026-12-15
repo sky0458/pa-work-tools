@@ -33,6 +33,24 @@ pub struct Settings {
     pub plan: Plan,
     pub library: Library,
     pub floating: bool,
+    #[serde(default)]
+    pub controller: crate::floating::Options,
+    #[serde(default)]
+    pub login_visible: bool,
+    #[serde(default)]
+    pub remember_page: bool,
+    #[serde(default)]
+    pub last_page: String,
+}
+
+fn default_keys() -> BTreeMap<String,String> {
+    let mut keys = BTreeMap::from([
+        ("launcher".into(),"Alt+Space".into()),
+        ("previous".into(), "Ctrl+Alt+Shift+ArrowLeft".into()),
+        ("next".into(), "Ctrl+Alt+Shift+ArrowRight".into()),
+    ]);
+    for n in 1..=9 { keys.insert(format!("slot:{n}"), format!("Alt+Shift+{n}")); }
+    keys
 }
 
 impl Default for Settings {
@@ -52,11 +70,15 @@ impl Default for Settings {
         Self {
             version: 1,
             modules,
-            keys: BTreeMap::new(),
+            keys: default_keys(),
             glass: false,
             plan: Plan::default(),
             library: Library::default(),
-            floating: false,
+            floating: true,
+            controller: Default::default(),
+            login_visible: false,
+            remember_page: false,
+            last_page: String::new(),
         }
     }
 }
@@ -73,6 +95,7 @@ impl Settings {
             }
         }
         self.plan.validate()?;
+        self.controller.validate()?;
         self.library.validate()?;
         shortcuts::bindings(self, false)?;
         Ok(())

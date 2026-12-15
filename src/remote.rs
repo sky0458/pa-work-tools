@@ -269,15 +269,19 @@ pub mod native {
         use std::sync::atomic::{AtomicIsize, Ordering};
         static LAST: AtomicIsize = AtomicIsize::new(0);
         let list = sessions()?;
-        ensure!(!list.is_empty(), "当前没有可切换的 MSTSC 窗口");
         if which == "host" {
             for w in list {
                 unsafe {
                     let _ = ShowWindow(HWND(w.hwnd as *mut _), SW_MINIMIZE);
                 }
             }
+            unsafe {
+                let shell = windows::Win32::UI::WindowsAndMessaging::GetShellWindow();
+                ensure!(!shell.0.is_null() && SetForegroundWindow(shell).as_bool(), "已最小化会话，系统未允许切换桌面焦点");
+            }
             return Ok(());
         }
+        ensure!(!list.is_empty(), "当前没有可切换的 MSTSC 窗口");
         let current = unsafe { GetForegroundWindow() }.0 as isize;
         // The floating picker and the main window temporarily take foreground focus.
         let at = list

@@ -1,0 +1,408 @@
+//! One serial durable writer plus isolated catalog, file intake, icon and launch tasks.
+//! A send wakes the UI executor; no heartbeat, unbounded icon queue or OS polling.
+use std::{path::{Path,PathBuf},sync::mpsc, time::Duration};
+use rolan_core::{model::{Database,Item,ItemKind,Id,TerminalKind,LinkState},persist::{DataPaths,Repository}};
+use rolan_platform::{AppScanner,IconProvider,IconRequest,InstalledApp,Launcher,LaunchRequest,SystemActions,UserVerifier};
+use rolan_platform_windows::{app_scan::WindowsAppScanner,launcher::WindowsLauncher,icon::WindowsIconProvider,system_action::WindowsSystemActions,biometrics::WindowsVerifier,file_track,util::expand_env};
+use crate::app::{RolanApp,Screen};
+use crate::editor::AppImportState;
+use anyhow::{Result,ensure,Context as _};
+
+#[derive(Clone)]
+pub enum Pending {
+    Open(Item),
+    Command(String),
+    Import(Database, bool),
+    Remove(Vec<Id>),
+    DeleteGroup(Id),
+    External,
+}
+pub enum Reply {
+    Done(Id,Result<Item>),
+    Verify(usize,bool),
+    Command(bool),
+    Catalog(Vec<InstalledApp>,bool),
+    Icon(String,Option<PathBuf>),
+    Add(Id,Option<usize>,Vec<Item>),
+    Saved(Result<()>),
+    Imported(Result<Database>,bool),
+    Exported(bool),
+    Reload(Result<Database>),
+}
+
+enum Write {
+    Save(Database,bool),
+    Flush(mpsc::Sender<()>),
+    Reload,
+}
+
+pub struct Jobs {
+    reply: mpsc::Sender<Reply>,
+    rx: mpsc::Receiver<Reply>,
+    scanner:std::sync::Arc<WindowsAppScanner>,
+    icons:mpsc::SyncSender<(String,IconRequest)>,
+    writer:mpsc::Sender<Write>,
+    pub pending:Option<Pending>,
+    pub dialog:bool,
+    pub verifying:bool,
+    pub busy:bool,
+    pub enabled:bool,
+    pub glass:bool,
+    pub hold:bool,
+    last_revision:u64,
+}
+fn post(tx:&mpsc::Sender<Reply>, result:Reply) {
+    if tx.send(result).is_ok() { rolan_platform_windows::wake(); }
+}
+fn version(path:&Path) -> Result<Option<u64>> {
+    use std::hash::{Hash,Hasher,DefaultHasher};
+    if !path.try_exists()? { return Ok(None); }
+    ensure!(path.metadata()?.len()<32*1024*1024,"启动台文件过大");
+    let mut hash=DefaultHasher::new();
+    std::fs::read(path)?.hash(&mut hash);
+    Ok(Some(hash.finish()))
+}
+fn writer(rx:mpsc::Receiver<Write>,tx:mpsc::Sender<Reply>,paths:DataPaths,base:i64) {
+    let repo=Repository::new(paths);
+    let mut expected=version(&repo.paths.data_file);
+    if repo.paths.data_file.is_file() {
+        if let Ok(loaded)=read_database(&repo.paths.data_file) {
+            if loaded.last_write_at != base { expected=Err(anyhow::anyhow!("外部版本已更改")); }
+        }
+    }
+    let mut next=None;
+    loop {
+        let event=next.take().or_else(|| rx.recv().ok());
+        match event {
+            Some(Write::Save(mut data,mut force))=>{
+                while let Ok(event)=rx.recv_timeout(Duration::from_millis(220)) {
+                    match event {
+                        Write::Save(newer,override_existing)=>{data=newer;force|=override_existing;}
+                        other=>{next=Some(other);break;}
+                    }
+                }
+                let result=(||->Result<()>{
+                    let actual=version(&repo.paths.data_file)?;
+                    ensure!(force || expected.as_ref().ok()==Some(&actual),"检测到外部更新");
+                    repo.save(&mut data)?;
+                    expected=version(&repo.paths.data_file);
+                    Ok(())
+                })();
+                post(&tx,Reply::Saved(result));
+            }
+            Some(Write::Reload)=>{
+                let result=read_database(&repo.paths.data_file);
+                if result.is_ok(){expected=version(&repo.paths.data_file);}
+                post(&tx,Reply::Reload(result));
+            }
+            Some(Write::Flush(done))=>{let _=done.send(());}
+            None=>break,
+        }
+    }
+}
+fn read_database(path:&Path)->Result<Database> {
+    ensure!(path.metadata()?.len()<=32*1024*1024,"文件过大");
+    let mut data:Database=serde_json::from_slice(&std::fs::read(path)?)?;
+    ensure!(data.schema_version<=rolan_core::model::SCHEMA_VERSION,"新版本备份，请升级后重试");
+    data.migrate();
+    let mut ids=std::collections::HashSet::new();
+    for g in &data.groups {
+        ensure!(ids.insert(g.id.clone()),"分组 ID 重复");
+        for item in &g.items {ensure!(ids.insert(item.id.clone()),"项目 ID 重复");}
+    }
+    Ok(data)
+}
+
+impl Jobs {
+    pub fn new(paths:DataPaths,base:i64)->Self{
+        let (reply,rx)=mpsc::channel();
+        let (icons,requests)=mpsc::sync_channel::<(String,IconRequest)>(256);
+        let out=reply.clone();
+        let dir=paths.icons_dir.clone();
+        std::thread::spawn(move ||{
+            let provider=WindowsIconProvider::new(dir,false);
+            while let Ok((key,request))=requests.recv(){
+                post(&out,Reply::Icon(key,provider.load_file(&request)));
+            }
+        });
+        let (sender,saves)=mpsc::channel();
+        let out=reply.clone();
+        std::thread::spawn(move ||writer(saves,out,paths,base));
+        Self{reply,rx,icons,scanner:Default::default(),writer:sender,pending:None,dialog:false,
+             verifying:false,busy:false,enabled:false,glass:false,hold:false,last_revision:0}
+    }
+    pub fn request_icon(&self,key:String,request:IconRequest)->bool {
+        self.icons.try_send((key,request)).is_ok()
+    }
+    pub fn scan(&self,import:bool) {
+        let (out,scanner)=(self.reply.clone(),self.scanner.clone());
+        std::thread::spawn(move ||post(&out,Reply::Catalog(scanner.scan(),import)));
+    }
+    pub fn intake(&self,group:Id,at:Option<usize>,paths:Vec<PathBuf>){
+        let (out,scanner)=(self.reply.clone(),self.scanner.clone());
+        std::thread::spawn(move ||{
+            let items=paths.into_iter().filter_map(|path|{
+                let raw=path.to_string_lossy();
+                let mut item=if rolan_core::intake::is_shortcut(&raw) {
+                    let resolved=scanner.resolve_shortcut(&raw)?;
+                    let mut item=resolved.to_item();
+                    if let Some(draft)=rolan_core::intake::draft_from_path(&resolved.target,&resolved.target,Some(Path::new(&resolved.target).is_dir())) {item.kind=draft.kind;}
+                    item
+                } else {
+                    let target=expand_env(&raw);
+                    rolan_core::intake::draft_from_path(&raw,&target,Some(Path::new(&target).is_dir()))?.into_item()
+                };
+                if item.kind.is_filesystem(){item.file_id=track(&item.target);}
+                Some(item)
+            }).collect();
+            post(&out,Reply::Add(group,at,items));
+        });
+    }
+    pub fn shutdown(&self) {
+        let (tx,rx)=mpsc::channel();
+        if self.writer.send(Write::Flush(tx)).is_ok(){let _=rx.recv_timeout(Duration::from_secs(4));}
+    }
+}
+fn track(path:&str) -> Option<rolan_core::model::FileTrack>{
+    if path.starts_with(r"\\"){return None;}
+    file_track::capture(Path::new(path))
+}
+fn launch(mut item:Item,terminal:TerminalKind)->Result<Item>{
+    ensure!(!item.needs_review,"请先检查并保存导入项目");
+    ensure!(!item.target.chars().any(char::is_control),"目标包含控制字符");
+    if let Some(action)=item.system_action.filter(|_|item.kind==ItemKind::SystemAction) {
+        let svc=WindowsSystemActions::new(rolan_platform_windows::capability::detect());
+        ensure!(svc.is_supported(action),"当前系统不支持此操作");
+        svc.perform(action)?;
+        return Ok(item);
+    }
+    match item.kind {
+        ItemKind::Url=>{
+            let url=url::Url::parse(&item.target)?;
+            ensure!(matches!(url.scheme(),"http"|"https") && url.host().is_some() && url.username().is_empty() && url.password().is_none(),"仅允许无内嵌凭据的 HTTP(S) 网址");
+        }
+        ItemKind::ShellUri=>ensure!(rolan_core::intake::is_shell_uri(&item.target),"不支持的系统位置"),
+        ItemKind::UwpApp=>ensure!(item.target.contains('!')&&!item.target.contains(['\\','/','"',' ']),"无效应用 ID"),
+        ItemKind::SystemAction=>anyhow::bail!("请选择系统操作"),
+        _=>{
+            let requested=expand_env(item.raw_target.as_deref().unwrap_or(&item.target));
+            ensure!(Path::new(&requested).is_absolute(),"请选择绝对路径");
+            let resolved=file_track::locate(item.file_id.as_ref(),&requested).context("无法定位，请右键重新定位")?;
+            if let (Some(old),Some(now))=(item.file_id.as_ref(),track(&resolved.to_string_lossy())) {
+                ensure!(*old==now,"原路径文件已替换，请重新定位");
+            }
+            item.target=resolved.to_string_lossy().into_owned();
+            if item.file_id.is_none(){item.file_id=track(&item.target);}
+        }
+    }
+    let launcher=WindowsLauncher::default();
+    let request=LaunchRequest::from_item(&item,terminal,&|tool|launcher.tool_exists(tool));
+    launcher.launch(&request)?;
+    Ok(item)
+}
+impl RolanApp {
+    pub fn restricted(&self)->bool{
+        !self.jobs.enabled || self.session.is_locked() || (self.store.settings().general.lock_when_hidden && !self.session.is_visible())
+    }
+    pub fn save_if_changed(&mut self,force:bool){
+        let revision=self.store.revision();
+        if force || (!self.jobs.hold && revision!=self.jobs.last_revision) {
+            self.jobs.last_revision=revision;
+            let _=self.jobs.writer.send(Write::Save(self.store.database().clone(),force));
+        }
+    }
+    pub fn request_open(&mut self,item:Item,confirmed:bool) {
+        if self.restricted(){self.warn("请先解锁启动台");return;}
+        if self.jobs.busy{return;}
+        if item.needs_review{self.warn("导入项尚未授权，请先编辑并保存");return;}
+        if item.is_broken() {self.warn("请右键重新定位此项目");return;}
+        if !confirmed && (item.kind==ItemKind::Script || item.launch.run_as_admin || item.system_action.is_some_and(|a|a.is_destructive())) {
+            self.jobs.pending=Some(Pending::Open(item));return;
+        }
+        let term=self.store.settings().search.terminal;
+        self.jobs.busy=true;
+        let tx=self.jobs.reply.clone();
+        std::thread::spawn(move||post(&tx,Reply::Done(item.id.clone(),launch(item,term))));
+    }
+    pub fn run_confirmed_command(&mut self,command:String){
+        if self.restricted() || !self.store.settings().general.command_mode || command.trim().is_empty() { return; }
+        self.jobs.busy=true;
+        let tx=self.jobs.reply.clone();
+        let term=self.store.settings().search.terminal;
+        std::thread::spawn(move||{
+            let launcher=WindowsLauncher::default();
+            let request=LaunchRequest::Process{
+                command:rolan_core::cmdline::terminal_command(term,&command,&|t|launcher.tool_exists(t)),working_directory:None};
+            post(&tx,Reply::Command(launcher.launch(&request).is_ok()));
+        });
+    }
+    pub fn authenticate(&mut self) {
+        if self.jobs.verifying || !self.jobs.enabled {return;}
+        self.jobs.verifying=true;
+        let epoch=self.summon_epoch;
+        let tx=self.jobs.reply.clone();
+        std::thread::spawn(move||post(&tx,Reply::Verify(epoch,WindowsVerifier.verify("解锁 PA 启动台").should_unlock())));
+    }
+    pub fn import_file(&mut self,path:PathBuf,merge:bool){
+        if self.restricted() || self.store.settings().general.layout_locked{return;}
+        let tx=self.jobs.reply.clone();
+        std::thread::spawn(move||post(&tx,Reply::Imported(read_database(&path),merge)));
+    }
+    pub fn export_file(&self,path:PathBuf) {
+        if self.restricted(){return;}
+        let tx=self.jobs.reply.clone();
+        let mut data=self.store.database().clone();
+        data.settings.general.elevated_autostart=false;
+        data.settings.general.launch_at_login=false;
+        std::thread::spawn(move||{
+            let result=serde_json::to_vec_pretty(&data).ok().is_some_and(|b|rolan_core::persist::atomic::write_atomic(&path,&b,None).is_ok());
+            post(&tx,Reply::Exported(result));
+        });
+    }
+    pub fn finish_work(&mut self)->bool {
+        let mut changed=false;
+        while let Ok(reply)=self.jobs.rx.try_recv(){
+            changed=true;
+            match reply {
+                Reply::Saved(Ok(()))=>{},
+                Reply::Saved(Err(_))=>{self.jobs.hold=true;self.jobs.pending=Some(Pending::External);}
+                Reply::Verify(epoch,ok)=>{
+                    self.jobs.verifying=false;
+                    if epoch==self.summon_epoch && self.session.is_visible() && self.jobs.enabled {
+                        if ok {self.session.unlock()}else{self.warn("验证不可用或已取消，仍保持锁定");}
+                    }
+                }
+                Reply::Catalog(apps,import)=>{
+                    self.set_installed_apps(apps.clone());
+                    if import && !self.restricted(){self.app_import=Some(AppImportState::new(apps));self.screen=Screen::AppImport;}
+                }
+                Reply::Icon(key,path)=>{ self.icon_file_memo.insert(key,path); }
+                Reply::Add(group,at,items)=>{
+                    if self.restricted() || self.store.settings().general.layout_locked{continue;}
+                    let n=self.store.insert_batch(&group,at,items);
+                    if n==0{self.warn("未找到可添加的项目")}else{self.info(format!("已添加 {n} 项"))}
+                }
+                Reply::Done(id,result)=>{
+                    self.jobs.busy=false;
+                    match result {
+                        Ok(item)=>{
+                            let id=item.id.clone();
+                            self.store.update_item(&id,|i|{
+                                i.target=item.target;i.file_id=item.file_id;i.link_state=LinkState::Ok;
+                            });
+                            self.after_launch(&id);
+                        },
+                        Err(e)=>{
+                            if e.to_string().starts_with("无法定位")||e.to_string().starts_with("原路径文件已替换"){self.store.set_link_state(&id,LinkState::Broken);}
+                            self.warn(format!("未启动：{e}"))
+                        },
+                    }
+                }
+                Reply::Command(ok)=>{
+                    self.jobs.busy=false;
+                    if ok {self.session.note_launch();if self.store.settings().summon.hide_after_launch{self.hide_panel();}}
+                    else{self.warn("命令未启动，请核查终端和系统策略");}
+                }
+                Reply::Exported(ok)=>if ok {self.info("已导出")} else {self.warn("导出失败，请检查写入权限")},
+                Reply::Imported(data,merge)=>match data{
+                    Ok(d) if !self.restricted()=>self.jobs.pending=Some(Pending::Import(d,merge)),
+                    _=>self.warn("无法预览此备份，请检查来源和格式"),
+                },
+                Reply::Reload(Ok(db))=>{self.store.replace_database(db);self.jobs.last_revision=self.store.revision();self.jobs.hold=false;self.register_hotkeys();}
+                Reply::Reload(Err(_))=>self.warn("重新加载失败，已保留本机更改"),
+            }
+        }
+        changed
+    }
+    pub fn decide(&mut self,accept:bool) {
+        if self.restricted(){return;}
+        let Some(command)=self.jobs.pending.take() else{return};
+        if let Pending::External=command {
+            if accept {self.jobs.hold=false;self.save_if_changed(true);}
+            else {let _=self.jobs.writer.send(Write::Reload);}
+            return;
+        }
+        if !accept{return;}
+        match command {
+            Pending::Command(text)=>self.run_confirmed_command(text),
+            Pending::Open(item)=>self.request_open(item,true),
+            Pending::Remove(ids)=>{self.store.remove_items(&ids);self.session.clear_selection();self.register_hotkeys();}
+            Pending::DeleteGroup(id)=>{self.store.remove_group(&id);self.register_hotkeys();}
+            Pending::Import(data,merge)=>self.apply_import(data,merge),
+            Pending::External=>{}
+        }
+    }
+}
+
+pub fn identity(item:&Item)->(ItemKind,String,Option<String>,Option<String>,Option<String>,Option<String>) {
+    let path=if item.kind==ItemKind::Url {item.target.clone()} else if item.kind==ItemKind::SystemAction {
+        format!("{:?}",item.system_action)
+    } else {item.target.to_lowercase()};
+    (item.kind,path,item.launch.arguments.clone(),item.launch.working_directory.clone(),item.launch.open_with_path.clone(),item.launch.browser_path.clone())
+}
+
+/// Imports are data, not a grant of authority. Keep local privacy, network and
+/// startup choices, discard machine identities and require review before execution.
+pub fn merge_data(current:&Database,mut incoming:Database, merge:bool)->Database {
+    use rolan_core::model::Platform;
+    let foreign=incoming.platform!=Platform::current();
+    let mut next=current.clone();
+    if !merge {
+        next.groups.clear();
+        next.settings.appearance=incoming.settings.appearance;
+        next.settings.appearance.opacity=next.settings.appearance.clamped_opacity();
+    }
+    let mut ids=std::collections::HashSet::new();
+    for g in &next.groups {ids.insert(g.id.clone());ids.extend(g.items.iter().map(|i|i.id.clone()));}
+    let mut targets:std::collections::HashSet<_>=next.all_items().map(identity).collect();
+    for mut group in incoming.groups.drain(..) {
+        let existing=next.group_index(&group.id).or_else(||next.groups.iter().position(|g|g.name==group.name));
+        if existing.is_none() && !ids.insert(group.id.clone()){continue;}
+        group.items.retain_mut(|item|{
+            if !ids.insert(item.id.clone()) || (merge && !targets.insert(identity(item))) {return false;}
+            item.needs_review |= item.kind!=ItemKind::Url || !item.launch.is_default() || item.raw_target.is_some();
+            item.launch.run_as_admin=false;
+            item.file_id=None;
+            item.shortcut_icon=None;
+            item.hotkey=None;
+            item.custom_icon=None;
+            if foreign {
+                item.launch=Default::default();
+                if item.kind!=ItemKind::Url {item.link_state=LinkState::Broken;}
+            }
+            true
+        });
+        if let Some(index)=existing {next.groups[index].items.append(&mut group.items);}
+        else {next.groups.push(group);}
+    }
+    next.migrate();
+    next
+}
+impl RolanApp {
+    fn apply_import(&mut self,data:Database,merge:bool){
+        if self.restricted() || self.store.settings().general.layout_locked{return;}
+        let next=merge_data(self.store.database(),data,merge);
+        self.store.replace_database(next);
+        self.register_hotkeys(); self.refresh_theme(); self.session.clear_selection();
+        self.save_if_changed(false);
+        self.info("已写入启动台；脚本和本地目标需先编辑确认，快捷键需重新绑定");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn migration_preserves_distinct_commands_and_local_security() {
+        let mut old=Database::first_run();
+        let mut a=Item::new("A",ItemKind::App,r"C:\Tools\Demo.exe");
+        a.launch.arguments=Some("--first".into());a.launch.run_as_admin=true;
+        let mut b=a.clone();b.id=Id::new();b.launch.arguments=Some("--second".into());
+        old.groups[0].items.extend([a,b]);old.settings.general.fetch_favicons=true;
+        let once=merge_data(&Database::first_run(),old.clone(),true);
+        let twice=merge_data(&once,old,true);
+        assert_eq!(once,twice);assert_eq!(twice.total_items(),2);
+        assert!(!twice.settings.general.fetch_favicons);
+        assert!(twice.all_items().all(|i|i.needs_review && !i.launch.run_as_admin));
+    }
+}

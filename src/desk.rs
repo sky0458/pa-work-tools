@@ -8,11 +8,11 @@ use anyhow::Context;
 use anyhow::{bail, ensure, Result};
 use serde_json::{json, Value};
 use std::{path::PathBuf, sync::Mutex};
-use tauri::AppHandle;
-use tauri_plugin_autostart::ManagerExt;
-use tauri_plugin_global_shortcut::GlobalShortcutExt;
+use rolan_platform::{AutoStartMode, AutoStartService, HotkeyBinding, HotkeyManager};
+use rolan_platform_windows::{startup::WindowsAutoStart,hotkey::WindowsHotkeyManager};
 
 pub struct Desk {
+    pub hotkeys: Mutex<WindowsHotkeyManager>,
     pub root: PathBuf,
     pub state: Mutex<Runtime>,
 }
@@ -31,26 +31,18 @@ pub struct Runtime {
     pub wheel: Option<crate::wheel::Wheel>,
 }
 
-fn rebind(app: &AppHandle, before: &Bindings, after: &Bindings) -> Result<()> {
+fn rebind(manager: &mut dyn HotkeyManager, before: &Bindings, after: &Bindings) -> Result<()> {
     shortcuts::replace(before, after, |add, key| {
-        if add {
-            app.global_shortcut().register(key)?;
-        } else {
-            app.global_shortcut().unregister(key)?;
-        }
+        let binding = HotkeyBinding::Item(rolan_core::model::Id::from_raw(key.display()));
+        if add { manager.register(binding,key)?; } else { manager.unregister(&binding); }
         Ok(())
     })
 }
-
-fn set_login(app: &AppHandle, desired: bool) -> Result<()> {
-    let manager = app.autolaunch();
-    if desired {
-        manager.enable()?
-    } else {
-        manager.disable()?
-    }
-    ensure!(manager.is_enabled()? == desired, "系统登录项状态未同步");
-    Ok(())
+pub fn login_enabled() -> bool {
+    WindowsAutoStart.current_mode() == AutoStartMode::Registry
+}
+fn set_login(desired: bool) -> Result<()> {
+    WindowsAutoStart.apply(AutoStartMode::from_settings(desired,false))
 }
 
 // Order matters: never leave a new login entry or key binding behind after a failed save.
@@ -106,11 +98,12 @@ impl Desk {
             }
         }
         Self {
+            hotkeys: Mutex::new(WindowsHotkeyManager::new()),
             root,
             state: Mutex::new(state),
         }
     }
-    pub fn activate(&self, app: &AppHandle, manual: bool) {
+    pub fn activate(&self, manual: bool) {
         let mut s = self.locked();
         if s.blocked {
             return;
@@ -130,7 +123,7 @@ impl Desk {
                     if s.bound.contains_key(&id) {
                         continue;
                     }
-                    if let Err(e) = app.global_shortcut().register(key) {
+                    if let Err(e) = self.hotkeys.lock().unwrap().register(HotkeyBinding::Item(rolan_core::model::Id::from_raw(key.display())),key) {
                         problems.push(format!("{action} 快捷键未注册：{e}"));
                     } else {
                         s.bound.insert(id, (key, action));
@@ -158,7 +151,6 @@ impl Desk {
     }
     pub fn save(
         &self,
-        app: &AppHandle,
         next: Settings,
         revision: u64,
         sync_login: bool,
@@ -192,7 +184,7 @@ impl Desk {
         };
         let touch_login = sync_login || s.prefs.login() != next.login();
         let old_login = if touch_login {
-            app.autolaunch().is_enabled()?
+            login_enabled()
         } else {
             next.login()
         };
@@ -201,12 +193,12 @@ impl Desk {
             next.login(),
             |apply| {
                 if apply {
-                    rebind(app, &s.bound, &keys)
+                    rebind(&mut *self.hotkeys.lock().unwrap(), &s.bound, &keys)
                 } else {
-                    rebind(app, &keys, &s.bound)
+                    rebind(&mut *self.hotkeys.lock().unwrap(), &keys, &s.bound)
                 }
             },
-            |enable| set_login(app, enable),
+            set_login,
             || next.save(&self.root),
         )?;
         // Activation is gated on the successful OS + persistence transaction.
@@ -234,7 +226,7 @@ impl Desk {
         s.error = None;
         Ok(())
     }
-    pub fn restore(&self, app: &AppHandle, revision: u64) -> Result<()> {
+    pub fn restore(&self, revision: u64) -> Result<()> {
         let prior = self.root.join("previous.json");
         let target = self.root.join("settings.json");
         let (blocked, locked) = {
@@ -251,7 +243,7 @@ impl Desk {
         prev.validate()?;
         if !blocked {
             ensure!(!locked, "请先解锁启动台");
-            return self.save(app, prev, revision, true);
+            return self.save(prev, revision, true);
         }
         // A damaged file is quarantined, never overwritten or uploaded.
         for module in prev.modules.values_mut() {
@@ -264,7 +256,7 @@ impl Desk {
             .join(format!("invalid-{}.json", uuid::Uuid::new_v4()));
         std::fs::rename(&target, &kept)?;
         self.locked().blocked = false;
-        if let Err(e) = self.save(app, prev, revision, true) {
+        if let Err(e) = self.save(prev, revision, true) {
             self.locked().blocked = true;
             if !target.try_exists()? {
                 std::fs::rename(kept, target)?;
@@ -297,18 +289,12 @@ impl Desk {
             bail!("滚轮恢复仅支持 Windows")
         }
     }
-    pub fn view(&self, app: &AppHandle) -> Value {
+    pub fn events(&self) -> Vec<String> {
+        let events = self.hotkeys.lock().unwrap().poll_events();
+        if events.is_empty() {return Vec::new()}
         let s = self.locked();
-        let auto = app.autolaunch().is_enabled().ok();
-        json!({
-            "windows":cfg!(windows), "prefs":s.prefs, "revision":s.revision, "error":s.error,
-            "blocked":s.blocked, "tray":s.tray, "login":auto, "expected":s.prefs.login(),
-            "loginOnly":s.login_only,
-            "keys":s.prefs.library.search_keys(),
-            "registered":s.bound.len(), "backup":self.root.join("previous.json").is_file(),
-        })
+        events.into_iter().filter_map(|e|s.bound.values().find(|(key,_)| *key==e.hotkey).map(|(_,v)|v.clone())).collect()
     }
-
     pub fn monitor(&self, page: &str) -> Result<Value> {
         let s = self.locked();
         let power = s
@@ -329,17 +315,10 @@ impl Desk {
         let _ = (&mut result, page);
         Ok(result)
     }
-    pub fn launch(&self, id: &str, reveal: bool) -> Result<()> {
-        let s = self.locked();
-        ensure!(s.prefs.active("launcher", s.login_only), "请先启用启动台");
-        s.prefs.library.launch(id, reveal)
-    }
-
     #[cfg(windows)]
     pub fn remote(&self, action: &str, data: Value) -> Result<Value> {
         use crate::remote::{native, Profiles};
-        let s = self.locked();
-        ensure!(s.prefs.active("remote", s.login_only), "请先启用远程桌面");
+        {let s = self.locked(); ensure!(s.prefs.active("remote", s.login_only), "请先启用远程桌面");}
         let path = self.root.join("sessions.dat");
         let load = || -> Result<Profiles> {
             if path.try_exists()? {

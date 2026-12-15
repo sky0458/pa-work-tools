@@ -41,12 +41,16 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git
             target/release
-          key: pa-gpui-0.3-msvc-${{ hashFiles('probe/Cargo.toml', 'rust-toolchain.toml') }}
+          key: pa-gpui-0.3-msvc-${{ hashFiles('**/Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: pa-gpui-0.3-msvc-
       - name: Resolve native graph
         run: |
-          cargo generate-lockfile --manifest-path probe/Cargo.toml
-          cargo tree --manifest-path probe/Cargo.toml --locked --target x86_64-pc-windows-msvc > graph.txt
+          if (!(Test-Path Cargo.lock)) { cargo generate-lockfile }
+          if ($LASTEXITCODE) { throw 'Cargo graph rejected' }
+          cargo tree --workspace --locked --target x86_64-pc-windows-msvc > graph.txt
+          if ($LASTEXITCODE -or (Select-String -Path graph.txt -Pattern 'tauri(-| )|wry v|webview2-com' -Quiet)) { throw 'Unexpected web runtime or unresolved graph' }
+      - name: Native workspace tests (no real user profiles)
+        run: cargo test --release --workspace --all-targets --locked --keep-going --no-fail-fast
       - name: Windows only qualification package
         run: |
           cargo build --release --manifest-path probe/Cargo.toml --locked
@@ -60,13 +64,20 @@ jobs:
           Get-Content probe.txt,probe.err
           if ($p.ExitCode -ne 0) { throw 'Native probe failed' }
           if (!(Select-String -Path probe.txt -Pattern 'popup hide verified' -Quiet)) { throw 'Missing complete native window lifecycle' }
+      - name: Generate formatting changes for the exact revision
+        if: always()
+        run: |
+          cargo fmt --all
+          if ($LASTEXITCODE) { throw 'Source parse failed' }
+          git diff --output=rustfmt.patch -- '*.rs'
       - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: qualification-Windows-x64-${{ github.sha }}
           path: |
             target/release/pa-native-probe.exe
-            probe/Cargo.lock
+            Cargo.lock
+            rustfmt.patch
             imports.json
             graph.txt
             probe.txt

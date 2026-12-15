@@ -5,8 +5,8 @@ import subprocess
 
 ALLOWED = re.compile(
     r"^(?:\.gitignore|\.github/workflows/desktop\.yml|Cargo\.(?:toml|lock)|(?:wheel|probe)/Cargo\.toml|"
-    r"build\.rs|(?:(?:wheel|probe)/)?src/[\w-]+\.rs|web/[\w-]+\.(?:html|js|css)|"
-    r"tauri\.conf\.json|rust-toolchain\.toml|README\.md|docs/[\w-]+\.(?:txt|md)|ci/[\w-]+\.(?:py|mjs|sh|ps1))$"
+    r"build\.rs|(?:(?:wheel|probe)/)?src/[\w-]+\.rs|crates/rolan-(?:core|platform|platform-windows|ui)/(?:Cargo\.toml|(?:src|tests)/(?:[\w-]+/)*[\w-]+\.rs)|"
+    r"rust-toolchain\.toml|README\.md|docs/[\w-]+\.(?:txt|md)|ci/[\w-]+\.(?:py|ps1))$"
 )
 SENSITIVE = re.compile(
     rb"(?:-----BEGIN (?:OPENSSH|RSA|EC|DSA|ENCRYPTED)? ?PRIVATE KEY-----|"

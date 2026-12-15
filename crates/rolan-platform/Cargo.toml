@@ -1,0 +1,21 @@
+[package]
+name = "rolan-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Rolan 平台能力抽象层（热键/托盘/启动器/图标/应用扫描/自启/单实例/材质/生物识别）"
+
+[dependencies]
+rolan-core.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile = "3.24.0"
+
+[lints]
+workspace = true

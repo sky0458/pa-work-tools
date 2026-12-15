@@ -98,33 +98,6 @@ impl Drop for Assertion {
     }
 }
 
-#[cfg(target_os = "macos")]
-struct Assertion(std::process::Child);
-#[cfg(target_os = "macos")]
-impl Assertion {
-    fn start(display: bool) -> Result<Self> {
-        let mut cmd = std::process::Command::new("/usr/bin/caffeinate");
-        cmd.arg("-i");
-        if display {
-            cmd.arg("-d");
-        }
-        // Also release on a host crash. Never pass -u (declare user activity).
-        Ok(Self(
-            cmd.arg("-w").arg(std::process::id().to_string()).spawn()?,
-        ))
-    }
-    fn alive(&mut self) -> bool {
-        matches!(self.0.try_wait(), Ok(None))
-    }
-}
-#[cfg(target_os = "macos")]
-impl Drop for Assertion {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
 pub struct Power {
     pub status: Arc<Mutex<String>>,
     stop: mpsc::Sender<bool>,
