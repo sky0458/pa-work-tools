@@ -12,7 +12,7 @@ use anyhow::{Result,ensure,Context as _};
 pub enum Pending {
     Open(Item),
     Command(String),
-    Import(Database, bool),
+    Import(Database, bool, ImportStats),
     Remove(Vec<Id>),
     DeleteGroup(Id),
     External,
@@ -20,6 +20,7 @@ pub enum Pending {
 pub enum Reply {
     Done(Id,Result<Item>),
     Verify(usize,bool),
+    VerifierAvailable(bool),
     Command(bool),
     Catalog(Vec<InstalledApp>,bool),
     Icon(String,Option<PathBuf>),
@@ -37,7 +38,7 @@ enum Write {
     Dirty,
     History,
     Save(Database,bool),
-    Flush(mpsc::Sender<()>),
+    Flush(async_channel::Sender<bool>),
     Reload,
 }
 
@@ -50,6 +51,9 @@ pub struct Jobs {
     pub pending:Option<Pending>,
     pub dialog:bool,
     pub verifying:bool,
+    pub choose_summon:bool,
+    pub bound_summon:Option<String>,
+    pub return_to_import:bool,
     pub busy:bool,
     pub icon_pending:Option<Id>,
     pub enabled:bool,
@@ -79,6 +83,7 @@ fn writer(rx:mpsc::Receiver<Write>,tx:mpsc::Sender<Reply>,paths:DataPaths,base:i
         }
     }
     let mut next=None;
+    let mut durable=true;
     loop {
         let event=next.take().or_else(|| rx.recv().ok());
         match event {
@@ -107,14 +112,15 @@ fn writer(rx:mpsc::Receiver<Write>,tx:mpsc::Sender<Reply>,paths:DataPaths,base:i
                     expected=version(&repo.paths.data_file);
                     Ok(())
                 })();
+                durable=result.is_ok();
                 post(&tx,Reply::Saved(result));
             }
             Some(Write::Reload)=>{
                 let result=read_database(&repo.paths.data_file);
-                if result.is_ok(){expected=version(&repo.paths.data_file);}
+                if result.is_ok(){expected=version(&repo.paths.data_file);durable=true;}
                 post(&tx,Reply::Reload(result));
             }
-            Some(Write::Flush(done))=>{let _=done.send(());}
+            Some(Write::Flush(done))=>{let _=done.try_send(durable);}
             None=>break,
         }
     }
@@ -148,10 +154,14 @@ impl Jobs {
         let out=reply.clone();
         std::thread::spawn(move ||writer(saves,out,paths,base));
         Self{reply,rx,icons,scanner:Default::default(),writer:sender,pending:None,dialog:false,
-             verifying:false,busy:false,icon_pending:None,enabled:false,glass:false,hold:false,last_revision:0,queued_revision:0,snapshots:None}
+             verifying:false,choose_summon:false,bound_summon:None,return_to_import:false,busy:false,icon_pending:None,enabled:false,glass:false,hold:false,last_revision:0,queued_revision:0,snapshots:None}
     }
     pub fn request_icon(&self,key:String,request:IconRequest)->bool {
         self.icons.try_send((key,request)).is_ok()
+    }
+    pub fn verifier_status(&self){
+        let tx=self.reply.clone();
+        std::thread::spawn(move||post(&tx,Reply::VerifierAvailable(WindowsVerifier.is_available())));
     }
     pub fn scan(&self,import:bool) {
         let (out,scanner)=(self.reply.clone(),self.scanner.clone());
@@ -177,9 +187,12 @@ impl Jobs {
             post(&out,Reply::Add(group,at,items));
         });
     }
-    pub fn shutdown(&self) {
-        let (tx,rx)=mpsc::channel();
-        if self.writer.send(Write::Flush(tx)).is_ok(){let _=rx.recv_timeout(Duration::from_secs(4));}
+    // Only the worker acknowledges the durability barrier. A disconnected
+    // worker drops the channel instead of manufacturing an acknowledgement.
+    pub fn flush(&self)->async_channel::Receiver<bool> {
+        let (tx,rx)=async_channel::bounded(1);
+        let _=self.writer.send(Write::Flush(tx));
+        rx
     }
 }
 /// Normalize on a worker. Never join a path derived from an imported id,
@@ -339,6 +352,7 @@ impl RolanApp {
                 Reply::History(Err(_))=>{self.jobs.snapshots=Some(vec![]);self.warn("无法列出快照，请检查数据目录");}
                 Reply::Saved(Ok(()))=>{},
                 Reply::Saved(Err(_))=>{self.jobs.hold=true;self.jobs.pending=Some(Pending::External);}
+                Reply::VerifierAvailable(available)=>self.services.capabilities.supports_user_verification=available,
                 Reply::Verify(epoch,ok)=>{
                     self.jobs.verifying=false;
                     if epoch==self.summon_epoch && self.session.is_visible() && self.jobs.enabled {
@@ -347,7 +361,7 @@ impl RolanApp {
                 }
                 Reply::Catalog(apps,import)=>{
                     self.set_installed_apps(apps.clone());
-                    if import && !self.restricted(){self.filter_field=None;self.app_import=Some(AppImportState::new(apps));self.screen=Screen::AppImport;}
+                    if import && !self.restricted(){self.jobs.return_to_import=matches!(self.screen,Screen::Onboarding(_));self.filter_field=None;self.app_import=Some(AppImportState::new(apps));self.screen=Screen::AppImport;}
                 }
                 Reply::CustomIcon(token,result)=>{
                     if self.jobs.icon_pending.as_ref()!=Some(&token){continue;}
@@ -389,11 +403,11 @@ impl RolanApp {
                 }
                 Reply::Exported(ok)=>if ok {self.info("已导出")} else {self.warn("导出失败，请检查写入权限")},
                 Reply::Imported(data,merge)=>match data{
-                    Ok(d) if !self.restricted()=>self.jobs.pending=Some(Pending::Import(d,merge)),
+                    Ok(d) if !self.restricted()=>self.preview_import(d,merge),
                     _=>self.warn("无法预览此备份，请检查来源和格式"),
                 },
                 Reply::Reload(Ok(db))=>{self.store.replace_database(db);self.jobs.last_revision=self.store.revision();self.jobs.queued_revision=self.jobs.last_revision;self.jobs.hold=false;self.register_hotkeys();}
-                Reply::Reload(Err(_))=>self.warn("重新加载失败，已保留本机更改"),
+                Reply::Reload(Err(_))=>{self.jobs.pending=Some(Pending::External);self.warn("重新加载失败，已保留本机更改");}
             }
         }
         changed
@@ -412,7 +426,7 @@ impl RolanApp {
             Pending::Open(item)=>self.request_open(item,true),
             Pending::Remove(ids)=>{self.store.remove_items(&ids);self.session.clear_selection();self.register_hotkeys();}
             Pending::DeleteGroup(id)=>{self.store.remove_group(&id);self.register_hotkeys();}
-            Pending::Import(data,merge)=>self.apply_import(data,merge),
+            Pending::Import(data,merge,_)=>self.apply_import(data,merge),
             Pending::External=>{}
         }
     }
@@ -423,6 +437,28 @@ pub fn identity(item:&Item)->(ItemKind,String,Option<String>,Option<String>,Opti
         format!("{:?}",item.system_action)
     } else {item.target.to_lowercase()};
     (item.kind,path,item.launch.arguments.clone(),item.launch.working_directory.clone(),item.launch.open_with_path.clone(),item.launch.browser_path.clone())
+}
+
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct ImportStats{
+    pub total:usize,pub duplicate_ids:usize,pub duplicate_targets:usize,pub missing:usize,pub unverified:usize,
+}
+/// Compute once at the transition into confirmation, not on every frame.
+/// Do not ask the filesystem to follow untrusted paths or remote shares.
+fn import_stats(current:&Database,incoming:&Database)->ImportStats{
+    use std::collections::HashSet;
+    let ids:HashSet<_>=current.groups.iter().map(|g|&g.id).chain(current.all_items().map(|i|&i.id)).collect();
+    let mut targets:HashSet<_>=current.all_items().map(identity).collect();
+    let foreign=incoming.platform!=rolan_core::model::Platform::current();
+    let mut stats=ImportStats::default();
+    for item in incoming.all_items(){
+        stats.total+=1;
+        if ids.contains(&item.id){stats.duplicate_ids+=1;}
+        else if !targets.insert(identity(item)){stats.duplicate_targets+=1;}
+        if item.is_broken() || (foreign&&item.kind!=ItemKind::Url){stats.missing+=1;}
+        else if item.kind.is_filesystem(){stats.unverified+=1;}
+    }
+    stats
 }
 
 /// Imports are data, not a grant of authority. Keep local privacy, network and
@@ -463,6 +499,12 @@ pub fn merge_data(current:&Database,mut incoming:Database, merge:bool)->Database
     next
 }
 impl RolanApp {
+    pub fn preview_import(&mut self,data:Database,merge:bool){
+        if self.restricted()||self.jobs.pending.is_some(){return;}
+        if self.store.settings().general.layout_locked{self.warn("请先解除布局锁定");return;}
+        let stats=import_stats(self.store.database(),&data);
+        self.jobs.pending=Some(Pending::Import(data,merge,stats));
+    }
     fn apply_import(&mut self,data:Database,merge:bool){
         if self.restricted() || self.store.settings().general.layout_locked{return;}
         let next=merge_data(self.store.database(),data,merge);
@@ -486,6 +528,9 @@ mod tests {
         let once=merge_data(&Database::first_run(),old.clone(),true);
         let twice=merge_data(&once,old,true);
         assert_eq!(once,twice);assert_eq!(twice.total_items(),2);
+        let mut extra=once.clone();
+        extra.groups[0].items[1].id=Id::new();
+        assert_eq!(import_stats(&once,&extra),ImportStats{total:2,duplicate_ids:1,duplicate_targets:1,unverified:2,missing:0});
         assert!(!twice.settings.general.fetch_favicons);
         assert!(twice.all_items().all(|i|i.needs_review && !i.launch.run_as_admin));
     }

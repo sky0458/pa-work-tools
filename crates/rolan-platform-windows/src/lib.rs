@@ -13,11 +13,11 @@
 //! | 取图标 | `IShellItemImageFactory::GetImage`，退化 `SHGetFileInfoW` |
 //! | 应用扫描 | 开始菜单双目录递归 + `IShellLink` 解析 + AppsFolder 枚举 |
 //! | 托盘 | `Shell_NotifyIconW` + `TaskbarCreated` 重建 |
-//! | 材质 | `DwmSetWindowAttribute` / 非公开 `SetWindowCompositionAttribute` / 纯色兜底 |
+//! | 材质 | `DwmSetWindowAttribute`（能力门控） / 纯色兜底 |
 //! | 防截屏 | `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` |
 //! | 生物识别 | WinRT `UserConsentVerifier` |
 //! | 文件追踪 | 卷 GUID + `FILE_ID_INFO` + `OpenFileById` |
-//! | 自启 | `HKCU\...\Run` 或任务计划程序（提权） |
+//! | 自启 | `HKCU\...\Run`，仅当前用户普通权限 |
 //! | 单实例 | 命名 Mutex + 广播唤醒消息 |
 //! | 焦点归还 | `GetForegroundWindow` + `SetForegroundWindow` |
 //! | 窗口显隐 | `ShowWindow(SW_SHOWNA / SW_HIDE)` + `SetWindowPos`（不重建窗口） |

@@ -18,7 +18,7 @@ use gpui::{
 use rolan_core::edgedock::{DockAction, EdgeDockController};
 use rolan_core::geometry::{MonitorSet, Rect};
 use rolan_core::model::{
-    Id, ItemKind, LinkState, NamePosition, Settings, SettingsTab, SystemAction, TerminalKind,
+    Id, ItemKind, NamePosition, Settings, SettingsTab, SystemAction, TerminalKind,
     tokens,
 };
 use rolan_core::reorder::{
@@ -29,7 +29,7 @@ use rolan_core::session::{PanelMode, PanelSession};
 use rolan_core::store::{AppStore, StoreEvent};
 use rolan_platform::icon::IconRequest;
 use rolan_platform::{
-    HotkeyBinding, InstalledApp, LaunchRequest, PlatformServices, TrayCommand,
+    HotkeyBinding, InstalledApp, LaunchRequest, PlatformServices,
 };
 
 use crate::editor::{AppImportState, EditorField, ItemEditorState, hotkey_from_keystroke};
@@ -185,6 +185,8 @@ pub struct RolanApp {
     pub scroll_top: f32,
     /// 分组标签横向滚动偏移（DIP）
     pub tab_scroll: f32,
+    pub(crate) tab_strip:gpui::ScrollHandle,
+    pub(crate) last_tab:Option<Id>,
     /// 项目编辑草稿
     pub item_editor: Option<ItemEditorState>,
     pub(crate) edit_fields:Vec<(EditorField,gpui::Entity<crate::field::Field>)>,
@@ -244,6 +246,7 @@ impl RolanApp {
             cursor_position: None,
             scroll_top: 0.0,
             tab_scroll: 0.0,
+            tab_strip:gpui::ScrollHandle::new(),last_tab:None,
             item_editor: None,
             edit_fields:Vec::new(),filter_field:None,
             app_import: None,
@@ -594,7 +597,14 @@ impl RolanApp {
         if y<self.scroll_top{self.scroll_top=y.max(0.);}
         else if bottom>self.scroll_top+self.grid_viewport_h{self.scroll_top=(bottom-self.grid_viewport_h).max(0.);}
     }
-    pub fn cells(&mut self)->Vec<CellView>{self.cells_range(0..self.cell_count())}
+    // Selection/edit commands must not materialize 2,000 cell views or
+    // enqueue shell icon reads for items outside the visible viewport.
+    pub(crate) fn panel_id_at(&self,index:usize)->Option<Id>{
+        if self.session.mode()==PanelMode::Search{
+            let hit=self.session.hits().get(index)?;
+            (hit.source==HitSource::Panel).then(||hit.item_id.clone())
+        }else{self.store.selected_group()?.items.get(index).map(|item|item.id.clone())}
+    }
     pub fn cells_range(&mut self,range:std::ops::Range<usize>) -> Vec<CellView> {
         let allow_favicon = self.store.settings().general.fetch_favicons;
         let icon_pixels = self.theme.icon_size.pixel_request(2.0);
@@ -783,7 +793,9 @@ impl RolanApp {
             return false;
         }
         let step = if delta > 0.0 { -1 } else { 1 };
-        self.store.select_relative_group(step)
+        let changed=self.store.select_relative_group(step);
+        if changed{self.session.clear_selection();}
+        changed
     }
 
     /// 切换分组时回到顶部。
@@ -959,8 +971,7 @@ impl RolanApp {
             MenuCommand::Delete => {
                 if self.store.settings().general.layout_locked {return;}
                 let ids=if self.session.selection().len()>1 {
-                    let cells=self.cells();
-                    self.session.selection().iter().filter_map(|i|cells.get(*i).map(|c|c.item_id.clone())).collect()
+                    self.session.selection().iter().filter_map(|i|self.panel_id_at(*i)).collect()
                 }else{vec![item_id]};
                 self.jobs.pending=Some(crate::jobs::Pending::Remove(ids));
             }
@@ -1082,7 +1093,8 @@ impl RolanApp {
         let mut existing:std::collections::HashSet<_>=self.store.database().all_items().map(crate::jobs::identity).collect();
         let items=state.take_selected().into_iter().map(|x|x.to_item()).filter(|i|existing.insert(crate::jobs::identity(i))).collect();
         let added=self.store.insert_batch(&group_id,None,items);
-        self.screen=Screen::Panel;
+        self.screen=if self.jobs.return_to_import{Screen::Onboarding(OnboardingStep::Done)}else{Screen::Panel};
+        self.filter_field=None;
         if added > 0 {
             self.info(format!("已导入 {added} 个应用"));
         } else {
@@ -1093,7 +1105,8 @@ impl RolanApp {
 
     pub fn cancel_app_import(&mut self) {
         self.app_import = None;
-        self.screen = Screen::Panel;
+        self.filter_field=None;
+        self.screen=if self.jobs.return_to_import{Screen::Onboarding(OnboardingStep::Import)}else{Screen::Panel};
     }
 
     /// 移动项目到指定分组。
@@ -1107,6 +1120,7 @@ impl RolanApp {
 
     /// 设置分组 emoji。
     pub fn set_group_emoji_pick(&mut self, group_id: &Id, emoji: Option<String>) {
+        if self.store.settings().general.layout_locked || self.restricted(){return;}
         self.store.set_group_emoji(group_id, emoji);
         self.overlay = None;
     }
@@ -1126,7 +1140,6 @@ impl RolanApp {
 
     /// 打开选中项编辑器（F2）。
     pub fn rename_selection(&mut self) {
-        let cells = self.cells();
         let index = self
             .session
             .selection()
@@ -1143,11 +1156,7 @@ impl RolanApp {
         let Some(index) = index else {
             return;
         };
-        if let Some(cell) = cells.get(index) {
-            if !cell.from_installed {
-                self.open_item_editor(&cell.item_id);
-            }
-        }
+        if let Some(id)=self.panel_id_at(index){self.open_item_editor(&id);}
     }
 
     // ---------------- 首次引导（PRD §5.11.1）----------------
@@ -1343,8 +1352,8 @@ impl RolanApp {
     }
 
     /// 退出前落盘。
-    pub fn save_before_exit(&mut self) {
-        self.queue_snapshot(false);self.jobs.shutdown();
+    pub fn save_before_exit(&mut self)->async_channel::Receiver<bool> {
+        self.queue_snapshot(false);self.jobs.flush()
     }
 
     // ---------------- 鼠标 ----------------
@@ -1470,17 +1479,13 @@ impl RolanApp {
                 let current = self.store.selected_group_id();
                 if let (Some(target), Some(current_id)) = (target_group, current.clone()) {
                     if target != current_id {
-                        let cells = self.cells();
                         let ids: Vec<Id> = snapshot
                             .selection
                             .iter()
-                            .filter_map(|i| cells.get(*i).map(|c| c.item_id.clone()))
+                            .filter_map(|i| self.panel_id_at(*i))
                             .collect();
                         let ids = if ids.is_empty() {
-                            cells
-                                .get(snapshot.from)
-                                .map(|c| vec![c.item_id.clone()])
-                                .unwrap_or_default()
+                            self.panel_id_at(snapshot.from).into_iter().collect()
                         } else {
                             ids
                         };

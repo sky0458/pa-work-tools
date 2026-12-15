@@ -56,6 +56,19 @@ impl Home {
             busy:false,glass:false,monitor:Value::Null,profiles:Profiles::default(),form:None,selected:BTreeSet::new(),sources,alpha,dirty_position:None,display_changed:false,tray_ready:false}
     }
     pub fn active(&self,key:&str)->bool{self.prefs.active(key,self.login)}
+    /// GPUI may use CW_USEDEFAULT for a window initially created hidden.
+    /// Set explicit physical bounds once; never reset a user's move on show.
+    pub fn place_initial(&self,win:&Window,cx:&mut Ctx<'_>){
+        let handle=native(win) as u64;
+        let _=self.panel.update(cx,|p,_,_|{
+            let Some(m)=p.monitors.primary() else{return;};
+            let work=m.work_rect;
+            let width=(m.to_physical(1010.).round() as i32).min(work.width());
+            let height=(m.to_physical(704.).round() as i32).min(work.height());
+            let (x,y)=work.center();
+            p.services.window.set_bounds(handle,rolan_core::geometry::Rect::from_size(x-width/2,y-height/2,width,height));
+        });
+    }
     pub fn show(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
         self.shown=true;
         unsafe{ShowWindow(native(win),SW_RESTORE);}
@@ -87,11 +100,12 @@ impl Home {
         let requested=self.prefs.glass && transparency_allowed();
         let handle=native(win) as u64;
         let summon=self.prefs.keys.get("launcher").and_then(|s|shortcuts::parse(s).ok());
+        let registered=self.desk.locked().bound.values().find(|(_,action)|action=="launcher").map(|(key,_)|key.display());
         let availability=rolan_platform::tray::Availability {
             launcher:enabled,remote:self.active("remote"),power:self.active("power"),wheel:self.active("wheel"),controller:self.prefs.floating
         };
         self.glass=self.panel.update(cx,|p,_,cx|{
-            p.services.tray.set_availability(availability);
+            p.services.tray.set_availability(availability);p.jobs.bound_summon=registered;
             let material=if requested && p.services.capabilities.os.supports_documented_backdrop(){BackdropMaterial::Acrylic}else{BackdropMaterial::SolidTranslucent};
             let result=p.services.backdrop.apply_material(handle,material);
             let actual=result.applied==BackdropMaterial::Acrylic;
@@ -105,7 +119,7 @@ impl Home {
             if enabled!=p.jobs.enabled {
                 p.jobs.enabled=enabled;
                 p.register_hotkeys();
-                if !enabled {p.hide_panel();}else if p.store.settings().search.search_installed_apps{p.jobs.scan(false);}
+                if !enabled {p.hide_panel();}else {p.jobs.verifier_status();if p.store.settings().search.search_installed_apps{p.jobs.scan(false);}}
             }
             if let Some(flag)=&p.favicon_switch{flag.store(enabled&&p.store.settings().general.fetch_favicons,Ordering::Relaxed);}
             if let Some(key)=summon{p.update_settings(|s|s.summon.hotkey=key);}
@@ -200,8 +214,15 @@ impl Home {
                 if !self.active("launcher"){self.show(win,cx);self.feedback("启动台当前停用，请检查模块设置",cx);return;}
                 let _=self.panel.update(cx,|p,w,cx|{p.toggle_panel(None);if p.session.is_visible(){p.focus_panel(w,cx);}cx.notify();});
             }
-            "settings"|"remote"|"home"|"wheel"=>{
-                if key!="home"{self.page=PAGES.iter().find(|v|v.0==key).unwrap().0;}
+            "choose-summon"=>{
+                self.page="settings";self.show(win,cx);
+                let current=self.prefs.keys.get("launcher").cloned().unwrap_or_default();
+                let form=Form::new("召唤启动台 · 保存后按一下组合键测试",Editor::Hotkey("launcher".into())).field(cx,"如 Ctrl+Alt+Space",current);
+                self.present(form,win,cx);
+            }
+            "settings"|"remote"|"home"|"wheel"|"power"|"workbench-launcher"=>{
+                if key=="workbench-launcher"{self.page="launcher";}
+                else if key!="home"{self.page=PAGES.iter().find(|v|v.0==key).unwrap().0;}
                 self.show(win,cx);
             }
             "power-toggle"=>self.run(cx,|d|{d.toggle_power()?;Ok("保活状态已更新".into())}),
@@ -388,7 +409,7 @@ impl Home {
                 this.busy=false;
                 match preview{
                     Ok(Some((Some((title,mode)),_)))=>{let replace=matches!(&mode,Editor::ImportProfiles(_)); let mut f=Form::new(&title,mode);if replace{f=f.flag("替换现有连接（默认合并）",false);}this.form=Some(f);},
-                    Ok(Some((_,Some(db))))=>this.summon(cx,|p,_,cx|{p.jobs.pending=Some(rolan_ui::jobs::Pending::Import(db,true));cx.notify();}),
+                    Ok(Some((_,Some(db))))=>this.summon(cx,|p,_,cx|{p.preview_import(db,true);cx.notify();}),
                     Ok(_)=>{},Err(e)=>this.status=e.to_string(),
                 }
                 cx.notify();
@@ -567,7 +588,7 @@ impl Home{
         let compact=settings.compact;
         let n=group.map_or(0,|g|g.items.len());
         let mut primary=section("快速启动").child(strip()
-            .child(button(cx,"summon",format!("召唤面板   {}",self.prefs.keys.get("launcher").cloned().unwrap_or_default()),true,|s,w,c|s.command("launcher",w,c)))
+            .child(button(cx,"summon",format!("召唤面板   {}",p.jobs.bound_summon.as_deref().unwrap_or("未注册")),true,|s,w,c|s.command("launcher",w,c)))
             .child(button(cx,"preferences","面板设置",false,|s,_,c|s.summon(c,|p,_,_|p.screen=Screen::Settings)))
             .child(button(cx,"layout",if locked{"解除布局锁"}else{"锁定布局"},locked,|s,_,c|{
                 let _=s.panel.update(c,|p,_,cx|{if !p.restricted(){p.update_settings(|settings|settings.general.layout_locked=!settings.general.layout_locked);cx.notify();}});
@@ -629,10 +650,10 @@ impl Home{
         }
         let mut body=vec![primary.into_any_element(),controls.into_any_element()];
         if n>0{
-            body.push(uniform_list("library-rows",n,cx.processor(move|s,range,_,cx|{
-                let mut items=Vec::new();
+            body.push(uniform_list("library-rows",n,cx.processor(move|s,range:std::ops::Range<usize>,_,cx|{
+                let mut items=Vec::with_capacity(range.len());
                 for i in range{
-                    let Some(item)=s.panel.read(cx).ok().filter(|p|!p.restricted()).and_then(|p|p.store.selected_group()).and_then(|g|g.items.get(i)) else{continue;};
+                    let Some(item): Option<&rolan_core::model::Item> = s.panel.read(cx).ok().filter(|p|!p.restricted()).and_then(|p|p.store.selected_group()).and_then(|g|g.items.get(i)) else{continue;};
                     let id=item.id.clone();let key=id.clone();let open=id.clone();let edit=id.clone();let pin=id.clone();
                     let on=s.selected.contains(&id);
                     let marked=if item.is_broken(){" · 失效"}else if item.needs_review{" · 待确认"}else{""};

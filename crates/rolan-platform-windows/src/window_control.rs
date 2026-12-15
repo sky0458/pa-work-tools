@@ -11,7 +11,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
-    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SetWindowPos, ShowWindow,
 };
 

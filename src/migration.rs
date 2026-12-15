@@ -63,6 +63,9 @@ pub fn launcher(path:&Path)->Result<Database>{
             let kind=if rolan_core::intake::is_url(&input.target){ItemKind::Url}
             else{rolan_core::intake::classify_path(&input.target,Some(path.is_dir()))};
             let mut item=Item::new(&input.name,kind,&input.target);
+            // PA v1 has no creation date. Never invent one from the
+            // import clock: the same file must produce an identical preview.
+            item.created_at=0;
             item.id=Id::from_raw(&input.id);item.pinned=input.pinned;
             if kind.is_filesystem() && !path.is_file() && !path.is_dir(){item.link_state=LinkState::Broken;}
             group.items.push(item);
@@ -83,6 +86,7 @@ mod tests {
         s.library.items.push(crate::launcher::Item{id:uuid::Uuid::new_v4().to_string(),name:"Sample".into(),target:"https://example.org/".into(),group:"常用".into(),..Default::default()});
         let bytes=serde_json::to_vec(&s).unwrap();std::fs::write(&p,&bytes).unwrap();
         let a=launcher(&p).unwrap();assert_eq!(a,launcher(&p).unwrap());
+        assert_eq!(a.groups[0].items[0].created_at,0);
         let Preview::Workbench(s)=preview(&p,false).unwrap()else{panic!()};
         assert!(!s.floating && s.library.items.is_empty());
         assert_eq!(std::fs::read(&p).unwrap(),bytes);

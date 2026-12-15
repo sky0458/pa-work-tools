@@ -16,7 +16,10 @@ pub fn detect() -> Capabilities {
     let mut caps = Capabilities::from_windows_version(os);
     caps.is_elevated = is_elevated();
     caps.animations_enabled = animations_enabled();
-    caps.supports_user_verification = crate::biometrics::verifier_available();
+    // WinRT availability can take seconds on machines without a verifier.
+    // Never synchronously wait on the desktop launch path or when running a
+    // system action. The UI enables this setting only after a positive reply.
+    caps.supports_user_verification = false;
     if !caps.meets_minimum_os() {
         tracing::warn!(
             version = %os,

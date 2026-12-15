@@ -27,9 +27,19 @@ static HOME_REFRESH:AtomicBool=AtomicBool::new(false);
 fn status_changed(){HOME_REFRESH.store(true,Ordering::Relaxed);rolan_platform_windows::wake();}
 
 fn main()->anyhow::Result<()>{
+    let smoke=std::env::args().any(|a|a=="--check-package");
+    if smoke && std::env::var_os("GITHUB_ACTIONS").is_some(){
+        // GUI binaries have no reliable stderr. Only an isolated CI run
+        // records failures: never turn panics in real profiles into logs.
+        std::panic::set_hook(Box::new(|info|{
+            use std::io::Write as _;
+            if let Ok(mut file)=std::fs::OpenOptions::new().append(true).create(true).open("desktop-smoke.txt"){
+                let _=writeln!(file,"{info}\n{}",std::backtrace::Backtrace::force_capture());
+            }
+        }));
+    }
     let _guard=WindowsSingleInstance.acquire();
     if !_guard.is_primary(){return Ok(());}
-    let smoke=std::env::args().any(|a|a=="--check-package");
     let scratch=smoke.then(tempfile::tempdir).transpose()?;
     let version=rolan_platform_windows::capability::os_version();
     anyhow::ensure!(version.meets_minimum(),"Windows 10 1809 or newer required");
@@ -86,7 +96,10 @@ fn main()->anyhow::Result<()>{
             let panel=open.await.expect("GPUI launcher window");
             let tray=panel.update(cx,|p,_,_|{
                 let installed=p.services.tray.install().is_ok();
-                if !smoke && p.jobs.enabled && p.store.settings().search.search_installed_apps {p.jobs.scan(false);}
+                if !smoke && p.jobs.enabled {
+                    p.jobs.verifier_status();
+                    if p.store.settings().search.search_installed_apps {p.jobs.scan(false);}
+                }
                 installed
             }).unwrap();
             desk.locked().tray=tray;
@@ -118,6 +131,7 @@ fn main()->anyhow::Result<()>{
                 })
             }).await.expect("GPUI workbench");
             main.update(cx,|h,w,cx|{
+                h.place_initial(w,cx);
                 h.reconfigure(w,cx);
                 if !login||h.prefs.login_visible||!tray{h.show(w,cx);}
                 if !tray{h.feedback("托盘不可用，关闭主窗将退出",cx);}
@@ -128,7 +142,7 @@ fn main()->anyhow::Result<()>{
                 let mut controller=floating::Deck::new(cx).await.expect("native controller");
                 let observed=controller.smoke(cx).expect("physical popup contract");
                 let mut report=observed.join("\n");
-                for page in ["settings","remote","wheel","home"]{
+                for page in ["settings","remote","wheel","power","workbench-launcher"]{
                     main.update(cx,|h,w,cx|h.command(page,w,cx)).unwrap();
                     cx.background_executor().timer(std::time::Duration::from_millis(90)).await;
                 }
@@ -166,7 +180,7 @@ fn main()->anyhow::Result<()>{
                 sample_us.sort_unstable();
                 report.push_str(&format!("\nGPUI synthetic samples={} items=2000 first_us={first} p50_us={} p95_us={} max_us={}",
                     sample_us.len(),sample_us[sample_us.len()/2],sample_us[(sample_us.len()*95).div_ceil(100)-1],sample_us.last().unwrap()));
-                panel.update(cx,|p,_,_|{p.save_before_exit();p.services.tray.remove();}).unwrap();
+                assert!(close_if_durable(panel,cx).await,"temporary profile was not flushed");
                 report.push_str("\nGPUI desktop lifecycle completed; no 17763, visual or true input latency claim\n");
                 if std::env::var_os("GITHUB_ACTIONS").is_some(){std::fs::write("desktop-smoke.txt",report).unwrap();}
                 passed.store(true,Ordering::Release);cx.update(|cx|cx.quit());return;
@@ -175,7 +189,7 @@ fn main()->anyhow::Result<()>{
             let mut edge_deadline=None;
             rolan_platform_windows::wake();
             while wake.recv().await.is_ok(){
-                let Ok(commands)=panel.update(cx,|p,w,cx|{
+                let Ok((commands,choose_summon))=panel.update(cx,|p,w,cx|{
                     let mut dirty=p.finish_work();
                     if p.jobs.enabled && p.store.settings().summon.edge_dock.enabled {
                         if !p.dock.is_docked(){
@@ -204,11 +218,12 @@ fn main()->anyhow::Result<()>{
                         dirty=true;
                     }
                     if dirty{p.save_if_changed(false);if p.session.is_visible(){cx.notify();}}
-                    p.services.tray.poll_commands()
+                    (p.services.tray.poll_commands(),std::mem::take(&mut p.jobs.choose_summon))
                 })else{break};
                 let actions=desk.events();
                 let floating_events=floating::collect();
                 let Ok((enabled,config,refresh,quit))=main.update(cx,|h,w,cx|{
+                    if choose_summon{h.command("choose-summon",w,cx);}
                     for command in commands{
                         if command==TrayCommand::Host{if let Some(d)=deck.as_mut(){floating::Deck::collapse(d);}}
                         h.tray(command,w,cx);
@@ -236,8 +251,13 @@ fn main()->anyhow::Result<()>{
                     (h.active("remote")&&h.prefs.floating,h.prefs.controller.clone(),refresh,false)
                 })else{break};
                 if quit{
-                    panel.update(cx,|p,_,_|{p.save_before_exit();p.services.tray.remove();}).ok();
-                    cx.update(|cx|cx.quit());break;
+                    if close_if_durable(panel,cx).await{cx.update(|cx|cx.quit());break;}
+                    let _=main.update(cx,|h,w,cx|{
+                        h.restart.store(false,Ordering::Release);
+                        h.show(w,cx);
+                        h.feedback("启动台仍有未保存的数据，已取消退出。请检查写入权限或在启动台处理冲突后重试",cx);
+                    });
+                    continue;
                 }
                 if refresh{
                     let _=panel.update(cx,|p,_,cx|{
@@ -266,6 +286,22 @@ fn main()->anyhow::Result<()>{
     drop(_guard);
     if restart.load(Ordering::Acquire){std::process::Command::new(std::env::current_exe()?).spawn()?;}
     Ok(())
+}
+
+// Never block the GPUI thread waiting for a slow sync drive. If a save raced
+// a new edit or an external change, keep this process and the live data intact.
+async fn close_if_durable(panel:home::Panel,cx:&mut gpui::AsyncApp)->bool{
+    let Ok((revision,barrier))=panel.update(cx,|p,_,_|(p.store.revision(),p.save_before_exit()))else{return false;};
+    let ack=barrier.recv();
+    let timeout=cx.background_executor().timer(std::time::Duration::from_secs(4));
+    futures::pin_mut!(ack,timeout);
+    let saved=matches!(futures::future::select(ack,timeout).await,futures::future::Either::Left((Ok(true),_)));
+    panel.update(cx,|p,_,cx|{
+        if p.finish_work(){cx.notify();}
+        if !saved || p.jobs.hold || p.jobs.busy || p.store.revision()!=revision{return false;}
+        p.services.tray.remove();
+        true
+    }).unwrap_or(false)
 }
 
 fn bind_lifecycle(panel:&mut RolanApp,win:&mut Window,cx:&mut Context<RolanApp>){

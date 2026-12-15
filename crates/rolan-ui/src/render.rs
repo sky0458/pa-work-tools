@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use gpui::{
     Animation, AnimationExt as _, Context, ElementInputHandler, ExternalPaths, MouseButton,
-    MouseDownEvent, PathPromptOptions, ScrollDelta, ScrollWheelEvent, SharedString, Window,
+    MouseDownEvent, PathPromptOptions, ScrollDelta, ScrollEvent, SharedString, Window,
     WindowControlArea, canvas, div, ease_out_quint, img, prelude::*, px, svg,
 };
 use rolan_core::l10n::s;
@@ -31,6 +31,14 @@ use crate::theme::{radius_cell, radius_keycap, radius_panel, space};
 
 /// 顶部条高度（DIP）。
 const HEADER_HEIGHT: f32 = 44.0;
+
+#[derive(Clone)]
+struct TabDrag(rolan_core::model::Id,String);
+impl Render for TabDrag{
+    fn render(&mut self,_:&mut Window,_:&mut Context<Self>)->impl IntoElement{
+        div().px_3().py_1().rounded_full().bg(gpui::rgb(0x1d4ed8)).text_color(gpui::rgb(0xffffff)).child(self.1.clone())
+    }
+}
 
 impl Render for RolanApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -135,12 +143,12 @@ impl Render for RolanApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::actions::NextGroup, _window, cx| {
-                this.store.select_relative_group(1);
+                this.store.select_relative_group(1);this.session.clear_selection();
                 this.scroll_top = 0.0;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::actions::PreviousGroup, _window, cx| {
-                this.store.select_relative_group(-1);
+                this.store.select_relative_group(-1);this.session.clear_selection();
                 this.scroll_top = 0.0;
                 cx.notify();
             }))
@@ -217,12 +225,11 @@ impl RolanApp {
 
     /// Delete：删除选中项目（支持批量，PRD §5.1.3c）。
     pub fn delete_selection(&mut self) {
-        let cells = self.cells();
         let ids: Vec<rolan_core::model::Id> = self
             .session
             .selection()
             .iter()
-            .filter_map(|i| cells.get(*i).map(|c| c.item_id.clone()))
+            .filter_map(|i| self.panel_id_at(*i))
             .collect();
         if ids.is_empty() {return;}
         if !self.store.settings().general.layout_locked {
@@ -232,14 +239,11 @@ impl RolanApp {
 
     /// Ctrl+C：复制选中项的路径。
     pub fn copy_selection_path(&mut self) {
-        let cells = self.cells();
         let Some(index) = self.session.selection().first().copied() else {
             return;
         };
-        let Some(cell) = cells.get(index) else {
-            return;
-        };
-        let Some(item) = self.store.database().find_item(&cell.item_id).cloned() else {
+        let Some(id)=self.panel_id_at(index) else{return;};
+        let Some(item) = self.store.database().find_item(&id).cloned() else {
             return;
         };
         match self.services.launcher.copy_to_clipboard(&item.target) {
@@ -251,7 +255,6 @@ impl RolanApp {
     // ---------------- 面板 ----------------
 
     fn render_panel(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme;
         let locked = self.session.mode() == PanelMode::Locked;
         let show_reorder_hint = self.session.mode() == PanelMode::Reorder;
 
@@ -280,13 +283,20 @@ impl RolanApp {
                     }
                 }),
             )
-            .bg(theme.panel_bg())
+
     }
 
     /// 顶部条一行：组签 + 搜索胶囊 + + / 图钉 / 齿轮。
     fn render_header(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let selected = self.store.selected_group_id();
+        if self.last_tab!=selected{
+            if let Some(index)=selected.as_ref().and_then(|id|self.store.database().group_index(id)){
+                self.tab_strip.scroll_to_item(index);
+            }
+            self.last_tab=selected.clone();
+        }
+        let unlocked=!self.store.settings().general.layout_locked;
         let pinned = self.is_pinned();
         let drag_hover = self.drag_hover_group.clone();
         let groups: Vec<(rolan_core::model::Id, String)> = self
@@ -308,9 +318,11 @@ impl RolanApp {
             .border_b_1()
             .border_color(theme.separator())
             .id("rolan-header")
-            // 无系统标题栏后，用顶栏空白区拖动窗口
-            .window_control_area(WindowControlArea::Drag)
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _window, cx| {
+            // Reserve the grip only. A draggable ancestor must not steal
+            // mouse capture from tabs, search, pin and preferences.
+            .child(div().flex_none().px_1().h_full().flex().items_center().text_color(theme.text_secondary())
+                .window_control_area(WindowControlArea::Drag).child("⠿"))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let delta = wheel_delta_y(event);
                 if this.scroll_tabs(delta) {
                     this.scroll_top = 0.0;
@@ -322,16 +334,28 @@ impl RolanApp {
                     .flex()
                     .items_center()
                     .gap(space(1.0))
-                    .overflow_hidden()
+                    .id("tab-strip").flex_1().min_w_0().overflow_x_scroll().track_scroll(&self.tab_strip)
                     .children(groups.into_iter().enumerate().map(|(index, (id, label))| {
                         let active = selected.as_ref() == Some(&id);
                         let drop_target = drag_hover.as_ref() == Some(&id);
                         let tab_id = id.clone();
                         let tab_id_right = id.clone();
                         let tab_id_bounds = id.clone();
+                        let drop_id=id.clone();
+                        let payload=TabDrag(id.clone(),label.clone());
                         let bounds_slot = Rc::clone(&tab_slot);
                         div()
                             .id(("group-tab", index))
+                            .flex_none()
+                            .when(unlocked,|tab|tab
+                                .on_drag(payload,|payload,_,_,cx|cx.new(|_|(*payload).clone()))
+                                .drag_over::<TabDrag>(move|s,_,_,_|s.bg(theme.cell_selected_fill()).border_1().border_color(theme.accent()))
+                                .on_drop(cx.listener(move|this,drag:&TabDrag,_,cx|{
+                                    if this.restricted()||this.store.settings().general.layout_locked{return;}
+                                    let db=this.store.database();
+                                    let (Some(from),Some(to))=(db.group_index(&drag.0),db.group_index(&drop_id))else{return;};
+                                    if this.store.move_group(from,to){this.last_tab=None;cx.notify();}
+                                })))
                             .relative()
                             .flex()
                             .items_center()
@@ -372,6 +396,7 @@ impl RolanApp {
                             .on_mouse_down(
                                 MouseButton::Right,
                                 cx.listener(move |this, _e, _w, cx| {
+                                    if this.store.settings().general.layout_locked{return;}
                                     this.overlay = Some(Overlay::EmojiPicker {
                                         group_id: tab_id_right.clone(),
                                     });
@@ -661,7 +686,7 @@ impl RolanApp {
                 MouseButton::Left,
                 cx.listener(|this, event, _window, cx| this.on_grid_mouse_up(event, cx)),
             )
-            .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _window, cx| {
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, _window, cx| {
                 let delta = wheel_delta_y(event) * 40.0;
                 let vh = this.grid_viewport_h;
                 if this.scroll_grid(delta, vh) {
@@ -1039,15 +1064,7 @@ impl RolanApp {
     ) -> impl IntoElement {
         let theme = self.theme;
         let settings = self.store.settings().clone();
-        let data_dir = rolan_core::persist::DataPaths::resolve(
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                .as_deref(),
-        )
-        .root
-        .to_string_lossy()
-        .into_owned();
+        let data_dir=self.store.paths().map(|p|p.root.to_string_lossy().into_owned()).unwrap_or_default();
 
         let detail: gpui::AnyElement = match step {
             OnboardingStep::Summon => div()
@@ -1066,9 +1083,15 @@ impl RolanApp {
                                 .py(px(2.0))
                                 .rounded(radius_keycap())
                                 .bg(theme.cell_hover())
-                                .child(settings.summon.hotkey.display()),
+                                .child(self.jobs.bound_summon.clone().unwrap_or_else(||"未注册 · 可改用 Ctrl+Alt+Space".into())),
                         ),
                 )
+                .child(self.action_row("选择呼出键 · 保存后按一次试试",cx.listener(|this,_,_,cx|{
+                    this.jobs.choose_summon=true;
+                    this.session.note_launch();
+                    this.hide_panel();
+                    rolan_platform_windows::wake();cx.notify();
+                })))
                 .child(self.toggle_row(
                     "同时启用贴边吸附（可稍后在设置里改）",
                     settings.summon.edge_dock.enabled,
@@ -1126,7 +1149,7 @@ impl RolanApp {
                     "托盘",
                     "左键呼出 / 隐藏，右键可打开设置、数据目录与退出",
                 ))
-                .child(self.info_row("提示", "面板前台时直接键入即可搜索，输入 > 执行命令"))
+                .child(self.info_row("提示", "面板前台直接键入搜索。命令模式需单独开启并逐次确认"))
                 .into_any_element(),
         };
 
@@ -2842,7 +2865,7 @@ impl RolanApp {
 }
 
 /// 归一化滚轮的纵向增量。
-fn wheel_delta_y(event: &ScrollWheelEvent) -> f32 {
+fn wheel_delta_y(event: &ScrollEvent) -> f32 {
     match event.delta {
         ScrollDelta::Pixels(point) => f32::from(point.y),
         ScrollDelta::Lines(point) => point.y,
@@ -2940,9 +2963,9 @@ impl RolanApp {
             match self.jobs.pending.as_ref().expect("nonempty pending") {
                 Pending::Open(item)=>("确认启动",format!("{} · {} · {}",item.name,if item.launch.run_as_admin{"单次授权"}else{item.kind.display_name()},item.target),"继续","取消"),
                 Pending::Command(line)=>("确认运行命令",line.clone(),"运行","取消"),
-                Pending::Import(data,merge)=>{
-                    let n=data.all_items().filter(|i|self.store.database().find_item(&i.id).is_some()).count();
-                    (if *merge{"合并备份"}else{"替换所有分组和项目"},format!("{} 个分组 · {} 个项目 · {} 个 ID 重复 · {} 个待定位。不会导入快捷键、提权或自启。",data.groups.len(),data.total_items(),n,data.all_items().filter(|i|i.is_broken()).count()),"确认导入","取消")
+                Pending::Import(data,merge,s)=>{
+                    let effect=if *merge{"跳过重复项"}else{"替换现有内容"};
+                    (if *merge{"合并备份"}else{"替换所有分组和项目"},format!("{} 组 / {} 项。重复 ID {} 项，同目标及参数 {} 项；{}。待定位 {} 项，未检查路径 {} 项。不会导入快捷键、提权或自启。",data.groups.len(),s.total,s.duplicate_ids,s.duplicate_targets,effect,s.missing,s.unverified),"确认导入","取消")
                 },
                 Pending::Remove(ids)=>("从启动台移除",format!("移除 {} 个项目，不会删除源文件。",ids.len()),"移除","取消"),
                 Pending::DeleteGroup(_)=>("删除分组","移除组内所有项目，不会删除源文件。".into(),"删除","取消"),

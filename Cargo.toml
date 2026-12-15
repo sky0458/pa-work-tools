@@ -26,11 +26,8 @@ serde_json = { version = "1.0.151", features = ["preserve_order"] }
 parking_lot = "0.12.5"
 time = { version = "0.3.54", features = ["formatting", "parsing", "macros", "local-offset", "serde", "serde-well-known"] }
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
-tracing-appender = "0.2.3"
 pinyin = "0.11.0"
 uuid = { version = "1.18.1", features = ["v4", "serde"] }
-directories = "6.0.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico", "bmp"] }
 smallvec = "1.15.1"
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "531fd5df2f7fb9c6f8406f885c5254dfa5755ba9", default-features = false }
@@ -87,3 +84,6 @@ windows-sys = { version = "0.61", features = [
 
 [profile.release]
 strip = "symbols"
+
+[lints]
+workspace = true
