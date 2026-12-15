@@ -3,11 +3,11 @@ use std::time::{Duration,Instant};
 use anyhow::{Context as _,Result,ensure};
 use gpui::{AsyncApp,WindowHandle};
 use rolan_platform::{TrayCommand,tray::TrayProtocol};
-use rolan_platform_windows::tray::{TRAY_CALLBACK_MESSAGE,TRAY_ICON_ID};
+use rolan_platform_windows::tray::{TRAY_CALLBACK_MESSAGE,TRAY_ICON_ID,TRAY_KEY_SELECT};
 use windows_sys::Win32::{
     Foundation::HWND,System::Threading::GetCurrentProcessId,
     UI::{Input::KeyboardAndMouse::{VK_ESCAPE,VK_HOME,VK_RETURN},
-        Shell::{NIM_DELETE,NIN_KEYSELECT,NIN_SELECT,NOTIFYICONDATAW,Shell_NotifyIconW},
+        Shell::{NIM_DELETE,NIN_SELECT,NOTIFYICONDATAW,Shell_NotifyIconW},
         WindowsAndMessaging::*},
 };
 use crate::home::{Home,Panel};
@@ -121,7 +121,7 @@ pub async fn exercise(main:WindowHandle<Home>,panel:Panel,cx:&mut AsyncApp,home:
     main.update(cx,|h,w,cx|h.tray(TrayCommand::Toggle,w,cx))?;
     ensure!(unsafe{IsWindowVisible(launcher as HWND)!=0 && IsWindowVisible(home as HWND)==0},
         "tray left click did not open just the quick launcher");
-    v4(raw,NIN_KEYSELECT)?;
+    v4(raw,TRAY_KEY_SELECT)?;
     take(panel,cx,TrayCommand::Toggle,"v4 keyboard selection did not toggle the launcher").await?;
     main.update(cx,|h,w,cx|h.tray(TrayCommand::Toggle,w,cx))?;
     ensure!(unsafe{IsWindowVisible(launcher as HWND)==0},"tray keyboard toggle left the launcher visible");

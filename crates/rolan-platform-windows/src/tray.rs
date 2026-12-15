@@ -10,7 +10,7 @@ use windows::Win32::Foundation::{HWND,LPARAM,LRESULT,POINT,RECT,WPARAM};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL,MonitorFromPoint};
 use windows::Win32::UI::Shell::{
     NIF_ICON,NIF_INFO,NIF_MESSAGE,NIF_SHOWTIP,NIF_TIP,NIM_ADD,NIM_DELETE,NIM_MODIFY,
-    NIM_SETFOCUS,NIM_SETVERSION,NIN_KEYSELECT,NIN_SELECT,NOTIFYICON_VERSION_4,
+    NIM_SETFOCUS,NIM_SETVERSION,NIN_SELECT,NOTIFYICON_VERSION_4,
     NOTIFYICONDATAW,NOTIFYICONIDENTIFIER,Shell_NotifyIconGetRect,Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -32,6 +32,9 @@ use crate::util::WideString;
 pub const TRAY_CALLBACK_MESSAGE:u32=WM_APP+10;
 #[doc(hidden)]
 pub const TRAY_ICON_ID:u32=1;
+// The SDK's shellapi.h exposes NIN_KEYSELECT as the macro NIN_SELECT | NINF_KEY.
+#[doc(hidden)]
+pub const TRAY_KEY_SELECT:u32=NIN_SELECT|0x1;
 const REBUILD:u32=WM_APP+11;
 const QUIT:u32=WM_APP+12;
 const NOTIFY:u32=WM_APP+13;
@@ -50,7 +53,7 @@ fn decode(protocol:TrayProtocol,w:usize,l:isize)->Option<Intent>{
         TrayProtocol::Version4 if (l as u32>>16)==TRAY_ICON_ID=>match l as u32 & 0xffff {
             // Ignore raw button notifications in version 4; the same physical
             // click can also generate the corresponding semantic event.
-            NIN_SELECT|NIN_KEYSELECT=>Some(Toggle),
+            NIN_SELECT|TRAY_KEY_SELECT=>Some(Toggle),
             WM_CONTEXTMENU=>{
                 let hint=unpack_point(w);
                 Some(Context(Anchor::Icon((hint!=(-1,-1)).then_some(hint))))
@@ -417,7 +420,7 @@ mod tests{
         assert_eq!(decode(Mode,0,v4(WM_RBUTTONUP)),None);
         assert_eq!(decode(Mode,0,v4(WM_LBUTTONUP)),None);
         assert_eq!(decode(Mode,0,v4(NIN_SELECT)),Some(Intent::Toggle));
-        assert_eq!(decode(Mode,0,v4(NIN_KEYSELECT)),Some(Intent::Toggle));
+        assert_eq!(decode(Mode,0,v4(TRAY_KEY_SELECT)),Some(Intent::Toggle));
         assert_eq!(decode(Mode,0,WM_CONTEXTMENU as isize),None);
     }
     #[test]
