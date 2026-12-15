@@ -102,6 +102,45 @@ pub fn check_controller(raw:isize)->Result<()>{
     Ok(())
 }
 
+/// A first-visible workbench must accept native caption movement before any
+/// hide/restore. Use the system keyboard Move command and messages directed
+/// exclusively to our temporary HWND; never inject shared keyboard input.
+pub fn check_workbench(raw:u64)->Result<String>{
+    use windows_sys::Win32::{Foundation::POINT,Graphics::Gdi::ClientToScreen,
+        System::Threading::GetCurrentProcessId,UI::Input::KeyboardAndMouse::{VK_RIGHT,VK_RETURN}};
+    let h=raw as HWND;
+    let mut r=RECT::default();
+    let mut at=POINT::default();
+    let mut owner=0;
+    // SAFETY: called only for the freshly opened, isolated --check-package main window.
+    unsafe{
+        GetWindowThreadProcessId(h,&mut owner);
+        ensure!(owner==GetCurrentProcessId() && IsWindowVisible(h)!=0 && IsIconic(h)==0,
+            "首开工作台 HWND 不可见");
+        ensure!(GetWindowLongPtrW(h,GWL_STYLE)&WS_CAPTION as isize==WS_CAPTION as isize &&
+            GetWindowRect(h,&mut r)!=0 && ClientToScreen(h,&mut at)!=0,"首开工作台无原生标题栏");
+        let p=(r.left+(r.right-r.left)/2,r.top+(at.y-r.top)*2/3);
+        let coord=(p.0 as u16 as u32 | (p.1 as u16 as u32)<<16) as isize;
+        ensure!(SendMessageW(h,WM_NCHITTEST,0,coord)==HTCAPTION as isize,"首开工作台标题命中不允许拖动");
+        let send=std::thread::spawn(move||{
+            let hwnd=raw as HWND;
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            // The queue is local to the window's Win32 system move loop.
+            PostMessageW(hwnd,WM_KEYDOWN,VK_RIGHT as usize,1);
+            PostMessageW(hwnd,WM_KEYDOWN,VK_RIGHT as usize,1);
+            PostMessageW(hwnd,WM_KEYDOWN,VK_RETURN as usize,1);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            PostMessageW(hwnd,WM_CANCELMODE,0,0);
+        });
+        SendMessageW(h,WM_SYSCOMMAND,SC_MOVE as usize,0);
+        let _=send.join();
+        let mut moved=RECT::default();
+        ensure!(GetWindowRect(h,&mut moved)!=0 && (moved.left!=r.left || moved.top!=r.top),
+            "首挂 Win32 Move 未改变实际窗口位置");
+        Ok(format!("workbench cold HWND caption/native move passed; delta=({},{}); no prior hide/restore",moved.left-r.left,moved.top-r.top))
+    }
+}
+
 pub fn check_launcher(raw:u64)->Result<String>{
     let h=raw as HWND;
     let mut r=RECT::default();

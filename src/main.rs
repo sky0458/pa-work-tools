@@ -1,4 +1,4 @@
-//! Windows x64 GPUI host. No browser, JS bridge or embedded credential store.
+//! Windows x64 GPUI host. No browser, JS bridge or plaintext credential store.
 #![windows_subsystem="windows"]
 #[cfg(not(all(target_os="windows",target_arch="x86_64",target_env="msvc")))]
 compile_error!("PA desktop targets Windows x64 MSVC only");
@@ -82,11 +82,13 @@ fn main()->anyhow::Result<()>{
         rolan_ui::bind_default_keys(cx);
         let screens=monitors::enumerate();
         let options=rolan_ui::panel_window_options(store.settings(),&screens,cx);
+        let hotkey_host=desk.clone();
         let open=cx.open_window(options,move|win,cx|{
             cx.new(|cx:&mut Context<RolanApp>| {
                 let mut panel=RolanApp::new(store,services,cx);
                 panel.native_window=rolan_ui::window::native_handle(win);
                 panel.favicon_switch=Some(favicon);
+                panel.hotkey_host=Some(Arc::new(move|pause|if pause{hotkey_host.begin_capture()}else{hotkey_host.end_capture()}));
                 panel.monitors=screens;
                 panel.jobs.enabled=active;
                 panel.register_hotkeys();
@@ -114,9 +116,14 @@ fn main()->anyhow::Result<()>{
             desk.locked().tray=tray;
             let initial=cx.update(|cx|Bounds::centered(None,size(px(1010.),px(704.)),cx));
             let host=desk.clone();
+            // Let GPUI/USER32 place an interactive main HWND during creation.
+            // A login-only parked window has no activation or deferred GPUI
+            // placement call; its first reveal belongs to the same native path.
+            let show_home=!login || desk.locked().prefs.login_visible || !tray;
             let main=cx.open_window(WindowOptions{
                 window_bounds:Some(WindowBounds::Windowed(initial)),window_min_size:Some(size(px(800.),px(545.))),
-                window_background:WindowBackgroundAppearance::Transparent,show:false,focus:false,
+                titlebar:Some(gpui::TitlebarOptions{title:Some("PA Work Tools".into()),appears_transparent:false,..Default::default()}),
+                window_background:WindowBackgroundAppearance::Transparent,show:show_home,focus:show_home,
                 ..Default::default()
             },move|win,cx|{
                 win.set_window_title("PA Work Tools");
@@ -136,21 +143,43 @@ fn main()->anyhow::Result<()>{
                             if seen.replace(projection)!=Some(projection) && h.shown{cx.notify();}
                         }).detach();
                     }
-                    home::Home::new(host,panel,signal,sources,cx)
+                    let home=home::Home::new(host,panel,signal,sources,cx);
+                    home.bind_capture_lifecycle(win,cx);
+                    home
                 })
             }).await.expect("GPUI workbench");
             main.update(cx,|h,w,cx|{
-                h.place_initial(w,cx);
+                if show_home {h.mounted_visible(w,cx);}else{h.place_initial(w,cx);}
                 h.reconfigure(w,cx);
-                if !login||h.prefs.login_visible||!tray{h.show(w,cx);}
                 if !tray{h.feedback("托盘不可用，关闭主窗将退出",cx);}
             }).unwrap();
 
             let mut deck:Option<floating::Deck>=None;
             if smoke{
+                // First actual, never-hidden workbench HWND, before controller,
+                // tray commands or tests that re-activate the application.
+                let hwnd=main.update(cx,|h,w,_|{
+                    assert!(h.shown,"workbench must mount visible");
+                    rolan_ui::window::native_handle(w).unwrap()
+                }).unwrap();
+                let mut report=popup::check_workbench(hwnd).expect("cold titlebar move contract");
+                main.update(cx,|h,w,cx|h.check_capture_begin(w,cx)).unwrap();
+                cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
+                assert!(main.update(cx,|h,w,cx|h.check_capture_record(w,cx)).unwrap(),"capture field did not get focus");
+                cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
+                let workbench:gpui::AnyWindowHandle=main.into();
+                workbench.update(cx,|_,win,app|{
+                    win.dispatch_keystroke(gpui::Keystroke::parse("ctrl-alt-shift-f10").unwrap(),app);
+                }).unwrap();
+                assert!(main.update(cx,|h,_,cx|h.check_capture_value(cx)).unwrap(),"recorded chord was not delivered in the capture field");
+                workbench.update(cx,|_,win,app|{
+                    win.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(),app);
+                }).unwrap();
+                assert!(main.update(cx,|h,_,_|h.check_capture_cancelled()).unwrap(),"Escape did not restore capture state");
+                report.push_str("\nworkbench GPUI capture of previous shortcut and Escape-cancel validated");
                 let mut controller=floating::Deck::new(cx).await.expect("native controller");
                 let observed=controller.smoke(cx).expect("physical popup contract");
-                let mut report=observed.join("\n");
+                report.push('\n');report.push_str(&observed.join("\n"));
                 let inspect=std::env::var_os("GITHUB_ACTIONS").is_some();
                 for page in ["settings","remote","wheel","power","workbench-launcher"]{
                     main.update(cx,|h,w,cx|{
@@ -328,6 +357,7 @@ async fn close_if_durable(panel:home::Panel,cx:&mut gpui::AsyncApp)->bool{
     panel.update(cx,|p,_,cx|{
         if p.finish_work(){cx.notify();}
         if !saved || p.jobs.hold || p.jobs.busy || p.store.revision()!=revision{return false;}
+        p.end_item_capture();
         p.services.tray.remove();
         true
     }).unwrap_or(false)
@@ -340,7 +370,10 @@ fn bind_lifecycle(panel:&mut RolanApp,win:&mut Window,cx:&mut Context<RolanApp>)
         let _=weak.update(cx,|p,cx|{p.hide_panel();cx.notify();});
         false
     });
+    let record=panel.hotkey_focus_handle();
+    cx.on_blur(&record,win,|p,_,cx|{p.end_item_capture();cx.notify();}).detach();
     cx.observe_window_activation(win,|panel,win,cx|{
+        if !win.is_window_active(){panel.end_item_capture();}
         if panel.on_window_active_changed(win.is_window_active()){cx.notify();}
     }).detach();
     cx.observe_window_bounds(win,|panel,win,_|{

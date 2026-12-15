@@ -1,4 +1,5 @@
 use anyhow::{bail, Context, Result};
+use zeroize::Zeroize;
 use windows::{
     core::PWSTR,
     Win32::{
@@ -79,8 +80,9 @@ fn copy_and_free_blob(blob: CRYPT_INTEGER_BLOB) -> Result<Vec<u8>> {
     // SAFETY: DPAPI returned a valid allocation of `cbData` bytes in `pbData`. We copy before
     // freeing with LocalFree, as required by the API contract.
     unsafe {
-        let slice = std::slice::from_raw_parts(blob.pbData, blob.cbData as usize);
+        let slice = std::slice::from_raw_parts_mut(blob.pbData, blob.cbData as usize);
         let bytes = slice.to_vec();
+        slice.zeroize();
         let _ = LocalFree(Some(HLOCAL(blob.pbData.cast::<core::ffi::c_void>())));
         Ok(bytes)
     }

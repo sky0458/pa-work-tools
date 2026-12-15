@@ -15,6 +15,7 @@ pub struct Desk {
     pub hotkeys: Mutex<WindowsHotkeyManager>,
     pub root: PathBuf,
     pub state: Mutex<Runtime>,
+    vault_io: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -23,6 +24,7 @@ pub struct Runtime {
     pub login_only: bool,
     pub revision: u64,
     pub bound: Bindings,
+    capturing: bool,
     pub error: Option<String>,
     pub blocked: bool,
     pub tray: bool,
@@ -101,6 +103,7 @@ impl Desk {
             hotkeys: Mutex::new(WindowsHotkeyManager::new()),
             root,
             state: Mutex::new(state),
+            vault_io: Mutex::new(()),
         }
     }
     pub fn activate(&self, manual: bool) {
@@ -116,7 +119,7 @@ impl Desk {
         }
         let login = s.login_only;
         let mut problems = Vec::new();
-        match shortcuts::bindings(&s.prefs, login) {
+        if !s.capturing { match shortcuts::bindings(&s.prefs, login) {
             Ok(next) => {
                 // Startup is best-effort per shortcut: one global conflict must not hide others.
                 for (id, (key, action)) in next {
@@ -131,7 +134,7 @@ impl Desk {
                 }
             }
             Err(e) => problems.push(e.to_string()),
-        }
+        } }
         if s.prefs.active("power", login) && s.power.is_none() {
             match Power::start(s.prefs.plan.clone()) {
                 Ok(p) => s.power = Some(p),
@@ -149,6 +152,38 @@ impl Desk {
             s.error = Some(problems.join("；"));
         }
     }
+    pub fn begin_capture(&self) -> Result<()> {
+        let mut state = self.locked();
+        ensure!(!state.capturing, "另一个录制框正在使用，请先结束它");
+        state.capturing = true;
+        let result = self.hotkeys.lock().unwrap().release_for_capture();
+        drop(state);
+        if let Err(e) = result {
+            // FIFO thread commands: in case the release was queued but late,
+            // request restoration behind it before letting the user record.
+            let restore = self.end_capture();
+            return Err(anyhow::anyhow!("不能安全开始录制：{e}{}",restore.err().map_or(String::new(),|e|format!("；{e}"))));
+        }
+        Ok(())
+    }
+
+    pub fn end_capture(&self) -> Result<()> {
+        let mut state = self.locked();
+        if !std::mem::take(&mut state.capturing) { return Ok(()); }
+        let mut manager = self.hotkeys.lock().unwrap();
+        let desired=shortcuts::bindings(&state.prefs,state.login_only).unwrap_or_default();
+        let keep=std::mem::take(&mut state.bound);
+        let mut errors=Vec::new();
+        for (id,(key,action)) in keep {
+            if desired.get(&id)!=Some(&(key,action.clone())) {continue;}
+            let binding=HotkeyBinding::Item(rolan_core::model::Id::from_raw(key.display()));
+            if let Err(e)=manager.register(binding,key){errors.push(format!("{action}：{e}"));}
+            else{state.bound.insert(id,(key,action));}
+        }
+        ensure!(errors.is_empty(),"部分原快捷键被占用，未改配置：{}",errors.join("；"));
+        Ok(())
+    }
+
     pub fn save(
         &self,
         next: Settings,
@@ -158,6 +193,7 @@ impl Desk {
         let mut s = self.locked();
         ensure!(revision == s.revision, "设置已改变，请刷新后重试");
         ensure!(!s.blocked, "当前配置不可写，请先还原");
+        ensure!(!s.capturing, "请先结束快捷键录制");
         if s.prefs.library.locked {
             let mut allowed = s.prefs.library.clone();
             allowed.locked = next.library.locked;
@@ -293,6 +329,7 @@ impl Desk {
         let events = self.hotkeys.lock().unwrap().poll_events();
         if events.is_empty() {return Vec::new()}
         let s = self.locked();
+        if s.capturing { return Vec::new(); }
         events.into_iter().filter_map(|e|s.bound.values().find(|(key,_)| *key==e.hotkey).map(|(_,v)|v.clone())).collect()
     }
     pub fn monitor(&self, page: &str) -> Result<Value> {
@@ -307,59 +344,89 @@ impl Desk {
             if page == "wheel" || page == "home" {
                 result["wheel"] = s.wheel.as_ref().map(|w| w.view()).unwrap_or(Value::Null);
             }
-            if matches!(page, "remote" | "switcher") && s.prefs.active("remote", s.login_only) {
-                result["sessions"] = json!(crate::remote::native::sessions()?);
-            }
         }
         #[cfg(not(windows))]
         let _ = (&mut result, page);
         Ok(result)
     }
-    #[cfg(windows)]
-    pub fn remote(&self, action: &str, data: Value) -> Result<Value> {
-        use crate::remote::{native, Profiles};
-        {let s = self.locked(); ensure!(s.prefs.active("remote", s.login_only), "请先启用远程桌面");}
-        let path = self.root.join("sessions.dat");
-        let load = || -> Result<Profiles> {
-            if path.try_exists()? {
-                native::load(&path)
-            } else {
-                Ok(Profiles::default())
-            }
-        };
-        match action {
-            "list" => return Ok(json!(load()?)),
-            "save" => {
-                let old = load()?;
-                ensure!(json!(old) == data["previous"], "连接已改变，请刷新后重试");
-                let p = serde_json::from_value(data["profiles"].clone())?;
-                native::save(&path, &p)?;
-            }
-            "connect" => {
-                let p = load()?;
-                let name = data.as_str().context("缺少连接名称")?;
-                let item = p
-                    .connections
-                    .iter()
-                    .find(|p| p.name == name)
-                    .context("连接已更新")?;
-                native::launch(&self.root, item)?;
-            }
-            _ => {
-                native::activate(action)?;
-            }
-        }
-        Ok(Value::Null)
+    fn require_remote(&self) -> Result<()> {
+        let s = self.locked();
+        ensure!(!s.blocked && s.prefs.active("remote", s.login_only), "请先启用远程桌面");
+        Ok(())
     }
-    #[cfg(not(windows))]
-    pub fn remote(&self, _: &str, _: Value) -> Result<Value> {
-        Err(anyhow::anyhow!("MSTSC 仅支持 Windows"))
+
+    pub fn vault(&self) -> Result<crate::remote::Snapshot> {
+        self.require_remote()?;
+        let _io = self.vault_io.lock().map_err(|_| anyhow::anyhow!("Vault 当前不可用"))?;
+        Ok(crate::remote::Vault::load_local(&self.root.join("sessions.dat"))?.snapshot())
+    }
+
+    pub fn change_vault<T>(&self, edit: impl FnOnce(&mut crate::remote::Vault) -> Result<T>) -> Result<T> {
+        self.require_remote()?;
+        let _io = self.vault_io.lock().map_err(|_| anyhow::anyhow!("Vault 当前不可用"))?;
+        let path = self.root.join("sessions.dat");
+        // Never replace an invalid/unreadable source with an empty vault.
+        let mut local = crate::remote::Vault::load_local(&path)?;
+        let result = edit(&mut local)?;
+        local.save(&path)?;
+        Ok(result)
+    }
+
+    pub fn export_vault(&self, target: &std::path::Path) -> Result<()> {
+        self.require_remote()?;
+        let _io = self.vault_io.lock().map_err(|_| anyhow::anyhow!("Vault 当前不可用"))?;
+        crate::remote::Vault::load_local(&self.root.join("sessions.dat"))?.export_metadata(target)
+    }
+
+    pub fn connect(&self, profile: &crate::remote::Profile, use_vault: bool) -> Result<()> {
+        self.require_remote()?;
+        let _io = self.vault_io.lock().map_err(|_| anyhow::anyhow!("Vault 当前不可用"))?;
+        crate::remote::Vault::load_local(&self.root.join("sessions.dat"))?.launch(&self.root, profile, use_vault)
+    }
+
+    pub fn remote(&self, action: &str) -> Result<()> {
+        self.require_remote()?;
+        crate::remote::native::activate(action)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_capture_releases_our_binding_then_cancels_and_preserves_it_on_conflict() {
+        let dir=tempfile::tempdir().unwrap();
+        let d=Desk::start(dir.path().to_owned(),false);
+        let mut first=Settings::default();
+        first.keys.clear();
+        first.keys.insert("home".into(),"Ctrl+Alt+Shift+F10".into());
+        first.save(dir.path()).unwrap();
+        d.locked().prefs=first.clone();
+        d.activate(false);
+        let original=shortcuts::parse("Ctrl+Alt+Shift+F10").unwrap();
+        assert_eq!(d.hotkeys.lock().unwrap().active_bindings()[0].1,original);
+        d.begin_capture().unwrap();
+        assert!(d.hotkeys.lock().unwrap().active_bindings().is_empty());
+        assert!(d.events().is_empty());
+        // A separate HWND stands in for another consumer: Win32 confirms
+        // our old chord was genuinely released, without any injected input.
+        let item=HotkeyBinding::Item(rolan_core::model::Id::from_raw("ci"));
+        let mut other=WindowsHotkeyManager::new();
+        other.register(item.clone(),original).unwrap();
+        other.release_for_capture().unwrap();
+        d.end_capture().unwrap();
+        assert_eq!(d.hotkeys.lock().unwrap().active_bindings()[0].1,original);
+        assert_eq!(Settings::load(dir.path()).unwrap(),first);
+
+        let reserved=shortcuts::parse("Ctrl+Alt+Shift+F11").unwrap();
+        other.register(item,reserved).unwrap();
+        let mut changed=first.clone();
+        changed.keys.insert("home".into(),reserved.display());
+        assert!(d.save(changed,0,false).is_err(),"real RegisterHotKey conflict must reject save");
+        assert_eq!(d.hotkeys.lock().unwrap().active_bindings()[0].1,original);
+        assert_eq!(Settings::load(dir.path()).unwrap(),first);
+    }
+
     #[test]
     fn failed_write_rolls_back_os_mutations_in_reverse_order() {
         let seen = std::cell::RefCell::new(Vec::new());

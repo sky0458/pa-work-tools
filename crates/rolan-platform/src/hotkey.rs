@@ -55,6 +55,14 @@ pub trait HotkeyManager: Send {
     /// 解除全部绑定（退出前 / 重新加载配置）。
     fn unregister_all(&mut self);
 
+    /// Quiesce only bindings owned by this manager, acknowledging that the
+    /// platform no longer intercepts them before a capture field gets focus.
+    fn release_for_capture(&mut self) -> Result<(), HotkeyError> {
+        self.unregister_all();
+        self.poll_events();
+        Ok(())
+    }
+
     /// 取出自上次调用以来触发的事件。
     fn poll_events(&mut self) -> Vec<HotkeyEvent>;
 

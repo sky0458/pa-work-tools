@@ -73,6 +73,7 @@ impl Render for RolanApp {
             .text_color(theme.text_primary())
             .text_size(px(13.0))
             .overflow_hidden()
+            .capture_key_down(cx.listener(Self::capture_item_key))
             .on_key_down(cx.listener(|this, event:&gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key=="tab" && this.screen==Screen::ItemEditor && !this.edit_fields.is_empty(){
                     let n=this.edit_fields.len();
@@ -88,8 +89,9 @@ impl Render for RolanApp {
             }))
             .on_action(cx.listener(|this, _: &crate::actions::HidePanel, _window, cx| {
                 if this.session.input().is_composing() && this.screen==Screen::Panel{return;}
-                if this.item_editor.as_ref().is_some_and(|e|e.capturing_hotkey) {
-                    if let Some(ed)=this.item_editor.as_mut(){ed.capturing_hotkey=false;}
+                if this.recording_item {
+                    this.end_item_capture();
+                    this.focus_panel(_window,cx);
                 }else if this.overlay.take().is_some() {
                     // 先关浮层
                 } else if matches!(
@@ -97,6 +99,7 @@ impl Render for RolanApp {
                     Screen::Settings | Screen::ItemEditor | Screen::AppImport
                 ) {
                     this.edit_fields.clear();this.filter_field=None;
+                    this.end_item_capture();
                     this.item_editor = None;
                     this.app_import = None;
                     this.screen = Screen::Panel;
@@ -2312,31 +2315,18 @@ impl RolanApp {
             rows.push(self.editor_input(EditorField::Browser,"指定浏览器",&ed.browser_path,cx));
         }
         let hotkey_label = if ed.capturing_hotkey {
-            "热键：按下组合键…".to_string()
+            "请按 Ctrl / Alt 组合键；Esc 结束录制".to_string()
         } else {
-            format!(
-                "热键：{}",
-                ed.hotkey
-                    .map(|h| h.display())
-                    .unwrap_or_else(|| "未设置".into())
-            )
+            format!("热键：{}",ed.hotkey.map(|h|h.display()).unwrap_or_else(||"未设置".into()))
         };
+        rows.push(div().track_focus(&self.hotkey_focus).child(self.action_row(hotkey_label,
+            cx.listener(|this, _e, win, cx|this.begin_item_capture(win,cx)))).into_any_element());
+        if self.recording_item {
+            rows.push(div().text_sm().child("此时只暂停本应用的全局键。若按键被系统或其他应用保留，请换一组。").into_any_element());
+        }
         rows.push(
-            self.action_row(
-                hotkey_label,
-                cx.listener(|this, _e, _w, cx| {
-                    if let Some(ed) = this.item_editor.as_mut() {
-                        ed.capturing_hotkey = true;
-                        ed.focus = EditorField::Hotkey;
-                        ed.error = None;
-                    }
-                    this.focus_panel(_w,cx);cx.notify();
-                }),
-            )
-            .into_any_element(),
-        );
-        rows.push(
-            self.action_row("清除热键", cx.listener(|this, _e, _w, cx| {
+            self.action_row("清除热键", cx.listener(|this, _e, w, cx| {
+                this.end_item_capture();this.focus_panel(w,cx);
                 if let Some(ed) = this.item_editor.as_mut() {
                     ed.clear_hotkey();
                 }
@@ -2427,9 +2417,9 @@ impl RolanApp {
             let f=cx.new(|cx|crate::field::Field::new(label,text,cx));
             cx.observe(&f,move|this,field,cx|{
                 if this.screen!=Screen::ItemEditor || this.restricted(){return;}
+                this.end_item_capture();
                 let Some(ed)=this.item_editor.as_mut()else{return;};
                 let text=field.read(cx).text();
-                ed.capturing_hotkey=false;
                 ed.focus=kind;
                 match kind{
                     EditorField::Name=>ed.name=text,

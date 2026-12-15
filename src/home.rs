@@ -1,6 +1,6 @@
 //! The workbench routes all entry points through the same dispatch and services.
 //! Entries are fields or typed actions, never shell fragments from a WebView.
-use crate::{desk::{Desk,login_enabled},store::{Settings,MODULES},remote::{Profile,Profiles},migration,shortcuts};
+use crate::{desk::{Desk,login_enabled},store::{Settings,MODULES},remote::{Authentication,Options,Profile,Snapshot,Vault},migration,shortcuts};
 use anyhow::{Result,ensure,Context as _};
 use gpui::{prelude::*,div,px,rgb,rgba,App,Window,Context,Entity,FocusHandle,WindowHandle,AnyElement,uniform_list};
 use rolan_core::model::{Id,SystemAction,BackdropMaterial};
@@ -24,7 +24,7 @@ const SWITCHES:[(&str,&str);5]=[("dry_run","只读演练"),("auto_repair_enabled
 
 #[derive(Clone)]
 enum Editor {
-    Profile(Option<usize>),RemoveProfile(usize),ImportProfiles(Profiles),ExportProfiles,
+    Profile(Option<Profile>),RemoveProfile(Profile),ImportProfiles(Vault),ExportProfiles,BindCredential(Profile),UnbindCredential(Profile),
     Power,Tune,Hotkey(String),Group(Option<Id>),Url,Accent,Previous,Migration(migration::Preview),Defaults,
 }
 struct Form {mode:Editor,title:String,fields:Vec<(String,Entity<Field>)>,flags:Vec<(String,bool)>}
@@ -38,12 +38,23 @@ impl Form {
     fn text(&self,n:usize,cx:&App)->String{self.fields[n].1.read(cx).text().trim().to_owned()}
     fn checked(&self,n:usize)->bool{self.flags[n].1}
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum RemotePage { #[default] Saved, Settings, Controller, Vault }
+impl RemotePage {
+    fn back(self) -> Self {
+        match self {
+            Self::Saved | Self::Settings => Self::Saved,
+            Self::Controller | Self::Vault => Self::Settings,
+        }
+    }
+}
 pub struct Home {
     pub panel:Panel,pub desk:Arc<Desk>,pub prefs:Settings,pub login:bool,pub shown:bool,
     pub pending_refresh:bool,pub quit:bool,pub restart:Arc<AtomicBool>,pub alpha:u8,
     pub display_changed:bool,pub tray_ready:bool,
-    page:&'static str,focus:FocusHandle,status:String,rev:u64,os_login:bool,busy:bool,
-    glass:bool,monitor:Value,profiles:Profiles,form:Option<Form>,selected:BTreeSet<Id>,
+    page:&'static str,focus:FocusHandle,capture_focus:FocusHandle,recording:bool,capture_waiting:bool,
+    status:String,rev:u64,os_login:bool,busy:bool,
+    glass:bool,monitor:Value,vault:Snapshot,remote_page:RemotePage,refresh_epoch:u64,form:Option<Form>,selected:BTreeSet<Id>,
     sources:migration::Sources,dirty_position:Option<(i32,i32)>,
 }
 fn native(win:&Window)->windows_sys::Win32::Foundation::HWND{rolan_ui::window::native_handle(win).unwrap_or_default() as _}
@@ -52,8 +63,8 @@ impl Home {
         let (prefs,login,rev,status)={let rt=desk.locked();(rt.prefs.clone(),rt.login_only,rt.revision,rt.error.clone().unwrap_or_default())};
         let page=if prefs.remember_page{PAGES.iter().find(|v|v.0==prefs.last_page).map_or("launcher",|p|p.0)}else{"launcher"};
         let alpha=prefs.controller.floating_opacity_percent;
-        Self{desk,panel,prefs,login,shown:false,pending_refresh:true,quit:false,restart,page,focus:cx.focus_handle(),status,rev,os_login:login_enabled(),
-            busy:false,glass:false,monitor:Value::Null,profiles:Profiles::default(),form:None,selected:BTreeSet::new(),sources,alpha,dirty_position:None,display_changed:false,tray_ready:false}
+        Self{desk,panel,prefs,login,shown:false,pending_refresh:true,quit:false,restart,page,focus:cx.focus_handle(),capture_focus:cx.focus_handle(),recording:false,capture_waiting:false,status,rev,os_login:login_enabled(),
+            busy:false,glass:false,monitor:Value::Null,vault:Snapshot::default(),remote_page:RemotePage::Saved,refresh_epoch:0,form:None,selected:BTreeSet::new(),sources,alpha,dirty_position:None,display_changed:false,tray_ready:false}
     }
     pub fn active(&self,key:&str)->bool{self.prefs.active(key,self.login)}
     /// GPUI may use CW_USEDEFAULT for a window initially created hidden.
@@ -69,13 +80,27 @@ impl Home {
             p.services.window.set_bounds(handle,rolan_core::geometry::Rect::from_size(x-width/2,y-height/2,width,height));
         });
     }
-    pub fn show(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
+    pub fn mounted_visible(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
         self.shown=true;
-        unsafe{ShowWindow(native(win),SW_RESTORE);}
-        win.activate_window();win.focus(&self.focus,cx);
-        self.refresh(cx);cx.notify();
+        win.focus(&self.focus,cx);
+        cx.notify();
+    }
+
+    pub fn show(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
+        let hwnd=native(win);
+        // Never invoke GPUI's asynchronous activate() on this HWND: its
+        // Windows backend reapplies deferred placement and synthesizes Alt.
+        // USER32 owns the native titlebar; retain the position/maximized state.
+        unsafe{
+            if IsIconic(hwnd)!=0 {ShowWindow(hwnd,SW_RESTORE);}
+            else if IsWindowVisible(hwnd)==0 {ShowWindow(hwnd,SW_SHOW);}
+            if GetForegroundWindow()!=hwnd {SetForegroundWindow(hwnd);}
+        }
+        self.mounted_visible(win,cx);
+        self.refresh(cx);
     }
     pub fn hide(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
+        self.end_capture(cx);
         if !self.tray_ready{
             unsafe{ShowWindow(native(win),SW_MINIMIZE);}
             return;
@@ -125,7 +150,7 @@ impl Home {
             if let Some(key)=summon{p.update_settings(|s|s.summon.hotkey=key);}
             cx.notify();actual
         }).unwrap_or(false);
-        if !self.active("remote"){self.profiles=Profiles::default();}
+        if !self.active("remote"){self.vault=Snapshot::default();self.remote_page=RemotePage::Saved;}
         if !enabled{self.selected.clear();}
         self.refresh(cx);cx.notify();
     }
@@ -136,16 +161,18 @@ impl Home {
         let desk=self.desk.clone();
         let rev=self.rev;
         let remote=page=="remote" && self.active("remote");
+        self.refresh_epoch=self.refresh_epoch.wrapping_add(1);
+        let epoch=self.refresh_epoch;
         cx.spawn(async move |weak,cx|{
             let result=cx.background_executor().spawn(async move{
                 let mon=desk.monitor(page)?;
-                let profiles=if remote{Some(serde_json::from_value::<Profiles>(desk.remote("list",Value::Null)?)?)}else{None};
+                let profiles=if remote{Some(desk.vault()?)}else{None};
                 Ok::<_,anyhow::Error>((mon,profiles,login_enabled()))
             }).await;
             let _=weak.update(cx,|this,cx|{
-                if this.page!=page || this.rev!=rev{return;}
+                if this.page!=page || this.rev!=rev || this.refresh_epoch!=epoch{return;}
                 match result {
-                    Ok((mon,p,registered))=>{this.monitor=mon;this.os_login=registered;if let Some(p)=p{this.profiles=p;}},
+                    Ok((mon,p,registered))=>{this.monitor=mon;this.os_login=registered;if let Some(p)=p{this.vault=p;}},
                     Err(e)=>this.status=e.to_string()
                 }
                 cx.notify();
@@ -193,10 +220,6 @@ impl Home {
         let sync_login=next.login()!=self.prefs.login()||next.modules!=self.prefs.modules;
         self.save(next,sync_login,cx);
     }
-    fn profile_save(&mut self,p:Profiles,cx:&mut Ctx<'_>){
-        let previous=self.profiles.clone();
-        self.run(cx,move|d|{p.validate()?;d.remote("save",json!({"profiles":p,"previous":previous}))?;Ok("连接已保存到本机加密库".into())});
-    }
     fn wheel(&mut self,key:&'static str,data:Value,cx:&mut Ctx<'_>){
         self.run(cx,move|d|{d.wheel_op(key,data)?;Ok("已提交设备操作，等待状态回报".into())});
     }
@@ -209,6 +232,7 @@ impl Home {
     }
 
     pub fn command(&mut self,key:&str,win:&mut Window,cx:&mut Ctx<'_>){
+        self.end_capture(cx);
         match key {
             "launcher"=>{
                 if !self.active("launcher"){self.show(win,cx);self.feedback("启动台当前停用，请检查模块设置",cx);return;}
@@ -223,7 +247,7 @@ impl Home {
             }
             "settings"|"remote"|"home"|"wheel"|"power"|"workbench-launcher"=>{
                 if key!="home"{
-                    self.form=None;self.selected.clear();self.status.clear();
+                    self.form=None;self.selected.clear();self.status.clear();self.remote_page=RemotePage::Saved;
                     self.alpha=self.prefs.controller.floating_opacity_percent;
                 }
                 if key=="workbench-launcher"{self.page="launcher";}
@@ -241,7 +265,7 @@ impl Home {
                     self.shown=!self.tray_ready;unsafe{ShowWindow(native(win),if self.tray_ready{SW_HIDE}else{SW_MINIMIZE});}
                     let _=self.panel.update(cx,|p,_,_|{if p.session.is_visible(){p.session.note_launch();p.hide_panel();}});
                 }
-                self.run(cx,move|d|{d.remote(&key,Value::Null)?;Ok(String::new())});
+                self.run(cx,move|d|{d.remote(&key)?;Ok(String::new())});
             }
             _=>self.feedback("未知操作",cx)
         }
@@ -262,58 +286,139 @@ impl Home {
             TrayCommand::OpenDataFolder=>{let _=self.panel.update(cx,|p,_,_|p.open_data_folder());return;}
             TrayCommand::Restart|TrayCommand::Quit=>{
                 if self.busy{self.feedback("正在保存，请稍后再退出",cx);return;}
+                self.end_capture(cx);
                 self.restart.store(command==TrayCommand::Restart,Ordering::Release);
                 self.quit=true;return;
             }
         };
         self.command(action,win,cx);
     }
+    pub fn check_capture_begin(&mut self, win:&mut Window,cx:&mut Ctx<'_>){
+        self.page="settings";
+        let form=Form::new("Synthetic shortcut",Editor::Hotkey("home".into())).field(cx,"Shortcut","Ctrl+Alt+Shift+F10");
+        self.present(form,win,cx);
+    }
+    pub fn check_capture_record(&mut self, win:&mut Window,cx:&mut Ctx<'_>)->bool{
+        self.begin_capture(win,cx);
+        self.recording && self.capture_focus.is_focused(win)
+    }
+    pub fn check_capture_value(&self,cx:&App)->bool{
+        self.recording && !self.capture_waiting && self.form.as_ref().is_some_and(|form|form.text(0,cx)=="Ctrl+Alt+Shift+F10")
+    }
+    pub fn check_capture_cancelled(&self)->bool{!self.recording && self.form.is_none()}
+
+    pub fn bind_capture_lifecycle(&self,win:&mut Window,cx:&mut Ctx<'_>){
+        cx.on_blur(&self.capture_focus,win,|h,_,cx|h.end_capture(cx)).detach();
+        cx.observe_window_activation(win,|h,w,cx|{
+            if !w.is_window_active(){h.end_capture(cx);}
+        }).detach();
+    }
+
+    fn begin_capture(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
+        if self.busy || self.recording || !self.form.as_ref().is_some_and(|f|matches!(f.mode,Editor::Hotkey(_))){return;}
+        if let Err(e)=self.desk.begin_capture(){self.feedback(e.to_string(),cx);return;}
+        if let Err(e)=self.panel.update(cx,|p,_,_|p.pause_shortcuts()).and_then(|r|r){
+            let _=self.desk.end_capture();
+            self.feedback(format!("未开始录制：{e}"),cx);return;
+        }
+        self.recording=true;self.capture_waiting=true;
+        self.status.clear();
+        win.focus(&self.capture_focus,cx);cx.notify();
+    }
+
+    pub fn end_capture(&mut self,cx:&mut Ctx<'_>){
+        if !std::mem::take(&mut self.recording){return;}
+        self.capture_waiting=false;
+        let restored=self.desk.end_capture();
+        let _=self.panel.update(cx,|p,_,cx|{p.resume_shortcuts();cx.notify();});
+        if let Err(e)=restored{self.feedback(e.to_string(),cx);}
+        cx.notify();
+    }
+
+    fn capture_key(&mut self,event:&gpui::KeyDownEvent,win:&mut Window,cx:&mut Ctx<'_>){
+        if !self.recording || !self.capture_focus.is_focused(win){return;}
+        cx.stop_propagation();win.prevent_default();
+        if event.keystroke.key=="escape"{
+            self.end_capture(cx);self.form=None;win.focus(&self.focus,cx);cx.notify();return;
+        }
+        if !self.capture_waiting{return;}
+        let mods=&event.keystroke.modifiers;
+        let Some(hk)=rolan_ui::editor::hotkey_from_keystroke(event.keystroke.key.as_str(),mods.control,mods.alt,mods.shift,mods.platform) else{return;};
+        let value=hk.display();
+        if let Err(e)=shortcuts::parse(&value){self.feedback(e.to_string(),cx);return;}
+        if let Some(field)=self.form.as_ref().and_then(|f|f.fields.first()).map(|(_,field)|field.clone()){
+            field.update(cx,|field,cx|{field.input=rolan_core::textinput::SearchInput::new(value);cx.notify();});
+        }
+        self.capture_waiting=false;
+        self.feedback("已录入，点确定试注册。Esc 取消，原绑定不变。",cx);
+    }
     fn present(&mut self,f:Form,win:&mut Window,cx:&mut Ctx<'_>){
         if self.busy{return;}
+        self.end_capture(cx);
         if let Some((_,v))=f.fields.first(){let focus=v.clone();focus.update(cx,|v,cx|v.focus(win,cx));}
         self.status.clear();self.form=Some(f);cx.notify();
     }
     fn confirm(&mut self,win:&mut Window,cx:&mut Ctx<'_>)->Result<()>{
         if self.busy{return Ok(());}
+        self.end_capture(cx);
         let form=self.form.as_ref().context("未打开表单")?;
         match form.mode.clone(){
             Editor::Hotkey(id)=>{
                 let value=form.text(0,cx);
                 if !value.is_empty(){
                     let hk=shortcuts::parse(&value)?;
-                    ensure!(!hk.conflicts_with_ime(),"Ctrl+Space 由输入法保留");
                     let p=self.panel.read(cx)?;
                     ensure!(!p.store.item_hotkeys().iter().any(|(_,k)|*k==hk) && p.store.settings().summon.search_hotkey!=Some(hk),"该组合已绑定启动台项目或搜索");
                 }
                 self.edit(cx,|s|{if value.is_empty(){s.keys.remove(&id);}else{s.keys.insert(id,value);}});
             }
-            Editor::Profile(index)=>{
+            Editor::Profile(old)=>{
+                let desktop_size = |field, label: &str| -> Result<Option<u16>> {
+                    let text=form.text(field,cx);
+                    if text.is_empty() { Ok(None) }
+                    else { Ok(Some(text.parse().with_context(|| format!("{label}应在 200–8192 之间"))?)) }
+                };
+                let authentication=[
+                    (5,Authentication::Prompt),(6,Authentication::RestrictedAdmin),(7,Authentication::RemoteGuard)
+                ].into_iter().filter_map(|(i,kind)|form.checked(i).then_some(kind)).collect::<Vec<_>>();
+                ensure!(authentication.len() <= 1,"只能选一种认证方式");
+                let previously_blocked=old.as_ref().is_some_and(|p|p.options.review_required);
+                ensure!(!previously_blocked || form.checked(8),"请先确认按当前显示的选项保存，不沿用未受支持的旧参数");
                 let profile=Profile{name:form.text(0,cx),host:form.text(1,cx),port:form.text(2,cx).parse().context("端口须为 1–65535")?,
-                    username:form.text(3,cx),fullscreen:form.checked(0),multimon:form.checked(1),admin:form.checked(2)};
-                let mut p=self.profiles.clone();
-                if let Some(i)=index{*p.connections.get_mut(i).context("连接已改变")?=profile;}else{p.connections.push(profile);}
-                p.validate()?;self.profile_save(p,cx);
+                    username:form.text(3,cx),fullscreen:form.checked(0),multimon:form.checked(1),admin:form.checked(2),
+                    options:Options{span:form.checked(3),public:form.checked(4),width:desktop_size(4,"宽度")?,height:desktop_size(5,"高度")?,
+                        authentication:authentication.first().copied().unwrap_or_default(),review_required:false}};
+                self.run(cx,move|d|{d.change_vault(|v|v.edit(old.as_ref(),profile))?;Ok("连接已保存到本机 Vault".into())});
             }
-            Editor::RemoveProfile(index)=>{
-                let mut p=self.profiles.clone();ensure!(index<p.connections.len(),"连接已改变");
-                p.connections.remove(index);self.profile_save(p,cx);
+            Editor::RemoveProfile(old)=>{
+                self.run(cx,move|d|{d.change_vault(|v|v.remove(&old))?;Ok("已移除连接及其 Vault 绑定；不会中断已打开的会话".into())});
             }
-            Editor::ImportProfiles(mut p)=>{
-                if !form.checked(0){
-                    let mut combined=self.profiles.clone();
-                    for profile in p.connections{
-                        if !combined.connections.iter().any(|s|s.name.eq_ignore_ascii_case(&profile.name)){combined.connections.push(profile);}
-                    }
-                    p=combined;
-                }
-                p.validate()?;self.profile_save(p,cx);
+            Editor::ImportProfiles(vault)=>{
+                let with_passwords=form.flags.first().is_some_and(|(_,checked)|*checked);
+                self.run(cx,move|d|{
+                    let (added,skipped,passwords)=d.change_vault(|v|v.merge(vault,with_passwords))?;
+                    Ok(format!("Vault 已合并：新增 {added} 条，跳过 {skipped} 条同名连接，写入 {passwords} 个加密凭据"))
+                });
             }
             Editor::ExportProfiles=>{
-                self.run(cx,|d|{
-                    let Some(path)=rfd::FileDialog::new().set_file_name("sessions.dat").save_file() else{return Ok("已取消".into())};
-                    let p=crate::remote::native::load(&d.root.join("sessions.dat"))?;
-                    crate::remote::native::save(&path,&p)?;
-                    Ok("已导出 DPAPI 连接信息。未导出密码".into())
+                self.run(cx,move|d|{
+                    let Some(path)=rfd::FileDialog::new().add_filter("DPAPI 加密连接",&["dpapi"])
+                        .set_file_name("mstsc-connections.dpapi").save_file()else{return Ok("已取消导出".into());};
+                    d.export_vault(&path)?;Ok("已导出同一 Windows 用户可解密的连接资料；无密码".into())
+                });
+            }
+            Editor::BindCredential(profile)=>{
+                let owner=native(win) as usize;
+                self.run(cx,move|d|{
+                    let Some(protected)=crate::remote::native::prompt_password(owner,&profile)? else{return Ok("已取消，原有凭据未更改".into());};
+                    d.change_vault(|v|v.bind(&profile,Some(protected)))?;
+                    Ok("凭据已绑定，仅在你点选使用 Vault 连接时提交给 Windows".into())
+                });
+            }
+            Editor::UnbindCredential(profile)=>{
+                self.run(cx,move|d|{
+                    d.change_vault(|v|v.bind(&profile,None))?;
+                    Ok("已解绑 Vault 凭据；未删除 Windows 中的既有凭据".into())
                 });
             }
             Editor::Power=>{
@@ -374,12 +479,21 @@ impl Home {
         }
         Ok(())
     }
-    fn profile_form(&mut self,i:Option<usize>,win:&mut Window,cx:&mut Ctx<'_>){
-        let Some(p)=i.map_or_else(||Some(Profile{name:String::new(),host:String::new(),port:3389,username:String::new(),fullscreen:false,multimon:false,admin:false}),
-                        |i|self.profiles.connections.get(i).cloned())else{return};
-        let f=Form::new(if i.is_some(){"编辑远程连接"}else{"新增远程连接"},Editor::Profile(i))
+    fn profile_form(&mut self,old:Option<Profile>,win:&mut Window,cx:&mut Ctx<'_>){
+        let p=old.clone().unwrap_or_else(|| Profile{name:String::new(),host:String::new(),port:3389,username:String::new(),
+            fullscreen:false,multimon:false,admin:false,options:Options::default()});
+        let mut f=Form::new(if old.is_some(){"编辑远程连接 · 更改端点、用户或认证策略将解绑凭据"}else{"新增远程连接"},Editor::Profile(old))
             .field(cx,"名称",p.name).field(cx,"主机或 IP",p.host).field(cx,"端口",p.port.to_string()).field(cx,"登录用户名（可选）",p.username)
-            .flag("全屏",p.fullscreen).flag("多屏",p.multimon).flag("管理会话 /admin",p.admin);
+            .field(cx,"桌面宽度（可选）",p.options.width.map(|n|n.to_string()).unwrap_or_default())
+            .field(cx,"桌面高度（可选）",p.options.height.map(|n|n.to_string()).unwrap_or_default())
+            .flag("全屏",p.fullscreen).flag("多屏 /multimon",p.multimon).flag("管理会话 /admin",p.admin)
+            .flag("跨屏 /span",p.options.span).flag("公共会话 /public",p.options.public)
+            .flag("每次询问 /prompt",p.options.authentication==Authentication::Prompt)
+            .flag("受限管理员 /restrictedAdmin",p.options.authentication==Authentication::RestrictedAdmin)
+            .flag("远程凭据保护 /remoteGuard",p.options.authentication==Authentication::RemoteGuard);
+        if p.options.review_required {
+            f=f.flag("已核对，仅使用上方明确选项；不沿用未识别的旧参数",false);
+        }
         self.present(f,win,cx);
     }
     fn import(&mut self,what:&'static str,cx:&mut Ctx<'_>){
@@ -404,8 +518,10 @@ impl Home {
                     }
                     _=>{
                         let Some(path)=(if what=="vault"{source.vault}else{rfd::FileDialog::new().add_filter("Windows 同账户加密连接",&["dat","dpapi"]).pick_file()})else{return Ok(None);};
-                        let p=crate::remote::native::load(&path)?;
-                        (format!("检测到 {} 条记录，合并时跳过同名项。不会导入密码。",p.connections.len()),Editor::ImportProfiles(p))
+                        let vault=Vault::load(&path)?;
+                        let summary=vault.snapshot();
+                        (format!("共 {} 条连接；{} 条要核对原选项后才能连接。{} 个凭据可选迁移。默认只导入连接和受支持选项，跳过同名项。",
+                            summary.profiles.connections.len(),vault.review_count(),summary.bound.len()),Editor::ImportProfiles(vault))
                     }
                 };
                 Ok(Some((Some(form),None)))
@@ -413,7 +529,12 @@ impl Home {
             let _=weak.update(cx,|this,cx|{
                 this.busy=false;
                 match preview{
-                    Ok(Some((Some((title,mode)),_)))=>{let replace=matches!(&mode,Editor::ImportProfiles(_)); let mut f=Form::new(&title,mode);if replace{f=f.flag("替换现有连接（默认合并）",false);}this.form=Some(f);},
+                    Ok(Some((Some((title,mode)),_)))=>{
+                        let include=matches!(&mode,Editor::ImportProfiles(v) if !v.snapshot().bound.is_empty());
+                        let mut f=Form::new(&title,mode);
+                        if include { f=f.flag("同时转入已绑定密码（本机 DPAPI；仅主动选择使用 Vault 连接时交给 Windows）",false); }
+                        this.form=Some(f);
+                    },
                     Ok(Some((_,Some(db))))=>this.summon(cx,|p,_,cx|{p.preview_import(db,true);cx.notify();}),
                     Ok(_)=>{},Err(e)=>this.status=e.to_string(),
                 }
@@ -440,6 +561,13 @@ fn setting(cx:&Ctx<'_>,id:&'static str,name:&str,on:bool,set:impl Fn(&mut Settin
 impl Home{
     fn render_form(&self,form:&Form,cx:&Ctx<'_>)->AnyElement{
         let mut d=section(&form.title);
+        if matches!(&form.mode,Editor::Hotkey(_)){
+            let message=if self.capture_waiting{"按下组合键，Esc 取消"}else if self.recording{"已录入，点确定试注册"}else{"点录制，或在下方手动填写"};
+            d=d.child(div().track_focus(&self.capture_focus).child(strip()
+                .child(button(cx,"record-key","录制按键",true,|s,w,c|s.begin_capture(w,c)))
+                .child(tag(message))))
+                .child(tag("只暂停本应用的快捷键。如果系统或其他程序先收走按键，可改一组或手动输入。留空解除。"));
+        }
         for (label,field) in &form.fields{d=d.child(strip().child(div().w(px(205.)).child(tag(label))).child(div().flex_1().child(field.clone())));}
         let mut flags=strip();
         for (i,(name,on)) in form.flags.iter().enumerate(){
@@ -447,7 +575,7 @@ impl Home{
         }
         d.child(flags).child(strip()
             .child(button(cx,"confirm","确定",true,|s,w,c|if let Err(e)=s.confirm(w,c){s.feedback(e.to_string(),c);}))
-            .child(button(cx,"cancel","取消",false,|s,w,c|{if !s.busy{s.form=None;w.focus(&s.focus,c);}})))
+            .child(button(cx,"cancel","取消",false,|s,w,c|{if !s.busy{s.end_capture(c);s.form=None;w.focus(&s.focus,c);}})))
             .into_any_element()
     }
     fn render_settings(&self,cx:&Ctx<'_>)->Vec<AnyElement>{
@@ -498,39 +626,70 @@ impl Home{
         vec![startup.into_any_element(),look.into_any_element(),keys.into_any_element(),migration.into_any_element(),about.into_any_element()]
     }
     fn remote_view(&self,cx:&Ctx<'_>)->Vec<AnyElement>{
-        let prefs=&self.prefs.controller;
-        let mut sessions=section("当前可见的远程桌面").child(strip()
-            .child(button(cx,"host","本机桌面",true,|s,w,c|s.command("host",w,c)))
-            .child(button(cx,"previous","上一会话",false,|s,w,c|s.command("previous",w,c)))
-            .child(button(cx,"next","下一会话",false,|s,w,c|s.command("next",w,c))));
-        if let Some(windows)=self.monitor["sessions"].as_array(){
-            if windows.is_empty(){sessions=sessions.child(tag("没有可切换的 MSTSC 窗口。可先在下方添加连接。"));}
-            for (i,w) in windows.iter().enumerate(){
-                let key=format!("{}:{}",w["pid"],w["hwnd"]);
-                sessions=sessions.child(button(cx,format!("window-{i}"),format!("{}  {}",i+1,w["title"].as_str().unwrap_or("MSTSC")),false,move|s,w,c|s.command(&key,w,c)));
+        let back=|from|strip().child(button(cx,"rdp-back","‹ 返回",false,move|s,_,_|s.remote_page=from));
+        let view=match self.remote_page {
+            RemotePage::Saved => {
+                let mut list=section("保存的连接").child(strip()
+                    .child(button(cx,"new-connection","＋ 新增连接",true,|s,w,c|s.profile_form(None,w,c)))
+                    .child(button(cx,"remote-settings","远程设置",false,|s,_,_|s.remote_page=RemotePage::Settings)));
+                if self.vault.profiles.connections.is_empty(){list=list.child(tag("尚无连接。可新增，或在「远程设置 → Vault 管理」导入旧版加密库。"));}
+                for (i,p) in self.vault.profiles.connections.iter().enumerate(){
+                    let edit=p.clone();let delete=p.clone();let connect=p.clone();
+                    let saved=self.vault.bound.contains(&p.name);
+                    let details=format!("{}{}{}",p.endpoint(),if p.username.is_empty(){String::new()}else{format!(" · {}",p.username)},
+                        if p.options.review_required{" · 待核对旧选项"}else{""});
+                    list=list.child(strip().child(div().flex_1().overflow_hidden().child(p.name.clone()).child(tag(details)))
+                        .when(!p.options.review_required,|row|row.child(button(cx,format!("launch-{i}"),if saved{"用 Vault 连接"}else{"连接"},true,move|s,_,c|{
+                            let p=connect.clone();
+                            s.run(c,move|d|{d.connect(&p,saved)?;Ok("已交给 Microsoft 远程桌面".into())});
+                        })))
+                        .child(button(cx,format!("edit-{i}"),"编辑",false,move|s,w,c|s.profile_form(Some(edit.clone()),w,c)))
+                        .child(button(cx,format!("delete-{i}"),"移除",false,move|s,w,c|{
+                            let title=format!("移除“{}”及其 Vault 绑定？不会终止当前会话。",delete.name);
+                            s.present(Form::new(&title,Editor::RemoveProfile(delete.clone())),w,c);
+                        })));
+                }
+                list
             }
-        }
-        let control=section("悬浮控制器").child(strip()
-            .child(setting(cx,"float","显示浮窗",self.prefs.floating,|p|p.floating=!p.floating))
-            .child(setting(cx,"always","常显列表",prefs.always_show_tabs,|p|p.controller.always_show_tabs=!p.controller.always_show_tabs))
-            .child(setting(cx,"remote-keys","远程快捷键",prefs.global_hotkeys,|p|p.controller.global_hotkeys=!p.controller.global_hotkeys)))
-            .child(strip().child(tag("不透明度"))
-              .child(rolan_ui::slider::slider("mstsc-alpha",10,5,self.alpha,cx,|s,n,_|s.alpha=n))
-              .child(button(cx,"alpha","确定",true,|s,_,c|{let n=s.alpha;s.edit(c,|p|p.controller.floating_opacity_percent=n);})))
-            .child(tag(format!("已应用 {}% · 只影响圆球与会话列表，不改变右键菜单。",prefs.floating_opacity_percent)));
-        let mut entries=section("保存的连接").child(strip()
-            .child(button(cx,"new-connection","＋ 新增连接",true,|s,w,c|s.profile_form(None,w,c)))
-            .child(button(cx,"import-profiles","导入加密库",false,|s,_,c|s.import("profiles",c)))
-            .child(button(cx,"export-profiles","导出加密库",false,|s,w,c|s.present(Form::new("仅同机同账户可解密。不会导出密码。",Editor::ExportProfiles),w,c))));
-        if self.sources.vault.is_some(){entries=entries.child(button(cx,"import-known","预览旧连接库（只取连接信息）",false,|s,_,c|s.import("vault",c)));}
-        for (i,p) in self.profiles.connections.iter().enumerate(){
-            let name=p.name.clone();let prompt=format!("移除“{}”？不会终止当前会话。",p.name);
-            entries=entries.child(strip().child(div().flex_1().overflow_hidden().child(name.clone()).child(tag(format!("{}:{}",p.host,p.port))))
-                .child(button(cx,format!("launch-{i}"),"连接",true,move|s,_,c|{let name=name.clone();s.run(c,move|d|{d.remote("connect",json!(name))?;Ok("已交给 Microsoft 远程桌面".into())});}))
-                .child(button(cx,format!("edit-{i}"),"编辑",false,move|s,w,c|s.profile_form(Some(i),w,c)))
-                .child(button(cx,format!("delete-{i}"),"移除",false,move|s,w,c|s.present(Form::new(&prompt,Editor::RemoveProfile(i)),w,c))));
-        }
-        vec![sessions.into_any_element(),control.into_any_element(),entries.into_any_element()]
+            RemotePage::Settings => section("远程设置").child(back(self.remote_page.back()))
+                .child(strip()
+                    .child(button(cx,"controller-settings","悬浮控制器 ›",false,|s,_,_|s.remote_page=RemotePage::Controller))
+                    .child(button(cx,"vault-settings","Vault 管理 ›",false,|s,_,_|s.remote_page=RemotePage::Vault)))
+                .child(tag("当前远程桌面和切换入口仅在悬浮控制器中显示。")),
+            RemotePage::Controller => {
+                let prefs=&self.prefs.controller;
+                section("悬浮控制器").child(back(self.remote_page.back())).child(strip()
+                    .child(setting(cx,"float","显示浮窗",self.prefs.floating,|p|p.floating=!p.floating))
+                    .child(setting(cx,"always","常显列表",prefs.always_show_tabs,|p|p.controller.always_show_tabs=!p.controller.always_show_tabs))
+                    .child(setting(cx,"remote-keys","远程快捷键",prefs.global_hotkeys,|p|p.controller.global_hotkeys=!p.controller.global_hotkeys)))
+                    .child(strip().child(tag("不透明度"))
+                        .child(rolan_ui::slider::slider("mstsc-alpha",10,5,self.alpha,cx,|s,n,_|s.alpha=n))
+                        .child(button(cx,"alpha","确定",true,|s,_,c|{let n=s.alpha;s.edit(c,|p|p.controller.floating_opacity_percent=n);})))
+                    .child(tag(format!("已应用 {}% · 只影响圆球与会话列表，不改变右键菜单。",prefs.floating_opacity_percent)))
+            }
+            RemotePage::Vault => {
+                let mut vault=section("Vault 管理").child(back(self.remote_page.back()))
+                    .child(tag("由当前 Windows 用户保护。导出只含连接和选项，不含密码。选择「用 Vault 连接」时，Windows 会更新该目标的当前登录会话凭据；不读取或删除系统现有条目。"))
+                    .child(strip()
+                        .child(button(cx,"import-profiles","导入加密库",true,|s,_,c|s.import("profiles",c)))
+                        .child(button(cx,"export-profiles","导出连接（不含密码）",false,|s,w,c|s.present(Form::new("导出为同一 Windows 用户可解密的 Vault。不会导出密码或覆盖已有文件。",Editor::ExportProfiles),w,c))));
+                if self.sources.vault.is_some(){vault=vault.child(button(cx,"import-known","导入本机旧 MSTSC Vault",false,|s,_,c|s.import("vault",c)));}
+                for (i,p) in self.vault.profiles.connections.iter().enumerate(){
+                    let bind=p.clone();let unbind=p.clone();
+                    let is_bound=self.vault.bound.contains(&p.name);
+                    let status=if is_bound{"已绑定"}else if p.accepts_password(){"未绑定"}else{"需先填写用户名，并检查认证方式"};
+                    vault=vault.child(strip().child(div().flex_1().child(p.name.clone()).child(tag(status)))
+                        .when(p.accepts_password(),|row|row.child(button(cx,format!("vault-bind-{i}"),if is_bound{"重新绑定"}else{"绑定凭据"},false,move|s,w,c|{
+                            s.present(Form::new("在 Windows 凭据窗口输入密码。保存后不会在工作台显示。",Editor::BindCredential(bind.clone())),w,c)
+                        })))
+                        .when(is_bound,|row|row.child(button(cx,format!("vault-unbind-{i}"),"解除绑定",false,move|s,w,c|{
+                            s.present(Form::new("解除该连接的 Vault 凭据？系统凭据库不会被清理。",Editor::UnbindCredential(unbind.clone())),w,c)
+                        }))));
+                }
+                vault
+            }
+        };
+        vec![view.into_any_element()]
     }
 
     fn wheel_view(&self,cx:&Ctx<'_>)->Vec<AnyElement>{
@@ -698,7 +857,7 @@ impl Render for Home {
         for (page,name) in PAGES {
             rail=rail.child(button(cx,page,name,self.page==page,move|s,w,c|{
                 if s.busy{return;}
-                s.page=page;s.form=None;s.status.clear();s.selected.clear();
+                s.end_capture(c);s.page=page;s.form=None;s.status.clear();s.selected.clear();s.remote_page=RemotePage::Saved;
                 s.alpha=s.prefs.controller.floating_opacity_percent;
                 w.focus(&s.focus,c);s.refresh(c);
             }));
@@ -729,8 +888,9 @@ impl Render for Home {
         }
         let message=if self.busy{"正在处理…"}else{&self.status};
         div().size_full().flex().track_focus(&self.focus).text_color(rgb(0x183452)).text_size(px(15.))
+            .capture_key_down(cx.listener(Self::capture_key))
             .on_key_down(cx.listener(|s,e:&gpui::KeyDownEvent,w,c|{
-                if e.keystroke.key=="escape" && !s.busy{if s.form.take().is_some(){w.focus(&s.focus,c);c.notify();}else{s.hide(w,c);}}
+                if e.keystroke.key=="escape" && !s.busy{if s.form.take().is_some(){s.end_capture(c);w.focus(&s.focus,c);c.notify();}else{s.hide(w,c);}}
                 if e.keystroke.key=="tab" && s.form.is_some(){
                     if let Some(form)=&s.form{
                         if !form.fields.is_empty(){

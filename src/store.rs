@@ -147,6 +147,12 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
 }
 
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write(path, bytes, true)
+}
+pub fn atomic_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_write(path, bytes, false)
+}
+fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     if bytes.len() > 4 * 1024 * 1024 {
         bail!("配置过大")
     }
@@ -155,7 +161,8 @@ pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
-    file.persist(path)?;
+    if replace { file.persist(path)?; }
+    else { file.persist_noclobber(path).context("导出目标已存在或不可写，请选择新文件")?; }
     #[cfg(unix)]
     // Once persist succeeded the new state is authoritative. A filesystem that
     // does not support directory fsync must not trigger an inconsistent OS rollback.

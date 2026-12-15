@@ -200,6 +200,10 @@ pub struct RolanApp {
     /// 设置页下拉浮层（主题等）
     pub settings_dropdown: Option<&'static str>,
     focus: FocusHandle,
+    pub(crate) hotkey_focus: FocusHandle,
+    shortcuts_suspended: bool,
+    pub(crate) recording_item: bool,
+    pub hotkey_host: Option<std::sync::Arc<dyn Fn(bool) -> anyhow::Result<()> + Send + Sync>>,
     /// 网格容器的窗口坐标，由 canvas 在 prepaint 阶段写入
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// 组签窗口坐标（拖到组签移组）
@@ -254,6 +258,8 @@ impl RolanApp {
             settings_tab: SettingsTab::General,
             settings_dropdown: None,
             focus: cx.focus_handle(),
+            hotkey_focus:cx.focus_handle(),
+            shortcuts_suspended:false,recording_item:false,hotkey_host:None,
             grid_bounds: Rc::new(Cell::new(None)),
             tab_bounds: Rc::new(RefCell::new(Vec::new())),
             grid_columns: 6,
@@ -454,8 +460,67 @@ impl RolanApp {
 
     // ---------------- 热键 ----------------
 
+    pub fn pause_shortcuts(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.shortcuts_suspended, "另一个录制框正在使用");
+        self.shortcuts_suspended=true;
+        if let Err(e)=self.services.hotkeys.release_for_capture(){
+            self.shortcuts_suspended=false;
+            self.register_hotkeys();
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    pub fn resume_shortcuts(&mut self) {
+        if std::mem::take(&mut self.shortcuts_suspended){self.register_hotkeys();}
+    }
+
+    pub fn begin_item_capture(&mut self,win:&mut Window,cx:&mut Context<Self>) {
+        if self.item_editor.is_none() || self.recording_item || self.restricted(){return;}
+        let host=self.hotkey_host.clone();
+        if let Some(callback)=&host {
+            if let Err(e)=callback(true){self.warn(e.to_string());cx.notify();return;}
+        }
+        if let Err(e)=self.pause_shortcuts(){
+            if let Some(callback)=&host {let _=callback(false);}
+            self.warn(e.to_string());cx.notify();return;
+        }
+        self.recording_item=true;
+        if let Some(ed)=self.item_editor.as_mut(){
+            ed.focus=EditorField::Hotkey;ed.capturing_hotkey=true;ed.error=None;
+        }
+        win.focus(&self.hotkey_focus,cx);cx.notify();
+    }
+
+    pub fn end_item_capture(&mut self) {
+        if !std::mem::take(&mut self.recording_item){return;}
+        if let Some(ed)=self.item_editor.as_mut(){ed.capturing_hotkey=false;}
+        let host=self.hotkey_host.clone();
+        if let Some(callback)=&host {
+            if let Err(e)=callback(false){self.warn(e.to_string());}
+        }
+        self.resume_shortcuts();
+    }
+
+    pub(crate) fn capture_item_key(&mut self,event:&KeyDownEvent,win:&mut Window,cx:&mut Context<Self>){
+        if !self.recording_item || !self.hotkey_focus.is_focused(win){return;}
+        cx.stop_propagation();
+        win.prevent_default();
+        if event.keystroke.key=="escape"{
+            self.end_item_capture();self.focus_panel(win,cx);cx.notify();return;
+        }
+        if let Some(ed)=self.item_editor.as_mut().filter(|ed|ed.capturing_hotkey){
+            let mods=&event.keystroke.modifiers;
+            if let Some(hk)=hotkey_from_keystroke(event.keystroke.key.as_str(),mods.control,mods.alt,mods.shift,mods.platform){
+                ed.set_captured_hotkey(hk);
+                cx.notify();
+            }
+        }
+    }
+
     /// 注册呼出键 + 全部单项热键，失败逐条提示（PRD §5.3.1、§5.5.2）。
     pub fn register_hotkeys(&mut self) {
+        if self.shortcuts_suspended { return; }
         let settings = self.store.settings().summon.clone();
         let mut desired = Vec::new();
         if self.jobs.enabled { if let Some(search) = settings.search_hotkey {
@@ -529,6 +594,7 @@ impl RolanApp {
     ///
     /// 本次显示期间启动过项目就不归还（让新进程拿焦点）。
     pub fn hide_panel(&mut self) -> Option<u64> {
+        self.end_item_capture();
         self.context_menu = None;
         if let Some(handle) = self.native_window {
             self.services.window.hide(handle);
@@ -989,7 +1055,7 @@ impl RolanApp {
                         _ => EditorField::Name,
                     };
                     if command == MenuCommand::SetHotkey {
-                        ed.capturing_hotkey = true;
+                        ed.error=Some("点热键栏开始安全录制".into());
                     }
                 }
             }
@@ -1005,6 +1071,7 @@ impl RolanApp {
 
     /// 打开项目编辑器。
     pub fn open_item_editor(&mut self, item_id: &Id) {
+        self.end_item_capture();
         if self.restricted() || self.store.settings().general.layout_locked { self.warn("请先解除布局锁");return; }
         let Some(item) = self.store.find_item(item_id).cloned() else {
             self.warn("项目不存在".to_string());
@@ -1020,6 +1087,7 @@ impl RolanApp {
 
     /// 关闭编辑器回到面板。
     pub fn close_item_editor(&mut self) {
+        self.end_item_capture();
         self.item_editor = None;
         self.edit_fields.clear();
         self.screen = Screen::Panel;
@@ -1027,6 +1095,7 @@ impl RolanApp {
 
     /// 保存编辑器草稿。
     pub fn save_item_editor(&mut self) -> bool {
+        self.end_item_capture();
         if self.restricted() || self.store.settings().general.layout_locked{return false;}
         let Some(mut state) = self.item_editor.clone() else {
             return false;
@@ -1544,18 +1613,6 @@ impl RolanApp {
             return;
         }
 
-        // Text goes through Field's EntityInputHandler and the Windows IME.
-        // Key names are only inspected during an explicit hotkey recording.
-        if self.screen == Screen::ItemEditor {
-            if let Some(ed)=self.item_editor.as_mut().filter(|ed|ed.capturing_hotkey){
-                let mods=&event.keystroke.modifiers;
-                if let Some(hk)=hotkey_from_keystroke(event.keystroke.key.as_str(),mods.control,mods.alt,mods.shift,mods.platform) {
-                    ed.set_captured_hotkey(hk);cx.notify();
-                }
-                cx.stop_propagation();
-            }
-            return;
-        }
         if self.screen != Screen::Panel || self.overlay.is_some(){return;}
         if self.apply_reorder_modifiers(&event.keystroke.modifiers) {
             cx.notify();
@@ -1586,6 +1643,8 @@ impl RolanApp {
             cx.notify();
         }
     }
+
+    pub fn hotkey_focus_handle(&self) -> FocusHandle { self.hotkey_focus.clone() }
 
     pub fn focus_handle_ref(&self) -> &FocusHandle {
         &self.focus

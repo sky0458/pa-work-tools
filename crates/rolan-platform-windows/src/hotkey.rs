@@ -46,6 +46,7 @@ enum Command {
         binding: HotkeyBinding,
     },
     UnregisterAll,
+    ReleaseForCapture(Sender<()>),
 }
 
 /// 线程间共享状态。
@@ -160,6 +161,18 @@ impl HotkeyManager for WindowsHotkeyManager {
     fn unregister_all(&mut self) {
         let _ = self.commands.send(Command::UnregisterAll);
         self.wake(WM_ROLAN_HOTKEY_CMD);
+    }
+
+    fn release_for_capture(&mut self) -> Result<(), HotkeyError> {
+        if !self.shared.ready.load(Ordering::Acquire) {
+            return Err(HotkeyError::Unsupported);
+        }
+        let (reply, ack) = channel();
+        self.commands.send(Command::ReleaseForCapture(reply))
+            .map_err(|_| HotkeyError::Other("热键线程已退出".into()))?;
+        self.wake(WM_ROLAN_HOTKEY_CMD);
+        ack.recv_timeout(std::time::Duration::from_secs(2))
+            .map_err(|_| HotkeyError::Other("暂停热键未获系统确认".into()))
     }
 
     fn poll_events(&mut self) -> Vec<HotkeyEvent> {
@@ -294,10 +307,14 @@ fn handle_command(
         Command::Unregister { binding } => {
             remove_binding(hwnd, shared, ids, &binding);
         }
-        Command::UnregisterAll => {
+        cmd @ (Command::UnregisterAll | Command::ReleaseForCapture(_)) => {
             let all: Vec<HotkeyBinding> = ids.values().map(|(b, _)| b.clone()).collect();
             for binding in all {
                 remove_binding(hwnd, shared, ids, &binding);
+            }
+            if let Command::ReleaseForCapture(reply) = cmd {
+                if let Ok(mut events) = shared.events.lock() { events.clear(); }
+                let _ = reply.send(());
             }
         }
     }
