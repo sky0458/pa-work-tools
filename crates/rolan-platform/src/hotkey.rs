@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 全局热键抽象（PRD §5.3.1、§5.5）。
 //!
 //! Windows 侧用 `RegisterHotKey`，其最大好处是**冲突检测可靠**：

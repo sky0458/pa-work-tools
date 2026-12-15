@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! PRD §2 使用场景的端到端集成测试（不含 GUI）。
 //!
 //! 每个测试对应 PRD 的一个场景编号，把“核心逻辑 + 平台抽象”串起来跑一遍，

@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! Windows 命令行参数规则（PRD §7.3-3）。
 //!
 //! `CreateProcess` / `CommandLineToArgvW` 的引号与反斜杠规则和 POSIX `argv` 完全不同，

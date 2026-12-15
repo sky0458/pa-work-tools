@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 全局热键（PRD §5.3.1、§5.5）：`RegisterHotKey` + 消息专用窗口。
 //!
 //! 关键点：

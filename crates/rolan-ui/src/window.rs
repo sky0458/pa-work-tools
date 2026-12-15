@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 窗口创建与窗口级效果（PRD §5.1.1、§5.1.7、§5.7.2、§5.7.5）。
 //!
 //! - 无边框浮层：`WindowKind::PopUp` + 透明背景 + 无标题栏；

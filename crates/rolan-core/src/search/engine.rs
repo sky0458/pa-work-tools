@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 搜索引擎（PRD §5.4）。
 //!
 //! - 名称模糊匹配 + 拼音全拼 / 首字母（任一变体命中即算命中）

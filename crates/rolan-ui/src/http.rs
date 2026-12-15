@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! favicon 抓取用的 HTTP 客户端（PRD §5.2.3、§6 安全隐私）。
 //!
 //! **为什么需要自己接**：GPUI 的 `img(uri)` 元素会走 `cx.http_client()` 去下载图片，

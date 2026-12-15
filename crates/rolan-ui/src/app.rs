@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 面板根视图：持有全部状态，并把核心逻辑接到 GPUI 的事件上。
 //!
 //! 设计原则：**逻辑在 `rolan-core`，平台在 `rolan-platform`，这里只做编排与绘制**。

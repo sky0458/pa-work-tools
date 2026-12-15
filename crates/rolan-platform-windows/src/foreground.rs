@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! Return focus through the OS policy; never join another process input queue.
 use rolan_platform::ForegroundTracker;
 use windows::Win32::Foundation::HWND;

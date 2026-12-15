@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 托盘常驻（PRD §5.3.3）。
 //!
 //! Windows 侧用 `Shell_NotifyIcon`，必须监听 `TaskbarCreated` 广播消息，

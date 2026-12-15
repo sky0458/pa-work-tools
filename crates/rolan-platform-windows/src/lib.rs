@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! # rolan-platform-windows
 //!
 //! [`rolan_platform`] 的 Windows 实现。整个 crate 在非 Windows 目标上编译为空，

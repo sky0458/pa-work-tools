@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 图标获取（PRD §5.2.3、§6 图标缓存上限 2048）。
 
 use rolan_core::model::{Item, ItemKind};

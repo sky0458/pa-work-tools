@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 单实例（PRD §5.11.4，Windows 新增必做项）。
 //!
 //! 命名 Mutex 抢占；第二次启动时通过 `WM_COPYDATA` / 命名管道唤醒已有实例后自行退出。

@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 图标获取（PRD §5.2.3）。
 //!
 //! 优先 `IShellItemImageFactory::GetImage`（可取 256px，高分屏不糊），

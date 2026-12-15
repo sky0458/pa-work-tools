@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 托盘常驻（PRD §5.3.3）：`Shell_NotifyIconW` + `TaskbarCreated` 重建。
 //!
 //! 与热键一样，托盘图标必须由**拥有消息循环的线程**创建，因此复用同一套

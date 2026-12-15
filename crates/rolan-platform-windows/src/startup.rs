@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! Current-user login registration only. Never touch other tools or create scheduled tasks.
 use rolan_platform::startup::{AUTOSTART_NAME, AutoStartMode, AutoStartService, RUN_KEY};
 use windows::Win32::System::Registry::{

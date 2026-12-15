@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 项目录入（PRD §5.2.2）：把"用户拖进来 / 选中 / 粘贴的东西"变成一个 [`Item`]。
 //!
 //! 覆盖：

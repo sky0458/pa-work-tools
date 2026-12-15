@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 启动器抽象（PRD §5.2.4、§5.2.6、§5.2.7、§5.4.4）。
 
 use rolan_core::cmdline::ProcessCommand;

@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 绘制实现（PRD §5.1、§5.4、§8.1–8.3）。
 //!
 //! 面板布局（对齐 macOS 参考版）：

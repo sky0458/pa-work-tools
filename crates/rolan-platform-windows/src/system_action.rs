@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 内置系统操作（PRD §5.6，全部官方或长期稳定 API，无授权弹窗）。
 
 use rolan_core::model::SystemAction;

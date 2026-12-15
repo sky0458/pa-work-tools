@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 应用状态仓库（组合根 + Repository + Observer，沿用 macOS 版架构）。
 //!
 //! `AppStore` 持有唯一一份 [`Database`]，所有变更都经过它，从而保证：

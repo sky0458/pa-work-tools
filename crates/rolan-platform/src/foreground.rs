@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 焦点归还（PRD §5.3.1b，Windows 特有 P0）。
 //!
 //! Win32 下 `WS_EX_NOACTIVATE` 能不激活但拿不到键盘焦点，二者不可兼得，

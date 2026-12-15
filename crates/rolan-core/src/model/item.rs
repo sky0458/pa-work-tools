@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 项目（Item）数据模型。
 //!
 //! 对应 PRD §5.2.1 的 8 类启动目标，并覆盖 §5.2.4 高级启动选项、

@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 已安装应用扫描（PRD §5.2.2c、§5.4.3、§7.2 “预计 300–500 行”的高风险项）。
 //!
 //! Windows 上扫描范围 = 全局开始菜单 + 用户开始菜单 + AppsFolder(UWP)，

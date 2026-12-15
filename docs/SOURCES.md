@@ -12,3 +12,9 @@
 - 图标由构建脚本几何生成，应用界面改用 [GPUI 0.3](https://github.com/zed-industries/gpui/tree/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9)（Apache-2.0），不依赖网页容器、远程脚本或遥测。仅用户开启后，启动台可向网址所在站点请求图标。
 - 发布边界：`ci/source_policy.py` 只允许本项目必要的源码、构建/CI 声明和文档，拒绝疑似私钥、开发者个人路径、数据库、软链接等。CI 检查不代替提交之前的人工审查。
 - 协议资料：[Logitech HiRes Wheel 0x2121](https://lekensteyn.nl/files/logitech/x2121_hires_wheel.pdf)；系统防休眠：[SetThreadExecutionState](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-setthreadexecutionstate)。第三方依赖保留各自许可；请勿将本仓库的可见性等同于所有组件均采用相同许可。
+
+## Rolan 许可范围
+
+仅四个 Rolan 组件（`crates/rolan-core`、`crates/rolan-platform`、`crates/rolan-platform-windows`、`crates/rolan-ui`）沿用原作者工作区声明的 Apache License 2.0。
+见 [完整许可](ROLAN-Apache-2-0.txt)（[Apache 官方原文](https://www.apache.org/licenses/LICENSE-2.0.txt)）。原工作区未包含独立 NOTICE。改写了 GPUI 接口、数据和权限策略、图标获取、后台任务与服务生命周期；改编文件有相应标记。
+以上声明不重新许可宿主、罗技模块或其他依赖；MSTSC 改编代码的许可见上表。

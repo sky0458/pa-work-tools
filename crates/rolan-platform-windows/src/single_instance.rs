@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 单实例（PRD §5.11.4）：命名 Mutex + 广播唤醒消息。
 //!
 //! 不做这个的直接后果是第二个实例的热键注册全部失败。

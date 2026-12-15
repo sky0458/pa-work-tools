@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! # rolan-ui
 //!
 //! GPUI 界面层。面板、分组标签、图标网格、搜索、拖拽排序、设置全部在这里绘制。

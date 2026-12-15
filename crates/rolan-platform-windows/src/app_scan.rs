@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 已安装应用扫描（PRD §5.2.2c、§5.4.3；§7.2 标为高风险、预计 300–500 行）。
 //!
 //! 扫描范围：

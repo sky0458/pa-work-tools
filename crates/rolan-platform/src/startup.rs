@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 开机自启（PRD §5.11.3、§5.3.7）。
 //!
 //! - 默认写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`

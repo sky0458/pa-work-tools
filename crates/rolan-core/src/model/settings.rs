@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 设置模型（PRD §5.11.2 六个分页的全部可配置项）。
 
 use serde::{Deserialize, Serialize};
