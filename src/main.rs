@@ -401,6 +401,7 @@ fn main()->anyhow::Result<()>{
 
 async fn check_rolan_drop_and_badge(panel:home::Panel,cx:&mut gpui::AsyncApp,root:&std::path::Path)
     ->anyhow::Result<(rolan_core::model::Id,PathBuf,(i32,i32))>{
+    use anyhow::Context as _;
     use gpui::{ExternalPaths,FileDropEvent,MouseButton,PlatformInput,point};
     use rolan_badge::Action;
     let mut badge=rolan_badge::Badge::new(cx).await?;
@@ -433,16 +434,30 @@ async fn check_rolan_drop_and_badge(panel:home::Panel,cx:&mut gpui::AsyncApp,roo
     let invalid=root.join("nonexistent-shortcut.lnk");
     for pass in 0..2 {
         cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+        let bounds=panel.update(cx,|p,_,_|p.grid_bounds_slot().get())?
+            .context("Rolan has not painted the persistent drop hitbox")?;
+        anyhow::ensure!(bounds.size.width>px(40.) && bounds.size.height>px(40.),"Rolan's drop hitbox has no usable area: {bounds:?}");
+        let at=point(bounds.origin.x+px(28.),bounds.origin.y+px(28.));
         let w:gpui::AnyWindowHandle=panel.into();
         w.update(cx,|_,win,app|{
-            let at=point(px(90.),px(108.));
             let paths=ExternalPaths([fixture.clone(),fixture.clone(),invalid.clone()].into_iter().collect());
             win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered {position:at,paths}),app);
-            win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Pending {position:at}),app);
-            win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit {position:at}),app);
-            win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended),app);
         })?;
-        anyhow::ensure!(panel.update(cx,|p,_,_|p.jobs.intaking)?,"GPUI drop not accepted in pass {pass}");
+        // Explorer drives enter, hover and submit in separate dispatches.
+        // Let GPUI paint the ExternalPaths drag state for the measured hitbox.
+        cx.background_executor().timer(std::time::Duration::from_millis(32)).await;
+        w.update(cx,|_,win,app|{
+            win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Pending {position:at}),app);
+        })?;
+        cx.background_executor().timer(std::time::Duration::from_millis(32)).await;
+        let submit=w.update(cx,|_,win,app|{
+            let handled=win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit {position:at}),app);
+            win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended),app);
+            handled
+        })?;
+        let lease=panel.update(cx,|p,_,_|(p.jobs.intaking,p.screen.clone(),p.session.is_visible(),p.restricted()))?;
+        anyhow::ensure!(lease.0,"GPUI drop rejected in pass {pass}: bounds={bounds:?} propagate={} screen={:?} visible={} restricted={}",
+            submit.propagate,lease.1,lease.2,lease.3);
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
         loop {
             let done=panel.update(cx,|p,_,cx|{

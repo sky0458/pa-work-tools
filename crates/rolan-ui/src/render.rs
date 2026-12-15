@@ -270,7 +270,7 @@ impl RolanApp {
             .child(if locked {
                 self.render_locked().into_any_element()
             } else {
-                self.render_content(cx).into_any_element()
+                self.render_drop_zone(cx).into_any_element()
             })
             .when(show_reorder_hint, |el| {
                 el.child(self.render_reorder_hint_capsule())
@@ -588,6 +588,34 @@ impl RolanApp {
             )
     }
 
+    /// One stable, measured hitbox for both the empty and populated views.
+    /// The grid and empty-state button may be replaced during an Explorer drag;
+    /// the receiving surface is not keyed by item count or search mode.
+    fn render_drop_zone(&mut self,cx:&mut Context<Self>)->impl IntoElement{
+        let theme=self.theme;
+        let slot=self.grid_bounds_slot();
+        let entity=cx.entity();
+        div().id("rolan-file-drop-zone").relative().w_full().flex_1().min_h_0().flex().flex_col().overflow_hidden()
+            .on_drop(cx.listener(|this,paths:&ExternalPaths,_,cx|{
+                this.drop_paths(paths.paths());
+                cx.notify();
+            }))
+            .drag_over::<ExternalPaths>(move|el,_,_,_|el.bg(theme.marquee_fill()))
+            .child(self.render_content(cx))
+            .child(canvas(
+                move|bounds,_,cx|{
+                    slot.set(Some(bounds));
+                    let w=f32::from(bounds.size.width);
+                    let h=f32::from(bounds.size.height);
+                    entity.update(cx,|p,cx|{
+                        p.set_grid_viewport_h(h);
+                        if p.update_columns(w){cx.notify();}
+                    });
+                },
+                |_,_,_,_|{},
+            ).absolute().size_full())
+    }
+
     /// 内容区：空态 / 网格 / 搜索结果（PRD §8.2）。
     fn render_content(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
@@ -600,19 +628,11 @@ impl RolanApp {
         let cells=self.cells_range(start..end);
         let mode = self.session.mode();
         let scroll_top = self.scroll_top;
-        let bounds_slot = self.grid_bounds_slot();
 
         if count==0 {
             return div()
                 .id("rolan-empty")
                 .flex_1()
-                .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                    this.drop_paths(paths.paths());
-                    cx.notify();
-                }))
-                .drag_over::<ExternalPaths>(move |el, _paths, _window, _cx| {
-                    el.bg(theme.marquee_fill())
-                })
                 .flex()
                 .flex_col()
                 .items_center()
@@ -669,8 +689,6 @@ impl RolanApp {
         };
 
         let marquee = self.session.marquee_rect();
-        let entity = cx.entity();
-
         div()
             .id("rolan-grid")
             .relative()
@@ -696,29 +714,6 @@ impl RolanApp {
                     cx.notify();
                 }
             }))
-            // PRD §5.2.2a：从资源管理器 / 桌面 / 开始菜单拖入
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                this.drop_paths(paths.paths());
-                cx.notify();
-            }))
-            .drag_over::<ExternalPaths>(move |el, _paths, _window, _cx| {
-                el.bg(theme.marquee_fill())
-            })
-            // 抓取网格窗口坐标 + 自适应列数 + 真实视口高度
-            .child(canvas(
-                move |bounds, _window, cx| {
-                    bounds_slot.set(Some(bounds));
-                    let w = f32::from(bounds.size.width);
-                    let h = f32::from(bounds.size.height);
-                    entity.update(cx, |app, cx| {
-                        app.set_grid_viewport_h(h);
-                        if app.update_columns(w) {
-                            cx.notify();
-                        }
-                    });
-                },
-                |_bounds, _state, _window, _cx| {},
-            ).absolute().size_full())
             .children(placeholder_slot.map(|slot| {
                 let (x, y) = metrics.cell_origin(slot);
                 div()
