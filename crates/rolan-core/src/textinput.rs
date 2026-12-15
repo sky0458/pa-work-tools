@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 搜索输入框的文本模型（PRD §5.4.1 + 中文输入法支持）。
 //!
 //! GPUI 的 `EntityInputHandler` 用 **UTF-16 偏移**与平台输入法交互（这是 Win32
@@ -261,6 +262,9 @@ impl SearchInput {
     }
 
     /// 全选。
+    pub fn set_selection(&mut self, range:Range<usize>){
+        if range.start<=range.end && self.text.is_char_boundary(range.start) && self.text.is_char_boundary(range.end){self.selection=range;}
+    }
     pub fn select_all(&mut self) {
         self.selection = 0..self.text.len();
     }

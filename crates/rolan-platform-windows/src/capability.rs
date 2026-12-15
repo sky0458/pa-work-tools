@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! Windows 能力探测（PRD §5.7.2、§5.7.5、§6 兼容性、§5.3.7 提权判定）。
 
 use rolan_platform::{Capabilities, OsVersion};
@@ -19,7 +20,7 @@ pub fn detect() -> Capabilities {
     if !caps.meets_minimum_os() {
         tracing::warn!(
             version = %os,
-            "系统版本低于 PRD 规定的最低版本（Windows 10 2004 / build 19041），部分能力将走兜底"
+            "系统版本低于 PRD 规定的最低版本（Windows 10 1809 / build 17763），部分能力将走兜底"
         );
     }
     caps

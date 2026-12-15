@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 把 `rolan-core` 的配色与设计令牌翻译成 GPUI 的类型（PRD §5.7、§8.3）。
 
 use gpui::{Hsla, Pixels, Rgba, px, rgb};
@@ -22,10 +23,12 @@ impl UiTheme {
     pub fn resolve(settings: &AppearanceSettings, system_is_dark: bool) -> UiTheme {
         let appearance = settings.mode.resolve(system_is_dark);
         let theme = Theme::resolve(settings.theme, appearance);
+        let mut palette=theme.palette;
+        if let Some(color)=settings.accent_override.as_ref().and_then(|s|u32::from_str_radix(s.trim_start_matches('#'),16).ok()).filter(|c|*c<=0xffffff){palette.accent=color;}
         UiTheme {
             id: theme.id,
             appearance,
-            palette: theme.palette,
+            palette,
             opacity: settings.clamped_opacity(),
             icon_size: settings.icon_size,
             name_position: settings.name_position,
@@ -36,9 +39,9 @@ impl UiTheme {
         self.appearance == Appearance::Dark
     }
 
-    /// 面板底色。主题自带的 alpha 再乘上用户的不透明度滑杆。
+    /// 面板底色。不透明度只作用于此背景，一次应用，不叠乘调色板值。
     pub fn panel_bg(&self) -> Hsla {
-        argb(self.palette.panel_bg, self.palette.panel_bg_alpha * self.opacity)
+        argb(self.palette.panel_bg, self.opacity)
     }
 
     pub fn panel_border(&self) -> Hsla {

@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 系统能力探测（PRD §5.7.2、§5.7.5、§6 兼容性）。
 //!
 //! 所有非公开 / 版本相关能力都必须先探测再用，失败走降级并写日志。
@@ -21,8 +22,8 @@ impl OsVersion {
         }
     }
 
-    /// PRD §6：最低 Windows 10 版本 2004（build 19041）。
-    pub const MIN_SUPPORTED_WINDOWS_BUILD: u32 = 19041;
+    /// PA：最低 Windows 10 版本 1809（build 17763）。
+    pub const MIN_SUPPORTED_WINDOWS_BUILD: u32 = 17763;
     /// Win11 起始 build。
     pub const WINDOWS_11_BUILD: u32 = 22000;
     /// Win11 22H2，官方 `DWMWA_SYSTEMBACKDROP_TYPE` 起始 build。
@@ -90,10 +91,10 @@ impl Capabilities {
         Capabilities {
             os,
             supports_mica: os.supports_documented_backdrop(),
-            supports_legacy_mica: os.is_windows_11() && !os.supports_documented_backdrop(),
-            supports_legacy_acrylic: !os.is_windows_11() && os.meets_minimum(),
+            supports_legacy_mica: false,
+            supports_legacy_acrylic: false,
             supports_rounded_corners: os.is_windows_11(),
-            supports_exclude_from_capture: os.meets_minimum(),
+            supports_exclude_from_capture: os.build>=19041,
             supports_user_verification: true,
             is_elevated: false,
             animations_enabled: true,
@@ -141,33 +142,41 @@ mod tests {
     }
 
     #[test]
-    fn windows_11_21h2_falls_back_to_undocumented_mica() {
+    fn windows_11_21h2_uses_flat() {
         let caps = Capabilities::from_windows_version(OsVersion::new(10, 0, 22000));
         assert!(!caps.supports_mica);
-        assert!(caps.supports_legacy_mica);
+        assert!(!caps.supports_legacy_mica);
         assert_eq!(
             caps.resolve_material(BackdropMaterial::Mica),
-            BackdropMaterial::LegacyMica
+            BackdropMaterial::SolidTranslucent
         );
     }
 
     #[test]
-    fn windows_10_2004_falls_back_to_undocumented_acrylic() {
+    fn windows_10_2004_uses_flat() {
         let caps = Capabilities::from_windows_version(OsVersion::new(10, 0, 19041));
         assert!(!caps.supports_mica);
         assert!(!caps.supports_legacy_mica);
-        assert!(caps.supports_legacy_acrylic);
+        assert!(!caps.supports_legacy_acrylic);
         assert!(caps.supports_exclude_from_capture, "Win10 2004+ 支持防截屏");
         assert!(!caps.supports_rounded_corners, "Win10 需自绘圆角");
         assert_eq!(
             caps.resolve_material(BackdropMaterial::Mica),
-            BackdropMaterial::LegacyAcrylic
+            BackdropMaterial::SolidTranslucent
         );
     }
 
     #[test]
+    fn supported_floor_is_not_the_backdrop_or_privacy_floor() {
+        let caps=Capabilities::from_windows_version(OsVersion::new(10,0,17763));
+        assert!(caps.meets_minimum_os());
+        assert!(!caps.supports_exclude_from_capture);
+        assert_eq!(caps.resolve_material(BackdropMaterial::Acrylic),BackdropMaterial::SolidTranslucent);
+    }
+
+    #[test]
     fn below_minimum_version_gets_solid_only() {
-        let caps = Capabilities::from_windows_version(OsVersion::new(10, 0, 18363));
+        let caps = Capabilities::from_windows_version(OsVersion::new(10, 0, 17762));
         assert!(!caps.meets_minimum_os());
         assert!(!caps.supports_legacy_acrylic);
         assert!(!caps.supports_exclude_from_capture);

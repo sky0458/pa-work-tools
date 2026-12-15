@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 窗口材质、圆角、防截屏、深浅色（PRD §5.7.1、§5.7.2、§5.7.5）。
 //!
 //! 降级链（探测 → 失败降级 → 写日志，纯色兜底永不缺席）：
@@ -5,9 +6,7 @@
 //! | 系统 | 方案 | 性质 |
 //! | --- | --- | --- |
 //! | Win11 22621+ | `DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE)` | 官方 |
-//! | Win11 22000 | 未文档化 `DWMWA_MICA_EFFECT`(1029) | 非公开 |
-//! | Win10 2004+ | 未文档化 `SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)` | 非公开 |
-//! | 任意 + 失败 | 半透明纯色 | 兜底 |
+//! | Windows 10 1809 至 Windows 11 21H2 | 纯色，无非公开 API | 兜底 |
 
 use rolan_core::model::BackdropMaterial;
 use rolan_platform::{BackdropApplier, BackdropOutcome, Capabilities};
@@ -21,9 +20,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW,
     WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE, WS_EX_TOOLWINDOW,
 };
-
-/// 未文档化：`DWMWA_MICA_EFFECT`（Win11 21H2）。
-const DWMWA_MICA_EFFECT: u32 = 1029;
 
 /// Windows 窗口效果应用器。
 #[derive(Debug)]
@@ -55,72 +51,11 @@ impl WindowsBackdrop {
         }
     }
 
-    /// 非公开路径：`DWMWA_MICA_EFFECT`(1029)。
-    fn apply_legacy_mica(window: u64) -> bool {
-        let enable: i32 = 1;
-        // SAFETY: 同上；attribute 号为未文档化常量，失败只返回错误不会崩
-        unsafe {
-            DwmSetWindowAttribute(
-                Self::hwnd(window),
-                windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(DWMWA_MICA_EFFECT as i32),
-                std::ptr::from_ref(&enable).cast(),
-                std::mem::size_of_val(&enable) as u32,
-            )
-            .is_ok()
-        }
-    }
-
-    /// 非公开路径：Win10 `SetWindowCompositionAttribute`。
-    ///
-    /// 已知缺陷：拖动窗口时模糊层有明显延迟/拖影（PRD §5.7.2 已接受）。
-    fn apply_legacy_acrylic(window: u64) -> bool {
-        #[repr(C)]
-        struct AccentPolicy {
-            accent_state: u32,
-            accent_flags: u32,
-            gradient_color: u32,
-            animation_id: u32,
-        }
-        #[repr(C)]
-        struct WindowCompositionAttributeData {
-            attribute: u32,
-            data: *mut std::ffi::c_void,
-            size: usize,
-        }
-        /// `ACCENT_ENABLE_ACRYLICBLURBEHIND`
-        const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
-        /// `WCA_ACCENT_POLICY`
-        const WCA_ACCENT_POLICY: u32 = 19;
-
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn SetWindowCompositionAttribute(
-                hwnd: HWND,
-                data: *mut WindowCompositionAttributeData,
-            ) -> windows::core::BOOL;
-        }
-
-        let mut policy = AccentPolicy {
-            accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
-            accent_flags: 2,
-            // ABGR，低位 alpha 决定磨砂浓度
-            gradient_color: 0x0020_0000,
-            animation_id: 0,
-        };
-        let mut data = WindowCompositionAttributeData {
-            attribute: WCA_ACCENT_POLICY,
-            data: std::ptr::from_mut(&mut policy).cast(),
-            size: std::mem::size_of::<AccentPolicy>(),
-        };
-        // SAFETY: 未文档化导出，签名按社区长期验证的布局声明；失败返回 FALSE
-        unsafe { SetWindowCompositionAttribute(Self::hwnd(window), &mut data).as_bool() }
-    }
-
     fn try_material(&self, window: u64, material: BackdropMaterial) -> bool {
         match material {
             BackdropMaterial::SolidTranslucent => {
                 // 关掉系统材质，交给 UI 自己画半透明纯色
-                Self::apply_system_backdrop(window, DWMSBT_NONE);
+                if self.capabilities.os.supports_documented_backdrop(){Self::apply_system_backdrop(window, DWMSBT_NONE);}
                 true
             }
             BackdropMaterial::Mica => Self::apply_system_backdrop(window, DWMSBT_MAINWINDOW),
@@ -128,8 +63,8 @@ impl WindowsBackdrop {
             BackdropMaterial::Acrylic => {
                 Self::apply_system_backdrop(window, DWMSBT_TRANSIENTWINDOW)
             }
-            BackdropMaterial::LegacyMica => Self::apply_legacy_mica(window),
-            BackdropMaterial::LegacyAcrylic => Self::apply_legacy_acrylic(window),
+            BackdropMaterial::LegacyMica => false,
+            BackdropMaterial::LegacyAcrylic => false,
         }
     }
 
@@ -171,10 +106,7 @@ impl BackdropApplier for WindowsBackdrop {
                 }
                 return BackdropOutcome::exact(candidate);
             }
-            if candidate.is_undocumented() {
-                // PRD §5.7.2 / §5.6.2：非公开 API 失败只写日志
-                tracing::warn!(?candidate, "非公开材质接口调用失败，继续降级");
-            }
+
         }
         BackdropOutcome::degraded(
             material,
@@ -253,6 +185,15 @@ pub fn read_apps_use_light_theme() -> Option<u32> {
 }
 
 /// 读注册表 `SystemUsesLightTheme`。
+pub fn transparency_allowed() -> bool {
+    #[repr(C)] struct Contrast { size:u32, flags:u32, scheme:*mut u16 }
+    use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW,SYSTEM_PARAMETERS_INFO_ACTION,SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
+    let mut high=Contrast{size:std::mem::size_of::<Contrast>() as u32,flags:0,scheme:std::ptr::null_mut()};
+    // SAFETY: SPI_GETHIGHCONTRAST only reads, no writes to system settings.
+    let ok=unsafe{SystemParametersInfoW(SYSTEM_PARAMETERS_INFO_ACTION(0x42),high.size,Some(std::ptr::from_mut(&mut high).cast()),SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))};
+    ok.is_ok() && (high.flags & 1)==0 && read_dword(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize","EnableTransparency")==Some(1)
+}
+
 pub fn read_system_uses_light_theme() -> Option<u32> {
     read_dword(
         r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",

@@ -209,12 +209,10 @@ impl RolanApp {
             .iter()
             .filter_map(|i| cells.get(*i).map(|c| c.item_id.clone()))
             .collect();
-        if ids.is_empty() {
-            return;
+        if ids.is_empty() {return;}
         if !self.store.settings().general.layout_locked {
             self.jobs.pending=Some(crate::jobs::Pending::Remove(ids));
         }
-        self.info(format!("已删除 {removed} 项"));
     }
 
     /// Ctrl+C：复制选中项的路径。

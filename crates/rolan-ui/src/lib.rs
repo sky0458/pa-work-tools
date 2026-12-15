@@ -12,6 +12,7 @@
 pub mod actions;
 pub mod app;
 pub mod editor;
+pub mod field;
 pub mod http;
 pub mod icons;
 pub mod input;
