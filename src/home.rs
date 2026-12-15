@@ -753,6 +753,12 @@ impl Home{
         let n=group.map_or(0,|g|g.items.len());
         let mut primary=section("快速启动").child(strip()
             .child(button(cx,"summon",format!("召唤面板   {}",p.jobs.bound_summon.as_deref().unwrap_or("未注册")),true,|s,w,c|s.command("launcher",w,c)))
+            .child(button(cx,"rolan-desktop-entry",format!("启动台浮标 · {}",yn(p.store.settings().summon.desktop_entry)),false,|s,_,c|{
+                let _=s.panel.update(c,|p,_,cx|{
+                    p.update_settings(|s|s.summon.desktop_entry=!s.summon.desktop_entry);
+                    cx.notify();
+                });
+            }))
             .child(button(cx,"preferences","面板设置",false,|s,_,c|s.summon(c,|p,_,_|p.screen=Screen::Settings)))
             .child(button(cx,"layout",if locked{"解除布局锁"}else{"锁定布局"},locked,|s,_,c|{
                 let _=s.panel.update(c,|p,_,cx|{if !p.restricted(){p.update_settings(|settings|settings.general.layout_locked=!settings.general.layout_locked);cx.notify();}});

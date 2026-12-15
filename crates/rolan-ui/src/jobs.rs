@@ -25,7 +25,7 @@ pub enum Reply {
     Catalog(Vec<InstalledApp>,bool),
     Icon(String,Option<PathBuf>),
     CustomIcon(Id,Result<String>),
-    Add(Id,Option<usize>,Vec<Item>),
+    Add(Id,Option<usize>,Vec<Item>,usize),
     Saved(Result<()>),
     SnapshotDue,
     History(Result<Vec<rolan_core::persist::Snapshot>>),
@@ -55,6 +55,7 @@ pub struct Jobs {
     pub bound_summon:Option<String>,
     pub return_to_import:bool,
     pub busy:bool,
+    pub intaking:bool,
     pub icon_pending:Option<Id>,
     pub enabled:bool,
     pub glass:bool,
@@ -154,7 +155,7 @@ impl Jobs {
         let out=reply.clone();
         std::thread::spawn(move ||writer(saves,out,paths,base));
         Self{reply,rx,icons,scanner:Default::default(),writer:sender,pending:None,dialog:false,
-             verifying:false,choose_summon:false,bound_summon:None,return_to_import:false,busy:false,icon_pending:None,enabled:false,glass:false,hold:false,last_revision:0,queued_revision:0,snapshots:None}
+             verifying:false,choose_summon:false,bound_summon:None,return_to_import:false,busy:false,intaking:false,icon_pending:None,enabled:false,glass:false,hold:false,last_revision:0,queued_revision:0,snapshots:None}
     }
     pub fn request_icon(&self,key:String,request:IconRequest)->bool {
         self.icons.try_send((key,request)).is_ok()
@@ -167,25 +168,18 @@ impl Jobs {
         let (out,scanner)=(self.reply.clone(),self.scanner.clone());
         std::thread::spawn(move ||post(&out,Reply::Catalog(scanner.scan(),import)));
     }
-    pub fn intake(&self,group:Id,at:Option<usize>,paths:Vec<PathBuf>){
+    pub fn intake(&mut self,group:Id,at:Option<usize>,paths:&[PathBuf])->bool{
+        if self.intaking || paths.is_empty(){return false;}
+        self.intaking=true;
         let (out,scanner)=(self.reply.clone(),self.scanner.clone());
+        let total=paths.len();
+        let paths=paths[..total.min(128)].to_vec();
         std::thread::spawn(move ||{
-            let items=paths.into_iter().filter_map(|path|{
-                let raw=path.to_string_lossy();
-                let mut item=if rolan_core::intake::is_shortcut(&raw) {
-                    let resolved=scanner.resolve_shortcut(&raw)?;
-                    let mut item=resolved.to_item();
-                    if let Some(draft)=rolan_core::intake::draft_from_path(&resolved.target,&resolved.target,Some(Path::new(&resolved.target).is_dir())) {item.kind=draft.kind;}
-                    item
-                } else {
-                    let target=expand_env(&raw);
-                    rolan_core::intake::draft_from_path(&raw,&target,Some(Path::new(&target).is_dir()))?.into_item()
-                };
-                if item.kind.is_filesystem(){item.file_id=track(&item.target);}
-                Some(item)
-            }).collect();
-            post(&out,Reply::Add(group,at,items));
+            let items:Vec<_>=paths.into_iter().filter_map(|path| intake_file(&scanner,&path)).collect();
+            let skipped=total-items.len();
+            post(&out,Reply::Add(group,at,items,skipped));
         });
+        true
     }
     // Only the worker acknowledges the durability barrier. A disconnected
     // worker drops the channel instead of manufacturing an acknowledgement.
@@ -195,6 +189,64 @@ impl Jobs {
         rx
     }
 }
+fn shell_file(path:&Path)->bool{
+    use std::path::{Component,Prefix};
+    path.is_absolute() && path.as_os_str().to_str().is_some_and(|s|!s.chars().any(char::is_control))
+        && matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(
+            p.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)|Prefix::UNC(_,_)|Prefix::VerbatimUNC(_,_)
+        ))
+}
+
+fn intake_file(scanner:&WindowsAppScanner,path:&Path)->Option<Item>{
+    if !shell_file(path){return None;}
+    let raw=path.to_str()?;
+    let mut item=if rolan_core::intake::is_shortcut(raw){
+        // Read .lnk data through IShellLink, never resolve by invoking the
+        // shortcut, invoke its target or honor the shortcut's run-as setting.
+        let source=std::fs::metadata(path).ok()?;
+        if !source.is_file() || source.len()>1024*1024 {return None;}
+        let resolved=scanner.resolve_shortcut(raw)?;
+        let target=Path::new(&resolved.target);
+        if !shell_file(target){return None;}
+        let mut item=resolved.to_item();
+        let metadata=std::fs::metadata(target).ok();
+        item.kind=rolan_core::intake::classify_path(&resolved.target,metadata.as_ref().map(std::fs::Metadata::is_dir));
+        if metadata.is_none(){item.link_state=LinkState::Broken;}
+        item
+    }else{
+        let target=expand_env(raw);
+        let target_path=Path::new(&target);
+        if !shell_file(target_path){return None;}
+        let stat=std::fs::metadata(target_path).ok()?;
+        rolan_core::intake::draft_from_path(raw,&target,Some(stat.is_dir()))?.into_item()
+    };
+    if item.kind.is_filesystem() && item.link_state!=LinkState::Broken{item.file_id=track(&item.target);}
+    Some(item)
+}
+
+type IntakeKey=(ItemKind,String,Option<String>,Option<String>,Option<String>,Option<String>);
+fn normalize_intake_path(path:&str)->String{
+    let flat=path.replace('/',"\\").to_lowercase();
+    if let Some(unc)=flat.strip_prefix(r"\\?\unc\"){return format!(r"\\{unc}");}
+    flat.strip_prefix(r"\\?\").unwrap_or(&flat).trim_end_matches('\\').to_owned()
+}
+fn intake_key(item:&Item)->IntakeKey{
+    let mut key=identity(item);
+    if item.kind.is_filesystem(){
+        key.1=normalize_intake_path(&item.target);
+        key.3=key.3.map(|p|normalize_intake_path(&p));
+        key.4=key.4.map(|p|normalize_intake_path(&p));
+    }
+    key
+}
+fn retain_intake_items(existing:&[Item],items:&mut Vec<Item>)->usize{
+    use std::collections::HashSet;
+    let mut seen:HashSet<_>=existing.iter().map(intake_key).collect();
+    let n=items.len();
+    items.retain(|item|seen.insert(intake_key(item)));
+    n-items.len()
+}
+
 /// Normalize on a worker. Never join a path derived from an imported id,
 /// copy an executable into the icon store or decode unbounded image data.
 fn normalize_icon(path:&Path,dir:&Path)->Result<String>{
@@ -375,10 +427,21 @@ impl RolanApp {
                     }
                 }
                 Reply::Icon(key,path)=>{if let Some(slot)=self.icon_file_memo.get_mut(&key){*slot=path;}}
-                Reply::Add(group,at,items)=>{
-                    if self.restricted() || self.store.settings().general.layout_locked{continue;}
+                Reply::Add(group,at,mut items,unsupported)=>{
+                    self.jobs.intaking=false;
+                    if self.restricted() || self.store.settings().general.layout_locked{
+                        self.warn("拖入未保存：启动台已锁定或关闭");
+                        continue;
+                    }
+                    let Some(target)=self.store.database().groups.iter().find(|g|g.id==group) else{
+                        self.warn("拖入未保存：原分组已移除");
+                        continue;
+                    };
+                    let duplicates=retain_intake_items(&target.items,&mut items);
+                    let broken=items.iter().filter(|i|i.link_state==LinkState::Broken).count();
                     let n=self.store.insert_batch(&group,at,items);
-                    if n==0{self.warn("未找到可添加的项目")}else{self.info(format!("已添加 {n} 项"))}
+                    let message=format!("已添加 {n} 项 · 重复 {duplicates} · 不支持/超限 {unsupported} · 断链 {broken}");
+                    if n>0{self.info(message);}else{self.warn(message);}
                 }
                 Reply::Done(id,result)=>{
                     self.jobs.busy=false;
@@ -518,6 +581,18 @@ impl RolanApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn path_intake_dedupes_case_slashes_and_batch_without_merging_argument_variants(){
+        let a=Item::new("A",ItemKind::App,r"C:\Desk\App.exe");
+        let same=Item::new("Renamed",ItemKind::App,"c:/desk/app.EXE");
+        let mut with_args=same.clone();
+        with_args.launch.arguments=Some("--Mode A".into());
+        let another=Item::new("B",ItemKind::App,r"\\?\C:\Desk\B.exe");
+        let b=Item::new("B Alias",ItemKind::App,r"c:\DESK\b.exe");
+        let mut incoming=vec![same,with_args.clone(),another.clone(),b];
+        assert_eq!(retain_intake_items(&[a],&mut incoming),2);
+        assert_eq!(incoming,vec![with_args,another]);
+    }
     #[test]
     fn migration_preserves_distinct_commands_and_local_security() {
         let mut old=Database::first_run();

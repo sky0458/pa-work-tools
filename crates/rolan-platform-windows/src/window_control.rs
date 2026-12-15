@@ -15,6 +15,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetWindowPos, ShowWindow,
 };
 
+/// Query only Ctrl's instantaneous state. Callers restrict this read to a
+/// visible panel's blur/edge gesture; no hook, events, or input history.
+pub fn physical_ctrl_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
+    // SAFETY: a read-only USER32 query. Its high bit is the current state.
+    unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 }
+}
+
 /// Windows 窗口控制。
 #[derive(Debug, Default)]
 pub struct WindowsWindowControl;

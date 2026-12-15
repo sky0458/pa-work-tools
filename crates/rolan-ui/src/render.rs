@@ -607,7 +607,7 @@ impl RolanApp {
                 .id("rolan-empty")
                 .flex_1()
                 .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                    this.intake_paths(paths.paths(), None);
+                    this.drop_paths(paths.paths());
                     cx.notify();
                 }))
                 .drag_over::<ExternalPaths>(move |el, _paths, _window, _cx| {
@@ -629,7 +629,7 @@ impl RolanApp {
                 .child(if mode == PanelMode::Search {
                     "没有匹配的项目".to_string()
                 } else {
-                    s::empty_hint().to_string()
+                    "按住 Ctrl 保持面板，拖入应用、文件或快捷方式".to_string()
                 })
                 .child(
                     div()
@@ -698,7 +698,7 @@ impl RolanApp {
             }))
             // PRD §5.2.2a：从资源管理器 / 桌面 / 开始菜单拖入
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _window, cx| {
-                this.intake_paths(paths.paths(), None);
+                this.drop_paths(paths.paths());
                 cx.notify();
             }))
             .drag_over::<ExternalPaths>(move |el, _paths, _window, _cx| {
@@ -1483,6 +1483,13 @@ impl RolanApp {
                         )
                         .into_any_element(),
                         self.toggle_row(
+                            "启动台桌面浮标（单击打开）",settings.summon.desktop_entry,true,None,
+                            cx.listener(|this,_,_,cx|{
+                                this.update_settings(|s|s.summon.desktop_entry=!s.summon.desktop_entry);
+                                cx.notify();
+                            }),
+                        ).into_any_element(),
+                        self.toggle_row(
                             "贴边吸附自动隐藏",
                             settings.summon.edge_dock.enabled,
                             true,
@@ -2097,11 +2104,23 @@ impl RolanApp {
     /// 从外部拖入 / 文件选择器得到的路径批量建项（PRD §5.2.2a/b）。
     ///
     /// `.lnk` 交由平台层用 `IShellLink` 解析出真实目标，绝不把 lnk 本身当目标。
+    fn drop_paths(&mut self, paths:&[std::path::PathBuf]){
+        if self.screen!=Screen::Panel || !self.session.is_visible(){return;}
+        self.intake_paths(paths,None);
+    }
+
     pub fn intake_paths(&mut self, paths: &[std::path::PathBuf], index: Option<usize>) -> usize {
-        if self.restricted() || self.store.settings().general.layout_locked{return 0;}
-        let Some(group)=self.store.selected_group_id() else{return 0};
-        self.jobs.intake(group,index,paths.to_vec());
-        paths.len()
+        if self.restricted() || self.store.settings().general.layout_locked{
+            self.warn("请解锁布局和启动台后添加");
+            return 0;
+        }
+        let Some(group)=self.store.selected_group_id() else{
+            self.warn("找不到要添加到的分组");
+            return 0;
+        };
+        if paths.is_empty(){self.warn("只支持资源管理器提供的文件或快捷方式");return 0;}
+        if !self.jobs.intake(group,index,paths){self.warn("上一批文件仍在添加，请稍后再拖入");return 0;}
+        paths.len().min(128)
     }
 
     /// 从一段文本录入（拖入的 URL、Ctrl+V 粘贴，PRD §5.2.2d）。

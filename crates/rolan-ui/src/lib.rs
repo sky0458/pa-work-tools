@@ -11,6 +11,7 @@
 
 pub mod actions;
 pub mod app;
+mod blur_hold;
 pub mod editor;
 pub mod field;
 pub mod slider;

@@ -222,6 +222,10 @@ pub struct SummonSettings {
     pub hide_after_launch: bool,
     /// 失焦即隐藏（默认开，可关）
     pub hide_on_blur: bool,
+    /// Standalone Rolan launcher badge; independent of the MSTSC controller.
+    pub desktop_entry: bool,
+    /// Physical origin; clamped on display/DPI changes.
+    pub desktop_entry_position: Option<(i32,i32)>,
 }
 
 impl Default for SummonSettings {
@@ -235,6 +239,8 @@ impl Default for SummonSettings {
             always_on_top: true,
             hide_after_launch: true,
             hide_on_blur: true,
+            desktop_entry:true,
+            desktop_entry_position:None,
         }
     }
 }
@@ -423,6 +429,7 @@ pub fn settings_row_tab(row_id: &str) -> Option<SettingsTab> {
         "hotkey_list"
         | "hide_after_launch"
         | "hide_on_blur"
+        | "desktop_entry"
         | "edge_dock"
         | "fullscreen"
         | "monitor"

@@ -171,6 +171,7 @@ pub struct RolanApp {
     pub installed_apps: Vec<InstalledApp>,
     /// 排序修饰键是否按住（mac=⌘ / win=Alt，PRD §5.1.3b）
     pub reorder_mod_held: bool,
+    blur_hold: crate::blur_hold::BlurHold,
     /// 面板窗口的原生句柄（Windows 为 HWND），由组合根在窗口创建后写入
     pub native_window: Option<u64>,
     /// 与设置联动的 favicon 联网开关（组合根注入；关掉后 HTTP 客户端直接拒绝请求）
@@ -243,6 +244,7 @@ impl RolanApp {
             system_is_dark,
             installed_apps: Vec::new(),
             reorder_mod_held: false,
+            blur_hold:crate::blur_hold::BlurHold::Off,
             native_window: None,
             favicon_switch: None,
             summon_epoch: 0,
@@ -448,7 +450,8 @@ impl RolanApp {
             }
         }
         if after.summon.search_hotkey != before.summon.search_hotkey {self.register_hotkeys();}
-        if after.summon.edge_dock!=before.summon.edge_dock {rolan_platform_windows::wake();}
+        if after.summon.edge_dock!=before.summon.edge_dock || after.summon.desktop_entry!=before.summon.desktop_entry
+            || after.summon.desktop_entry_position!=before.summon.desktop_entry_position {rolan_platform_windows::wake();}
         if after.general.exclude_from_capture!=before.general.exclude_from_capture {
             if let Some(hwnd)=self.native_window{
                 if !self.services.backdrop.set_exclude_from_capture(hwnd,after.general.exclude_from_capture){self.warn("系统未应用防截屏偏好");}
@@ -594,6 +597,7 @@ impl RolanApp {
     ///
     /// 本次显示期间启动过项目就不归还（让新进程拿焦点）。
     pub fn hide_panel(&mut self) -> Option<u64> {
+        self.clear_blur_hold();
         self.end_item_capture();
         self.context_menu = None;
         if let Some(handle) = self.native_window {
@@ -1361,7 +1365,9 @@ impl RolanApp {
             return false;
         };
         // 排序模式与拖拽中冻结（PRD §5.1.3b）
-        let frozen = self.session.mode() == PanelMode::Reorder || self.session.is_reordering() || self.reorder_mod_held
+        let drag_keep_open=self.blur_hold.active() || (self.session.is_visible() && !self.is_peeking()
+            && rolan_platform_windows::window_control::physical_ctrl_down());
+        let frozen = drag_keep_open || self.session.mode() == PanelMode::Reorder || self.session.is_reordering() || self.reorder_mod_held
             || self.jobs.verifying||self.jobs.dialog||self.jobs.pending.is_some()||(self.session.is_visible() && self.screen!=Screen::Panel);
         if self.should_suppress_for_fullscreen(){return false;}
         // 每次 tick 前刷新鼠标坐标（不装钩子，只主动查询）
@@ -1393,30 +1399,81 @@ impl RolanApp {
                     .show(handle, rolan_platform::ShowMode::NoActivate);
             }
             DockAction::Conceal(rect) => {
+                self.clear_blur_hold();
                 self.session.note_launch();self.session.hide();
                 self.services.window.set_bounds(handle, rect);
             }
         }
     }
 
-    /// 失焦即隐藏（PRD §5.1.5，默认开、可关）。
-    ///
-    /// 用窗口激活状态判定，**不安装 `WH_MOUSE_LL` 全局钩子**
-    /// （易被安全软件拦截且拖慢全系统鼠标）。
+    fn eligible_for_automatic_blur(&self) -> bool {
+        self.session.is_visible() && self.store.settings().summon.hide_on_blur
+            && !self.jobs.verifying && !self.jobs.dialog && !self.jobs.busy
+            && self.jobs.pending.is_none() && self.overlay.is_none() && self.context_menu.is_none()
+    }
+
+    fn clear_blur_hold(&mut self) {
+        if std::mem::take(&mut self.blur_hold).active() {
+            self.restore_blur_topmost();
+        }
+    }
+    fn restore_blur_topmost(&self) {
+        if let Some(h)=self.native_window {
+            self.services.window.set_topmost(h,self.store.settings().summon.always_on_top);
+        }
+    }
+
+    /// Called from the native activation observer, only for this Rolan view.
     pub fn on_window_active_changed(&mut self, active: bool) -> bool {
-        if active || !self.session.is_visible() || self.jobs.verifying || self.jobs.dialog || self.jobs.busy || self.jobs.pending.is_some() || self.overlay.is_some() {
+        let down=!active && self.eligible_for_automatic_blur()
+            && rolan_platform_windows::window_control::physical_ctrl_down();
+        self.observe_blur_modifier(active,down)
+    }
+
+    #[doc(hidden)]
+    pub fn observe_blur_modifier(&mut self,active:bool,ctrl:bool)->bool{
+        if active || !self.eligible_for_automatic_blur(){
+            self.clear_blur_hold();
             return false;
         }
-        if !self.store.settings().summon.hide_on_blur {
+        if ctrl {
+            if !self.blur_hold.active(){
+                self.blur_hold=crate::blur_hold::BlurHold::Held;
+                if let Some(h)=self.native_window {
+                    // Stay above Explorer without taking back its activation.
+                    self.services.window.set_topmost(h,true);
+                }
+                rolan_platform_windows::wake();
+            }
             return false;
         }
-        // 右键菜单打开时不算失焦（菜单本身可能短暂夺走激活）
-        if self.context_menu.is_some() {
-            return false;
-        }
-        self.session.note_launch(); // Blur must not steal focus from the new target.
+        self.session.note_launch(); // Blur must not reactivate the pre-drop window.
         self.hide_panel();
         true
+    }
+
+    pub fn waiting_for_ctrl_release(&self)->bool{self.blur_hold.active()}
+
+    pub fn tick_ctrl_release(&mut self,active:bool,now:Instant)->bool{
+        if !self.blur_hold.active(){return false;}
+        let eligible=self.eligible_for_automatic_blur();
+        let ctrl=eligible && !active && rolan_platform_windows::window_control::physical_ctrl_down();
+        self.advance_ctrl_release(active,ctrl,now)
+    }
+
+    #[doc(hidden)]
+    pub fn advance_ctrl_release(&mut self,active:bool,ctrl:bool,now:Instant)->bool{
+        use crate::blur_hold::Step;
+        if !self.blur_hold.active(){return false;}
+        let eligible=self.eligible_for_automatic_blur();
+        match self.blur_hold.tick(now,eligible,active,ctrl) {
+            Step::Retain=>false,
+            Step::Stop=>{self.restore_blur_topmost();false},
+            Step::Hide=>{
+                self.restore_blur_topmost();
+                self.session.note_launch();self.hide_panel();true
+            }
+        }
     }
 
     /// 打开数据目录（托盘菜单 / 设置页）。

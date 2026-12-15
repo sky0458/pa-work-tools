@@ -12,6 +12,7 @@ mod launcher;
 mod power;
 mod popup;
 mod remote;
+mod rolan_badge;
 mod shortcuts;
 mod store;
 mod wheel;
@@ -238,17 +239,39 @@ fn main()->anyhow::Result<()>{
                 sample_us.sort_unstable();
                 report.push_str(&format!("\nGPUI synthetic samples={} items=2000 first_us={first} p50_us={} p95_us={} max_us={}",
                     sample_us.len(),sample_us[sample_us.len()/2],sample_us[(sample_us.len()*95).div_ceil(100)-1],sample_us.last().unwrap()));
+                let (group,data_file,position)=check_rolan_drop_and_badge(panel,cx,&desk.root).await.expect("native Rolan badge/drop contract");
                 assert!(close_if_durable(panel,cx).await,"temporary profile was not flushed");
+                let bytes=std::fs::read(data_file).expect("isolated Rolan data missing");
+                let saved:rolan_core::model::Database=serde_json::from_slice(&bytes).expect("isolated Rolan data invalid");
+                let items=&saved.groups.iter().find(|g|g.id==group).expect("target drop group missing").items;
+                assert_eq!(items.len(),1);
+                assert_eq!(items[0].usage.launch_count,0);
+                assert_eq!(saved.settings.summon.desktop_entry_position,Some(position));
+                report.push_str("\nRolan own GPUI badge: left opens, drag only moves, right menu; Ctrl blur retention/release; FileDrop empty+populated, duplicate rejected, durable config, no launch");
                 report.push_str("\nGPUI desktop lifecycle completed; no 17763, visual or true input latency claim\n");
                 if std::env::var_os("GITHUB_ACTIONS").is_some(){std::fs::write("desktop-smoke.txt",report).unwrap();}
                 passed.store(true,Ordering::Release);cx.update(|cx|cx.quit());return;
             }
 
+            let mut badge:Option<rolan_badge::Badge>=None;
+            let mut badge_failed=false;
             let mut edge_deadline=None;
+            let mut ctrl_deadline=None;
             rolan_platform_windows::wake();
             while wake.recv().await.is_ok(){
                 let Ok((commands,choose_summon))=panel.update(cx,|p,w,cx|{
                     let mut dirty=p.finish_work();
+                    let now=std::time::Instant::now();
+                    if p.waiting_for_ctrl_release() && ctrl_deadline.is_none_or(|at|now>=at){
+                        ctrl_deadline=None;
+                        dirty|=p.tick_ctrl_release(w.is_window_active(),now);
+                        if p.waiting_for_ctrl_release(){
+                            let delay=std::time::Duration::from_millis(24);
+                            ctrl_deadline=Some(now+delay);
+                            let timer=cx.background_executor().timer(delay);
+                            cx.background_executor().spawn(async move{timer.await;rolan_platform_windows::wake();}).detach();
+                        }
+                    }
                     if p.jobs.enabled && p.store.settings().summon.edge_dock.enabled {
                         if !p.dock.is_docked(){
                             if let Some(edge)=p.store.settings().summon.edge_dock.docked_edge{p.dock_current_panel(edge);}
@@ -323,6 +346,36 @@ fn main()->anyhow::Result<()>{
                         let dark=p.services.backdrop.system_is_dark();if !p.set_system_dark(dark){p.refresh_theme();}cx.notify();
                     });
                 }
+                let badge_events=rolan_badge::collect();
+                if let Some(b)=badge.as_mut(){
+                    for event in badge_events{
+                        if let Some(action)=b.event(event){
+                            let _=panel.update(cx,|p,w,cx|apply_badge_action(p,w,cx,action));
+                        }
+                    }
+                }
+                let (badge_enabled,badge_position)=panel.update(cx,|p,_,_|{
+                    let prefs=&p.store.settings().summon;
+                    (p.jobs.enabled && prefs.desktop_entry,prefs.desktop_entry_position)
+                }).unwrap_or_default();
+                if refresh || !badge_enabled{badge_failed=false;}
+                if badge_enabled && badge.is_none() && !badge_failed{
+                    match rolan_badge::Badge::new(cx).await{
+                        Ok(created)=>badge=Some(created),
+                        Err(_)=>{
+                            badge_failed=true;
+                            let _=main.update(cx,|h,_,cx|h.feedback("无法创建启动台浮标，仍可用托盘或快捷键",cx));
+                        }
+                    }
+                }
+                if let Some(b)=badge.as_mut(){
+                    b.configure(badge_enabled&&!badge_failed,badge_position,refresh);
+                    if b.paint(cx).await.is_err(){
+                        badge_failed=true;
+                        b.configure(false,badge_position,false);let _=b.paint(cx).await;
+                        let _=main.update(cx,|h,_,cx|h.feedback("启动台浮标不可用，仍可用托盘或快捷键",cx));
+                    }
+                }
                 if enabled && deck.is_none(){
                     match floating::Deck::new(cx).await{
                         Ok(d)=>deck=Some(d),
@@ -346,6 +399,94 @@ fn main()->anyhow::Result<()>{
     Ok(())
 }
 
+async fn check_rolan_drop_and_badge(panel:home::Panel,cx:&mut gpui::AsyncApp,root:&std::path::Path)
+    ->anyhow::Result<(rolan_core::model::Id,PathBuf,(i32,i32))>{
+    use gpui::{ExternalPaths,FileDropEvent,MouseButton,PlatformInput,point};
+    use rolan_badge::Action;
+    let mut badge=rolan_badge::Badge::new(cx).await?;
+    badge.configure(true,None,false);badge.paint(cx).await?;
+    cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+    badge.validate_native()?;
+
+    let actions=badge.smoke_press(cx,9.,MouseButton::Left)?;
+    let [Action::Moved(position)]=actions.as_slice() else{anyhow::bail!("drag incorrectly opened the panel");};
+    let position=*position;
+    panel.update(cx,|p,w,cx|apply_badge_action(p,w,cx,Action::Moved(position)))?;
+    badge.configure(true,Some(position),false);badge.paint(cx).await?;
+    anyhow::ensure!(badge.smoke_press(cx,0.,MouseButton::Right)?.is_empty(),"right click unexpectedly opened Rolan");
+    badge.paint(cx).await?;
+    anyhow::ensure!(badge.menu_visible(),"badge context menu did not show");
+    badge.event(rolan_badge::Event::Context);
+    badge.paint(cx).await?;
+
+    let actions=badge.smoke_press(cx,0.,MouseButton::Left)?;
+    anyhow::ensure!(actions==[Action::Open],"single click did not open Rolan");
+    let (group,data_file)=panel.update(cx,|p,w,cx|{
+        apply_badge_action(p,w,cx,Action::Open);
+        assert!(p.session.is_visible() && p.services.window.is_visible(p.native_window.unwrap()));
+        let group=p.store.add_group("Synthetic drop target");
+        p.select_group(&group);cx.notify();
+        (group,p.store.paths().unwrap().data_file.clone())
+    })?;
+    let fixture=root.join("synthetic-drop.exe");
+    std::fs::write(&fixture,b"NOT A PROGRAM")?;
+    let invalid=root.join("nonexistent-shortcut.lnk");
+    for pass in 0..2 {
+        cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+        let w:gpui::AnyWindowHandle=panel.into();
+        w.update(cx,|_,win,app|{
+            let at=point(px(90.),px(108.));
+            let paths=ExternalPaths([fixture.clone(),fixture.clone(),invalid.clone()].into_iter().collect());
+            win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered {position:at,paths}),app);
+            win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Pending {position:at}),app);
+            win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit {position:at}),app);
+            win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended),app);
+        })?;
+        anyhow::ensure!(panel.update(cx,|p,_,_|p.jobs.intaking)?,"GPUI drop not accepted in pass {pass}");
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        loop {
+            let done=panel.update(cx,|p,_,cx|{
+                if p.finish_work(){p.save_if_changed(false);cx.notify();}
+                !p.jobs.intaking
+            })?;
+            if done{break;}
+            anyhow::ensure!(std::time::Instant::now()<deadline,"drop worker did not complete");
+            cx.background_executor().timer(std::time::Duration::from_millis(10)).await;
+        }
+        let count=panel.update(cx,|p,_,_|{
+            assert!(!p.jobs.busy && p.jobs.pending.is_none(),"dropping never launches an item");
+            p.store.selected_group().unwrap().items.len()
+        })?;
+        anyhow::ensure!(count==1,"drop must not add duplicates or missing paths");
+    }
+    panel.update(cx,|p,_,cx|{
+        let at=std::time::Instant::now();
+        assert!(!p.observe_blur_modifier(false,true));
+        assert!(p.waiting_for_ctrl_release() && p.session.is_visible());
+        assert!(!p.advance_ctrl_release(false,false,at));
+        assert!(p.session.is_visible(),"keep the drop target through release handoff");
+        assert!(p.advance_ctrl_release(false,false,at+std::time::Duration::from_millis(120)));
+        assert!(!p.waiting_for_ctrl_release() && !p.session.is_visible());
+        cx.notify();
+    })?;
+    Ok((group,data_file,position))
+}
+
+fn apply_badge_action(panel:&mut RolanApp,win:&mut Window,cx:&mut Context<RolanApp>,action:rolan_badge::Action){
+    use rolan_badge::Action;
+    if !panel.jobs.enabled || !panel.store.settings().summon.desktop_entry{return;}
+    match action {
+        Action::Open=>{
+            // The first click opens; a second click is idempotent, not a toggle.
+            panel.show_panel(None);
+            if panel.session.is_visible(){panel.focus_panel(win,cx);}
+        }
+        Action::Disable=>panel.update_settings(|s|s.summon.desktop_entry=false),
+        Action::Moved(point)=>panel.update_settings(|s|s.summon.desktop_entry_position=Some(point)),
+    }
+    cx.notify();
+}
+
 // Never block the GPUI thread waiting for a slow sync drive. If a save raced
 // a new edit or an external change, keep this process and the live data intact.
 async fn close_if_durable(panel:home::Panel,cx:&mut gpui::AsyncApp)->bool{
@@ -356,7 +497,7 @@ async fn close_if_durable(panel:home::Panel,cx:&mut gpui::AsyncApp)->bool{
     let saved=matches!(futures::future::select(ack,timeout).await,futures::future::Either::Left((Ok(true),_)));
     panel.update(cx,|p,_,cx|{
         if p.finish_work(){cx.notify();}
-        if !saved || p.jobs.hold || p.jobs.busy || p.store.revision()!=revision{return false;}
+        if !saved || p.jobs.hold || p.jobs.busy || p.jobs.intaking || p.store.revision()!=revision{return false;}
         p.end_item_capture();
         p.services.tray.remove();
         true
