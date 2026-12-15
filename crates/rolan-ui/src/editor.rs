@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 项目编辑器 / 勾选导入 / 分组选择 的纯状态（PRD §5.1.3d、§5.2.2c、§5.2.4、§5.5）。
 //!
 //! 逻辑与 UI 框架解耦，便于单测；GPUI 层只负责渲染与把按键/点击写回这里。
@@ -14,6 +15,7 @@ use rolan_platform::InstalledApp;
 pub enum EditorField {
     #[default]
     Name,
+    Target,
     Arguments,
     WorkingDirectory,
     OpenWith,
@@ -50,7 +52,7 @@ impl ItemEditorState {
             item_id: item.id.clone(),
             kind: item.kind,
             name: item.name.clone(),
-            target: item.target.clone(),
+            target: item.raw_target.clone().unwrap_or_else(||item.target.clone()),
             arguments: item.launch.arguments.clone().unwrap_or_default(),
             working_directory: item.launch.working_directory.clone().unwrap_or_default(),
             run_as_admin: item.launch.run_as_admin,
@@ -74,6 +76,7 @@ impl ItemEditorState {
         }
         match self.focus {
             EditorField::Name => self.name.push(c),
+            EditorField::Target => self.target.push(c),
             EditorField::Arguments => self.arguments.push(c),
             EditorField::WorkingDirectory => self.working_directory.push(c),
             EditorField::OpenWith => self.open_with_path.push(c),
@@ -87,6 +90,7 @@ impl ItemEditorState {
             return;
         }
         match self.focus {
+            EditorField::Target => { self.target.pop(); }
             EditorField::Name => {
                 self.name.pop();
             }
@@ -136,6 +140,16 @@ impl ItemEditorState {
             return false;
         }
         self.name = name.to_string();
+        self.target=self.target.trim().to_owned();
+        if self.kind!=ItemKind::SystemAction && (self.target.is_empty() || self.target.chars().any(char::is_control)) {
+            self.error=Some("请输入有效目标".into());return false;
+        }
+        if self.kind==ItemKind::Url && !url::Url::parse(&self.target).is_ok_and(|u|matches!(u.scheme(),"http"|"https") && u.host().is_some() && u.username().is_empty() && u.password().is_none()) {
+            self.error=Some("请输入不含凭据的 HTTP(S) 网址".into());return false;
+        }
+        if self.kind==ItemKind::ShellUri && !rolan_core::intake::is_shell_uri(&self.target){
+            self.error=Some("请输入可识别的系统位置".into());return false;
+        }
         self.error = None;
         true
     }
@@ -153,7 +167,13 @@ impl ItemEditorState {
             browser_path: nonempty(self.browser_path.trim()),
             folder_mode: self.folder_mode,
         };
-        // target 仅在重新定位时由外部改；编辑器里保留展示
+        let original=item.raw_target.as_deref().unwrap_or(&item.target);
+        if original!=self.target && !matches!(self.kind,ItemKind::SystemAction|ItemKind::UwpApp){
+            item.raw_target=(self.kind.is_filesystem() && self.target.contains('%')).then(||self.target.clone());
+            item.target=self.target.clone();
+            item.file_id=None;
+            item.link_state=rolan_core::model::LinkState::Ok;
+        }
         item.hotkey = self.hotkey;
     }
 

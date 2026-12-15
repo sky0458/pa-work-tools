@@ -12,7 +12,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use rolan_platform_windows::{wake,backdrop::transparency_allowed};
 
 pub type Panel=WindowHandle<RolanApp>;
-type Ctx=Context<Home>;
+type Ctx<'a>=Context<'a,Home>;
 const PAGES:[(&str,&str);5]=[("launcher","启动台"),("remote","远程会话"),("wheel","罗技设备"),("power","保持唤醒"),("settings","设置")];
 fn page_name(key:&str)->&'static str{PAGES.iter().find(|(k,_)|*k==key).map_or("启动台",|p|p.1)}
 const KEYS:[(&str,&str);10]=[
@@ -30,7 +30,7 @@ enum Editor {
 struct Form {mode:Editor,title:String,fields:Vec<(String,Entity<Field>)>,flags:Vec<(String,bool)>}
 impl Form {
     fn new(title:&str,mode:Editor)->Self{Self{title:title.into(),mode,fields:vec![],flags:vec![]}}
-    fn field(mut self,cx:&mut Ctx,name:&str,value:impl Into<String>)->Self{
+    fn field(mut self,cx:&mut Ctx<'_>,name:&str,value:impl Into<String>)->Self{
         let value=value.into();
         self.fields.push((name.into(),cx.new(|cx|Field::new(name,value,cx))));self
     }
@@ -41,35 +41,39 @@ impl Form {
 pub struct Home {
     pub panel:Panel,pub desk:Arc<Desk>,pub prefs:Settings,pub login:bool,pub shown:bool,
     pub pending_refresh:bool,pub quit:bool,pub restart:Arc<AtomicBool>,pub alpha:u8,
-    pub display_changed:bool,
+    pub display_changed:bool,pub tray_ready:bool,
     page:&'static str,focus:FocusHandle,status:String,rev:u64,os_login:bool,busy:bool,
     glass:bool,monitor:Value,profiles:Profiles,form:Option<Form>,selected:BTreeSet<Id>,
     sources:migration::Sources,dirty_position:Option<(i32,i32)>,
 }
 fn native(win:&Window)->windows_sys::Win32::Foundation::HWND{rolan_ui::window::native_handle(win).unwrap_or_default() as _}
 impl Home {
-    pub fn new(desk:Arc<Desk>,panel:Panel,restart:Arc<AtomicBool>,sources:migration::Sources,cx:&mut Ctx)->Self{
+    pub fn new(desk:Arc<Desk>,panel:Panel,restart:Arc<AtomicBool>,sources:migration::Sources,cx:&mut Ctx<'_>)->Self{
         let (prefs,login,rev,status)={let rt=desk.locked();(rt.prefs.clone(),rt.login_only,rt.revision,rt.error.clone().unwrap_or_default())};
         let page=if prefs.remember_page{PAGES.iter().find(|v|v.0==prefs.last_page).map_or("launcher",|p|p.0)}else{"launcher"};
         let alpha=prefs.controller.floating_opacity_percent;
         Self{desk,panel,prefs,login,shown:false,pending_refresh:true,quit:false,restart,page,focus:cx.focus_handle(),status,rev,os_login:login_enabled(),
-            busy:false,glass:false,monitor:Value::Null,profiles:Profiles::default(),form:None,selected:BTreeSet::new(),sources,alpha,dirty_position:None,display_changed:false}
+            busy:false,glass:false,monitor:Value::Null,profiles:Profiles::default(),form:None,selected:BTreeSet::new(),sources,alpha,dirty_position:None,display_changed:false,tray_ready:false}
     }
     pub fn active(&self,key:&str)->bool{self.prefs.active(key,self.login)}
-    pub fn show(&mut self,win:&mut Window,cx:&mut Ctx){
+    pub fn show(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
         self.shown=true;
         unsafe{ShowWindow(native(win),SW_RESTORE);}
         win.activate_window();win.focus(&self.focus,cx);
         self.refresh(cx);cx.notify();
     }
-    pub fn hide(&mut self,win:&mut Window,cx:&mut Ctx){
+    pub fn hide(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
+        if !self.tray_ready{
+            unsafe{ShowWindow(native(win),SW_MINIMIZE);}
+            return;
+        }
         unsafe{ShowWindow(native(win),SW_HIDE);}
         self.shown=false;self.form=None;
         if self.prefs.remember_page && self.prefs.last_page!=self.page{
             let mut next=self.prefs.clone();next.last_page=self.page.into();self.save(next,false,cx);
         }
     }
-    pub fn feedback(&mut self,msg:impl Into<String>,cx:&mut Ctx){
+    pub fn feedback(&mut self,msg:impl Into<String>,cx:&mut Ctx<'_>){
         self.status=msg.into();
         if !self.shown{
             let message=self.status.clone();
@@ -77,13 +81,17 @@ impl Home {
         }
         cx.notify();
     }
-    pub fn reconfigure(&mut self,win:&mut Window,cx:&mut Ctx){
+    pub fn reconfigure(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
         self.pending_refresh=false;
         let enabled=self.active("launcher");
         let requested=self.prefs.glass && transparency_allowed();
         let handle=native(win) as u64;
         let summon=self.prefs.keys.get("launcher").and_then(|s|shortcuts::parse(s).ok());
+        let availability=rolan_platform::tray::Availability {
+            launcher:enabled,remote:self.active("remote"),power:self.active("power"),wheel:self.active("wheel"),controller:self.prefs.floating
+        };
         self.glass=self.panel.update(cx,|p,_,cx|{
+            p.services.tray.set_availability(availability);
             let material=if requested && p.services.capabilities.os.supports_documented_backdrop(){BackdropMaterial::Acrylic}else{BackdropMaterial::SolidTranslucent};
             let result=p.services.backdrop.apply_material(handle,material);
             let actual=result.applied==BackdropMaterial::Acrylic;
@@ -107,8 +115,8 @@ impl Home {
         if !enabled{self.selected.clear();}
         self.refresh(cx);cx.notify();
     }
-    pub fn refresh_status(&mut self,cx:&mut Ctx){if matches!(self.page,"power"|"wheel"){self.refresh(cx);}}
-    fn refresh(&mut self,cx:&mut Ctx){
+    pub fn refresh_status(&mut self,cx:&mut Ctx<'_>){if matches!(self.page,"power"|"wheel"){self.refresh(cx);}}
+    fn refresh(&mut self,cx:&mut Ctx<'_>){
         if !self.shown{return;}
         let page=self.page;
         let desk=self.desk.clone();
@@ -130,7 +138,7 @@ impl Home {
             });
         }).detach();
     }
-    fn run<F>(&mut self,cx:&mut Ctx,task:F) where F:FnOnce(&Desk)->Result<String>+Send+'static{
+    fn run<F>(&mut self,cx:&mut Ctx<'_>,task:F) where F:FnOnce(&Desk)->Result<String>+Send+'static{
         if self.busy{self.feedback("上一操作尚未完成，请稍后重试",cx);return;}
         self.busy=true;
         let desk=self.desk.clone();
@@ -157,28 +165,28 @@ impl Home {
         }).detach();
         cx.notify();
     }
-    pub fn moved(&mut self,pos:(i32,i32),cx:&mut Ctx){
+    pub fn moved(&mut self,pos:(i32,i32),cx:&mut Ctx<'_>){
         if self.busy{self.dirty_position=Some(pos);return;}
         let mut next=self.prefs.clone();next.controller.position=Some(pos);self.save(next,false,cx);
     }
-    fn save(&mut self,next:Settings,sync_login:bool,cx:&mut Ctx){
+    fn save(&mut self,next:Settings,sync_login:bool,cx:&mut Ctx<'_>){
         let rev=self.rev;
         self.run(cx,move|d|{d.save(next,rev,sync_login)?;Ok("已保存".into())});
     }
-    fn edit(&mut self,cx:&mut Ctx,change:impl FnOnce(&mut Settings)){
+    fn edit(&mut self,cx:&mut Ctx<'_>,change:impl FnOnce(&mut Settings)){
         let mut next=self.prefs.clone();
         change(&mut next);
         let sync_login=next.login()!=self.prefs.login()||next.modules!=self.prefs.modules;
         self.save(next,sync_login,cx);
     }
-    fn profile_save(&mut self,p:Profiles,cx:&mut Ctx){
+    fn profile_save(&mut self,p:Profiles,cx:&mut Ctx<'_>){
         let previous=self.profiles.clone();
         self.run(cx,move|d|{p.validate()?;d.remote("save",json!({"profiles":p,"previous":previous}))?;Ok("连接已保存到本机加密库".into())});
     }
-    fn wheel(&mut self,key:&'static str,data:Value,cx:&mut Ctx){
+    fn wheel(&mut self,key:&'static str,data:Value,cx:&mut Ctx<'_>){
         self.run(cx,move|d|{d.wheel_op(key,data)?;Ok("已提交设备操作，等待状态回报".into())});
     }
-    fn summon(&mut self,cx:&mut Ctx,action:impl FnOnce(&mut RolanApp,&mut Window,&mut Context<RolanApp>)){
+    fn summon(&mut self,cx:&mut Ctx<'_>,action:impl FnOnce(&mut RolanApp,&mut Window,&mut Context<RolanApp>)){
         if !self.active("launcher"){self.feedback("请先启用启动台或结束仅登录模式",cx);return;}
         let _=self.panel.update(cx,|p,w,cx|{
             if !p.session.is_visible(){p.show_panel(None);}
@@ -186,7 +194,7 @@ impl Home {
         });
     }
 
-    pub fn command(&mut self,key:&str,win:&mut Window,cx:&mut Ctx){
+    pub fn command(&mut self,key:&str,win:&mut Window,cx:&mut Ctx<'_>){
         match key {
             "launcher"=>{
                 if !self.active("launcher"){self.show(win,cx);self.feedback("启动台当前停用，请检查模块设置",cx);return;}
@@ -204,7 +212,7 @@ impl Home {
                 if !self.active("remote"){self.feedback("请先启用远程会话",cx);return;}
                 let key=key.to_owned();
                 if key=="host"{
-                    self.shown=false;unsafe{ShowWindow(native(win),SW_HIDE);}
+                    self.shown=!self.tray_ready;unsafe{ShowWindow(native(win),if self.tray_ready{SW_HIDE}else{SW_MINIMIZE});}
                     let _=self.panel.update(cx,|p,_,_|{if p.session.is_visible(){p.session.note_launch();p.hide_panel();}});
                 }
                 self.run(cx,move|d|{d.remote(&key,Value::Null)?;Ok(String::new())});
@@ -212,8 +220,16 @@ impl Home {
             _=>self.feedback("未知操作",cx)
         }
     }
-    pub fn tray(&mut self,command:TrayCommand,win:&mut Window,cx:&mut Ctx){
+    pub fn tray(&mut self,command:TrayCommand,win:&mut Window,cx:&mut Ctx<'_>){
         let action=match command{
+            TrayCommand::Presence(ready)=>{
+                self.tray_ready=ready;
+                if !ready{
+                    self.show(win,cx);
+                    self.feedback("Windows 未接受托盘图标，关闭主窗将退出",cx);
+                }
+                return;
+            }
             TrayCommand::Toggle=>"launcher",TrayCommand::Workbench=>"home",TrayCommand::Controller=>"controller",
             TrayCommand::Host=>"host",TrayCommand::Power=>"power-toggle",TrayCommand::Wheel=>"wheel",TrayCommand::OpenSettings=>"settings",
             TrayCommand::Refresh=>{self.pending_refresh=true;self.display_changed=true;return;}
@@ -226,12 +242,12 @@ impl Home {
         };
         self.command(action,win,cx);
     }
-    fn present(&mut self,f:Form,win:&mut Window,cx:&mut Ctx){
+    fn present(&mut self,f:Form,win:&mut Window,cx:&mut Ctx<'_>){
         if self.busy{return;}
         if let Some((_,v))=f.fields.first(){let focus=v.clone();focus.update(cx,|v,cx|v.focus(win,cx));}
         self.status.clear();self.form=Some(f);cx.notify();
     }
-    fn confirm(&mut self,win:&mut Window,cx:&mut Ctx)->Result<()>{
+    fn confirm(&mut self,win:&mut Window,cx:&mut Ctx<'_>)->Result<()>{
         if self.busy{return Ok(());}
         let form=self.form.as_ref().context("未打开表单")?;
         match form.mode.clone(){
@@ -332,7 +348,7 @@ impl Home {
         }
         Ok(())
     }
-    fn profile_form(&mut self,i:Option<usize>,win:&mut Window,cx:&mut Ctx){
+    fn profile_form(&mut self,i:Option<usize>,win:&mut Window,cx:&mut Ctx<'_>){
         let Some(p)=i.map_or_else(||Some(Profile{name:String::new(),host:String::new(),port:3389,username:String::new(),fullscreen:false,multimon:false,admin:false}),
                         |i|self.profiles.connections.get(i).cloned())else{return};
         let f=Form::new(if i.is_some(){"编辑远程连接"}else{"新增远程连接"},Editor::Profile(i))
@@ -340,7 +356,7 @@ impl Home {
             .flag("全屏",p.fullscreen).flag("多屏",p.multimon).flag("管理会话 /admin",p.admin);
         self.present(f,win,cx);
     }
-    fn import(&mut self,what:&'static str,cx:&mut Ctx){
+    fn import(&mut self,what:&'static str,cx:&mut Ctx<'_>){
         if self.busy{return;}
         let source=self.sources.clone();
         self.busy=true;
@@ -385,18 +401,18 @@ fn yn(v:bool)->&'static str{if v{"开"}else{"关"}}
 fn tag(v:impl Into<String>)->AnyElement{div().text_sm().text_color(rgb(0x506782)).child(v.into()).into_any_element()}
 fn strip()->gpui::Div{div().flex().w_full().items_center().flex_wrap().gap_2()}
 fn section(title:&str)->gpui::Div{div().w_full().p_4().flex().flex_col().gap_3().rounded(px(13.)).bg(rgb(0xffffff)).border_1().border_color(rgb(0xe1e8f2)).child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title.to_string()))}
-fn button(cx:&Ctx,id:impl Into<String>,label:impl Into<String>,accent:bool,click:impl Fn(&mut Home,&mut Window,&mut Ctx)+'static)->AnyElement{
+fn button(cx:&Ctx<'_>,id:impl Into<String>,label:impl Into<String>,accent:bool,click:impl Fn(&mut Home,&mut Window,&mut Ctx<'_>)+'static)->AnyElement{
     let bg=if accent{0x235fc9}else{0xeaf0f9};
     let id:String=id.into();
     div().id(gpui::SharedString::from(id)).px_3().py_2().text_sm().rounded(px(8.)).bg(rgb(bg))
         .text_color(rgb(if accent{0xffffff}else{0x264463})).cursor_pointer().hover(move |b|b.bg(rgb(if accent{0x11459c}else{0xd7e5fa})))
         .child(label.into()).on_click(cx.listener(move |this,_,win,cx|{click(this,win,cx);cx.notify();})).into_any_element()
 }
-fn setting(cx:&Ctx,id:&'static str,name:&str,on:bool,set:impl Fn(&mut Settings)+'static)->AnyElement{
+fn setting(cx:&Ctx<'_>,id:&'static str,name:&str,on:bool,set:impl Fn(&mut Settings)+'static)->AnyElement{
     button(cx,id,format!("{} · {}",name,yn(on)),on,move |this,_,cx|this.edit(cx,|p|set(p)))
 }
 impl Home{
-    fn render_form(&self,form:&Form,cx:&Ctx)->AnyElement{
+    fn render_form(&self,form:&Form,cx:&Ctx<'_>)->AnyElement{
         let mut d=section(&form.title);
         for (label,field) in &form.fields{d=d.child(strip().child(div().w(px(205.)).child(tag(label))).child(div().flex_1().child(field.clone())));}
         let mut flags=strip();
@@ -408,7 +424,7 @@ impl Home{
             .child(button(cx,"cancel","取消",false,|s,w,c|{if !s.busy{s.form=None;w.focus(&s.focus,c);}})))
             .into_any_element()
     }
-    fn render_settings(&self,cx:&Ctx)->Vec<AnyElement>{
+    fn render_settings(&self,cx:&Ctx<'_>)->Vec<AnyElement>{
         let mut startup=section("模块和登录项")
             .child(tag(format!("当前用户登录项 · {}　 启用模块不等于开机自启。全局只注册一个宿主。",if self.os_login{"已注册"}else{"未注册"})));
         for id in MODULES{
@@ -455,7 +471,7 @@ impl Home{
             })).child(button(cx,"quit","退出工作台",false,|s,w,c|{s.tray(TrayCommand::Quit,w,c);wake();})));
         vec![startup.into_any_element(),look.into_any_element(),keys.into_any_element(),migration.into_any_element(),about.into_any_element()]
     }
-    fn remote_view(&self,cx:&Ctx)->Vec<AnyElement>{
+    fn remote_view(&self,cx:&Ctx<'_>)->Vec<AnyElement>{
         let prefs=&self.prefs.controller;
         let mut sessions=section("当前可见的远程桌面").child(strip()
             .child(button(cx,"host","本机桌面",true,|s,w,c|s.command("host",w,c)))
@@ -491,7 +507,7 @@ impl Home{
         vec![sessions.into_any_element(),control.into_any_element(),entries.into_any_element()]
     }
 
-    fn wheel_view(&self,cx:&Ctx)->Vec<AnyElement>{
+    fn wheel_view(&self,cx:&Ctx<'_>)->Vec<AnyElement>{
         let w=&self.monitor["wheel"];
         let mut devices=section("HID++ 接收器").child(tag("请在滚轮正常时采集。首次绑定为只读演练，启用写入前核对设备与目标。"))
             .child(strip().child(button(cx,"scan","查找设备",true,|s,_,c|s.wheel("scan",Value::Null,c)))
@@ -523,7 +539,7 @@ impl Home{
         }
         vec![devices.into_any_element(),status.into_any_element()]
     }
-    fn power_view(&self,cx:&Ctx)->Vec<AnyElement>{
+    fn power_view(&self,cx:&Ctx<'_>)->Vec<AnyElement>{
         let p=&self.prefs.plan;
         let periods=if p.periods.is_empty(){"全天".to_string()}else{p.periods.join("、")};
         vec![section("本机电源请求").child(tag(self.monitor["power"].as_str().unwrap_or("已暂停")))
@@ -534,13 +550,13 @@ impl Home{
                 s.present(f,w,c);
             }))).child(tag("只使用 Windows 电源请求，不模拟键盘、鼠标或绕过锁屏策略。")).into_any_element()]
     }
-    fn manage(&mut self,cx:&mut Ctx,task:impl FnOnce(&mut RolanApp)){
+    fn manage(&mut self,cx:&mut Ctx<'_>,task:impl FnOnce(&mut RolanApp)){
         let _=self.panel.update(cx,|p,_,cx|{
             if !p.restricted() && !p.store.settings().general.layout_locked && p.jobs.pending.is_none(){task(p);p.save_if_changed(false);cx.notify();}
         });
         cx.notify();
     }
-    fn launcher(&self,cx:&mut Ctx)->Vec<AnyElement>{
+    fn launcher(&self,cx:&mut Ctx<'_>)->Vec<AnyElement>{
         let Some(p)=self.panel.read(cx).ok().filter(|p|!p.restricted())else{
             return vec![section("启动台已锁定").child(button(cx,"unlock","验证后打开",true,|s,_,c|s.summon(c,|_,_,_|{}))).into_any_element()];
         };
@@ -649,7 +665,7 @@ impl Home{
 }
 
 impl Render for Home {
-    fn render(&mut self,_:&mut Window,cx:&mut Ctx)->impl IntoElement {
+    fn render(&mut self,_:&mut Window,cx:&mut Ctx<'_>)->impl IntoElement {
         let mut rail=div().w(px(178.)).flex_none().h_full().p_4().flex().flex_col().gap_2()
             .bg(if self.glass{rgba(0xe1eeffb3)}else{rgba(0xecf2fbff)})
             .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).text_color(rgb(0x164277)).pt_2().pb_5().child("PA Work Tools"));
@@ -662,7 +678,7 @@ impl Render for Home {
             }));
         }
         rail=rail.child(div().flex_1()).child(tag(if self.login{"仅登录模块"}else{"工作台已就绪"}))
-            .child(button(cx,"hide","收至托盘",false,|s,w,c|s.hide(w,c)));
+            .child(button(cx,"hide",if self.tray_ready{"收至托盘"}else{"最小化"},false,|s,w,c|s.hide(w,c)));
         let lock=self.page=="launcher" && self.panel.read(cx).is_ok_and(|p|p.restricted());
         let mut content=if lock && self.active("launcher"){self.launcher(cx)}
         else if let Some(form)=&self.form{vec![self.render_form(form,cx)]}

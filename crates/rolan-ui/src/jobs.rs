@@ -23,14 +23,19 @@ pub enum Reply {
     Command(bool),
     Catalog(Vec<InstalledApp>,bool),
     Icon(String,Option<PathBuf>),
+    CustomIcon(Id,Result<String>),
     Add(Id,Option<usize>,Vec<Item>),
     Saved(Result<()>),
+    SnapshotDue,
+    History(Result<Vec<rolan_core::persist::Snapshot>>),
     Imported(Result<Database>,bool),
     Exported(bool),
     Reload(Result<Database>),
 }
 
 enum Write {
+    Dirty,
+    History,
     Save(Database,bool),
     Flush(mpsc::Sender<()>),
     Reload,
@@ -46,10 +51,13 @@ pub struct Jobs {
     pub dialog:bool,
     pub verifying:bool,
     pub busy:bool,
+    pub icon_pending:Option<Id>,
     pub enabled:bool,
     pub glass:bool,
     pub hold:bool,
     last_revision:u64,
+    queued_revision:u64,
+    pub snapshots:Option<Vec<rolan_core::persist::Snapshot>>,
 }
 fn post(tx:&mpsc::Sender<Reply>, result:Reply) {
     if tx.send(result).is_ok() { rolan_platform_windows::wake(); }
@@ -74,13 +82,24 @@ fn writer(rx:mpsc::Receiver<Write>,tx:mpsc::Sender<Reply>,paths:DataPaths,base:i
     loop {
         let event=next.take().or_else(|| rx.recv().ok());
         match event {
-            Some(Write::Save(mut data,mut force))=>{
-                while let Ok(event)=rx.recv_timeout(Duration::from_millis(220)) {
-                    match event {
-                        Write::Save(newer,override_existing)=>{data=newer;force|=override_existing;}
-                        other=>{next=Some(other);break;}
+            Some(Write::Dirty)=>{
+                // Debounce a token, not a cloned database. The UI only takes a
+                // snapshot when input has settled or a continuous drag hits 2s.
+                let start=std::time::Instant::now();
+                while start.elapsed()<Duration::from_secs(2){
+                    match rx.recv_timeout(Duration::from_millis(220)){
+                        Ok(Write::Dirty)=>{},
+                        Ok(event)=>{next=Some(event);break;}
+                        Err(_)=>break,
                     }
                 }
+                post(&tx,Reply::SnapshotDue);
+            }
+            Some(Write::History)=>{
+                let result=rolan_core::persist::snapshot::list(&repo.paths.snapshots_dir);
+                post(&tx,Reply::History(result.map_err(Into::into)));
+            }
+            Some(Write::Save(mut data,force))=>{
                 let result=(||->Result<()>{
                     let actual=version(&repo.paths.data_file)?;
                     ensure!(force || expected.as_ref().ok()==Some(&actual),"检测到外部更新");
@@ -129,7 +148,7 @@ impl Jobs {
         let out=reply.clone();
         std::thread::spawn(move ||writer(saves,out,paths,base));
         Self{reply,rx,icons,scanner:Default::default(),writer:sender,pending:None,dialog:false,
-             verifying:false,busy:false,enabled:false,glass:false,hold:false,last_revision:0}
+             verifying:false,busy:false,icon_pending:None,enabled:false,glass:false,hold:false,last_revision:0,queued_revision:0,snapshots:None}
     }
     pub fn request_icon(&self,key:String,request:IconRequest)->bool {
         self.icons.try_send((key,request)).is_ok()
@@ -162,6 +181,33 @@ impl Jobs {
         let (tx,rx)=mpsc::channel();
         if self.writer.send(Write::Flush(tx)).is_ok(){let _=rx.recv_timeout(Duration::from_secs(4));}
     }
+}
+/// Normalize on a worker. Never join a path derived from an imported id,
+/// copy an executable into the icon store or decode unbounded image data.
+fn normalize_icon(path:&Path,dir:&Path)->Result<String>{
+    use image::{ImageFormat,ImageReader};
+    use std::io::{Cursor,Read};
+    let ext=path.extension().and_then(|x|x.to_str()).unwrap_or_default().to_ascii_lowercase();
+    ensure!(path.is_file(),"请选择本机图片或应用程序");
+    let rgba=if ext=="exe"{
+        let bitmap=WindowsIconProvider::shell_image(&path.to_string_lossy(),192).context("应用程序没有图标")?;
+        image::RgbaImage::from_raw(bitmap.width,bitmap.height,bitmap.rgba).context("无效应用图标")?
+    }else{
+        let format=match ext.as_str(){
+            "png"=>ImageFormat::Png,"jpg"|"jpeg"=>ImageFormat::Jpeg,"ico"=>ImageFormat::Ico,_=>anyhow::bail!("仅支持 PNG / JPG / ICO / EXE")
+        };
+        const MAX:u64=8*1024*1024;
+        let mut bytes=Vec::new();
+        std::fs::File::open(path)?.take(MAX+1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len()<=MAX as usize,"文件超过 8 MiB");
+        let (w,h)=ImageReader::with_format(Cursor::new(&bytes),format).into_dimensions()?;
+        ensure!(w>0 && h>0 && w<=4096 && h<=4096 && w*h<=4_194_304,"图片尺寸超过 4MP");
+        image::load_from_memory_with_format(&bytes,format)?.thumbnail(256,256).to_rgba8()
+    };
+    std::fs::create_dir_all(dir)?;
+    let file=format!("{}.png",Id::new());
+    rgba.save_with_format(dir.join(&file),ImageFormat::Png)?;
+    Ok(file)
 }
 fn track(path:&str) -> Option<rolan_core::model::FileTrack>{
     if path.starts_with(r"\\"){return None;}
@@ -206,10 +252,22 @@ impl RolanApp {
     }
     pub fn save_if_changed(&mut self,force:bool){
         let revision=self.store.revision();
-        if force || (!self.jobs.hold && revision!=self.jobs.last_revision) {
+        if force{self.queue_snapshot(true);}
+        else if !self.jobs.hold && revision!=self.jobs.last_revision {
             self.jobs.last_revision=revision;
+            let _=self.jobs.writer.send(Write::Dirty);
+        }
+    }
+    pub fn queue_snapshot(&mut self,force:bool){
+        let revision=self.store.revision();
+        if force || (!self.jobs.hold && revision!=self.jobs.queued_revision) {
+            self.jobs.last_revision=revision;self.jobs.queued_revision=revision;
             let _=self.jobs.writer.send(Write::Save(self.store.database().clone(),force));
         }
+    }
+    pub fn read_history(&mut self){
+        self.jobs.snapshots=None;
+        let _=self.jobs.writer.send(Write::History);
     }
     pub fn request_open(&mut self,item:Item,confirmed:bool) {
         if self.restricted(){self.warn("请先解锁启动台");return;}
@@ -248,6 +306,18 @@ impl RolanApp {
         let tx=self.jobs.reply.clone();
         std::thread::spawn(move||post(&tx,Reply::Imported(read_database(&path),merge)));
     }
+    pub fn apply_custom_icon(&mut self,source:&Path){
+        if self.restricted() || self.store.settings().general.layout_locked{return;}
+        let Some(dir)=self.store.paths().map(|p|p.icons_dir.clone())else{self.warn("无图标目录");return;};
+        let token=Id::new();
+        self.jobs.icon_pending=Some(token.clone());
+        let path=source.to_path_buf();
+        let tx=self.jobs.reply.clone();
+        std::thread::spawn(move||{
+            let result=normalize_icon(&path,&dir);
+            post(&tx,Reply::CustomIcon(token,result));
+        });
+    }
     pub fn export_file(&self,path:PathBuf) {
         if self.restricted(){return;}
         let tx=self.jobs.reply.clone();
@@ -264,6 +334,9 @@ impl RolanApp {
         while let Ok(reply)=self.jobs.rx.try_recv(){
             changed=true;
             match reply {
+                Reply::SnapshotDue=>self.queue_snapshot(false),
+                Reply::History(Ok(list))=>self.jobs.snapshots=Some(list),
+                Reply::History(Err(_))=>{self.jobs.snapshots=Some(vec![]);self.warn("无法列出快照，请检查数据目录");}
                 Reply::Saved(Ok(()))=>{},
                 Reply::Saved(Err(_))=>{self.jobs.hold=true;self.jobs.pending=Some(Pending::External);}
                 Reply::Verify(epoch,ok)=>{
@@ -274,9 +347,20 @@ impl RolanApp {
                 }
                 Reply::Catalog(apps,import)=>{
                     self.set_installed_apps(apps.clone());
-                    if import && !self.restricted(){self.app_import=Some(AppImportState::new(apps));self.screen=Screen::AppImport;}
+                    if import && !self.restricted(){self.filter_field=None;self.app_import=Some(AppImportState::new(apps));self.screen=Screen::AppImport;}
                 }
-                Reply::Icon(key,path)=>{ self.icon_file_memo.insert(key,path); }
+                Reply::CustomIcon(token,result)=>{
+                    if self.jobs.icon_pending.as_ref()!=Some(&token){continue;}
+                    self.jobs.icon_pending=None;
+                    if self.screen!=Screen::ItemEditor || self.restricted(){continue;}
+                    if let Some(ed)=self.item_editor.as_mut(){
+                        match result{
+                            Ok(file)=>{ed.custom_icon=Some(file);ed.error=None;}
+                            Err(err)=>ed.error=Some(format!("图标未更改：{err}"))
+                        }
+                    }
+                }
+                Reply::Icon(key,path)=>{if let Some(slot)=self.icon_file_memo.get_mut(&key){*slot=path;}}
                 Reply::Add(group,at,items)=>{
                     if self.restricted() || self.store.settings().general.layout_locked{continue;}
                     let n=self.store.insert_batch(&group,at,items);
@@ -308,7 +392,7 @@ impl RolanApp {
                     Ok(d) if !self.restricted()=>self.jobs.pending=Some(Pending::Import(d,merge)),
                     _=>self.warn("无法预览此备份，请检查来源和格式"),
                 },
-                Reply::Reload(Ok(db))=>{self.store.replace_database(db);self.jobs.last_revision=self.store.revision();self.jobs.hold=false;self.register_hotkeys();}
+                Reply::Reload(Ok(db))=>{self.store.replace_database(db);self.jobs.last_revision=self.store.revision();self.jobs.queued_revision=self.jobs.last_revision;self.jobs.hold=false;self.register_hotkeys();}
                 Reply::Reload(Err(_))=>self.warn("重新加载失败，已保留本机更改"),
             }
         }

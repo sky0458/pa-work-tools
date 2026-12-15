@@ -15,7 +15,7 @@ use gpui::{
 };
 use rolan_core::l10n::s;
 use rolan_core::model::{
-    IconSize, NamePosition, ScreenEdge, SettingsTab, ThemeId, tokens,
+    IconSize, NamePosition, ScreenEdge, SettingsTab, ThemeId, tokens, AppearanceMode, LayoutDirection,
 };
 use rolan_core::reorder::middle_truncate;
 use rolan_core::session::PanelMode;
@@ -53,7 +53,7 @@ impl Render for RolanApp {
         let overlay = self.render_overlay(cx);
 
         div()
-            .key_context(crate::actions::CONTEXT_PANEL)
+            .key_context(if self.screen==Screen::Panel && self.overlay.is_none() {crate::actions::CONTEXT_PANEL}else{"RolanForm"})
             .track_focus(self.focus_handle_ref())
             .size_full()
             .flex()
@@ -65,20 +65,34 @@ impl Render for RolanApp {
             .text_color(theme.text_primary())
             .text_size(px(13.0))
             .overflow_hidden()
-            .on_key_down(cx.listener(|this, event, _window, cx| this.on_key_down(event, cx)))
+            .on_key_down(cx.listener(|this, event:&gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.key=="tab" && this.screen==Screen::ItemEditor && !this.edit_fields.is_empty(){
+                    let n=this.edit_fields.len();
+                    let index=this.edit_fields.iter().position(|(_,f)|f.read(cx).focused(window)).unwrap_or(n-1);
+                    let next=if event.keystroke.modifiers.shift{(index+n-1)%n}else{(index+1)%n};
+                    this.edit_fields[next].1.update(cx,|f,cx|f.focus(window,cx));
+                    cx.stop_propagation();return;
+                }
+                this.on_key_down(event,cx);
+            }))
             .on_modifiers_changed(cx.listener(|this, event, _window, cx| {
                 this.on_modifiers_changed(event, cx)
             }))
             .on_action(cx.listener(|this, _: &crate::actions::HidePanel, _window, cx| {
-                if this.overlay.take().is_some() {
+                if this.session.input().is_composing() && this.screen==Screen::Panel{return;}
+                if this.item_editor.as_ref().is_some_and(|e|e.capturing_hotkey) {
+                    if let Some(ed)=this.item_editor.as_mut(){ed.capturing_hotkey=false;}
+                }else if this.overlay.take().is_some() {
                     // 先关浮层
                 } else if matches!(
                     this.screen,
                     Screen::Settings | Screen::ItemEditor | Screen::AppImport
                 ) {
+                    this.edit_fields.clear();this.filter_field=None;
                     this.item_editor = None;
                     this.app_import = None;
                     this.screen = Screen::Panel;
+                    this.focus_panel(_window,cx);
                 } else if this.session.mode() == PanelMode::Search {
                     this.session.clear_query();
                 } else {
@@ -91,7 +105,7 @@ impl Render for RolanApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::actions::Activate, _window, cx| {
-                this.activate_current();
+                if !this.session.input().is_composing(){this.activate_current();}
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::actions::Backspace, _window, cx| {
@@ -1384,7 +1398,22 @@ impl RolanApp {
                 self.settings_card(
                     "外观",
                     vec![
+                        self.action_row(match settings.appearance.mode{
+                            AppearanceMode::System=>"明暗 · 跟随系统（点切换）",AppearanceMode::Light=>"明暗 · 浅色（点切换）",AppearanceMode::Dark=>"明暗 · 深色（点切换）"
+                        },cx.listener(|this,_,_,cx|{
+                            this.update_settings(|s|s.appearance.mode=match s.appearance.mode{
+                                AppearanceMode::System=>AppearanceMode::Light,AppearanceMode::Light=>AppearanceMode::Dark,AppearanceMode::Dark=>AppearanceMode::System
+                            });
+                            cx.notify();
+                        })).into_any_element(),
                         self.theme_picker(cx).into_any_element(),
+                        self.toggle_row("纵向单列排列",settings.appearance.layout==LayoutDirection::Vertical,true,None,
+                            cx.listener(|this,_,_,cx|{
+                                this.update_settings(|s|s.appearance.layout=if s.appearance.layout==LayoutDirection::Vertical{LayoutDirection::Horizontal}else{LayoutDirection::Vertical});
+                                this.scroll_top=0.;cx.notify();
+                            })).into_any_element(),
+                        self.toggle_row("启用面板动画（需系统允许并开启玻璃）",settings.appearance.respect_system_animation,true,None,
+                            cx.listener(|this,_,_,cx|{this.update_settings(|s|s.appearance.respect_system_animation=!s.appearance.respect_system_animation);cx.notify();})).into_any_element(),
                         div().flex().justify_between().items_center().child("面板背景")
                             .child(crate::slider::slider("panel-alpha",60,1,(settings.appearance.clamped_opacity()*100.).round() as u8,cx,
                             |this,n,_|this.update_settings(|s|s.appearance.opacity=n as f32/100.))).into_any_element(),
@@ -1444,6 +1473,24 @@ impl RolanApp {
                             }),
                         )
                         .into_any_element(),
+                        self.action_row(match settings.summon.edge_dock.docked_edge{
+                            Some(ScreenEdge::Right)=>"停靠 · 右侧（点切换）",Some(ScreenEdge::Left)=>"停靠 · 左侧（点切换）",Some(ScreenEdge::Top)=>"停靠 · 顶部（点切换）",None=>"选择停靠边并启用"
+                        },cx.listener(|this,_,_,cx|{
+                            let edge=match this.dock.edge(){
+                                Some(ScreenEdge::Right)=>ScreenEdge::Left,Some(ScreenEdge::Left)=>ScreenEdge::Top,_=>ScreenEdge::Right,
+                            };
+                            this.update_settings(|s|s.summon.edge_dock.enabled=true);
+                            this.dock_current_panel(edge);cx.notify();
+                        })).into_any_element(),
+                        self.action_row("调整驻留：快速 / 标准 / 舒缓",cx.listener(|this,_,_,cx|{
+                            this.update_settings(|s|{
+                                let edge=&mut s.summon.edge_dock;
+                                (edge.reveal_delay_ms,edge.conceal_delay_ms)=match edge.reveal_delay_ms{
+                                    80=>(150,300),150=>(300,600),_=>(80,180)
+                                };
+                            });
+                            cx.notify();
+                        })).into_any_element(),
                         self.fullscreen_picker(cx).into_any_element(),
                         self.monitor_strategy_picker(cx).into_any_element(),
                         self.info_row(
@@ -1540,7 +1587,7 @@ impl RolanApp {
                         self.outline_button(
                             s::restore_snapshot(),
                             cx.listener(|this, _e, _w, cx| {
-                                this.overlay = Some(Overlay::SnapshotRestore);
+                                this.read_history();this.overlay = Some(Overlay::SnapshotRestore);
                                 cx.notify();
                             }),
                         )
@@ -1562,8 +1609,8 @@ impl RolanApp {
                         )
                         .into_any_element(),
                         self.outline_button("立即保存", cx.listener(|this, _e, _w, cx| {
-                            this.store.save_now();
-                            this.info("已保存".to_string());
+                            this.queue_snapshot(false);
+                            this.info("待保存更改已提交后台写入；失败将提示".to_string());
                             cx.notify();
                         }))
                         .into_any_element(),
@@ -2142,60 +2189,23 @@ impl RolanApp {
                 .into_any_element();
         };
 
-        let mut rows: Vec<gpui::AnyElement> = Vec::new();
-        rows.push(
-            self.editor_field_row(
-                "名称",
-                &ed.name,
-                ed.focus == EditorField::Name,
-                cx.listener(|this, _e, _w, cx| {
-                    if let Some(ed) = this.item_editor.as_mut() {
-                        ed.focus = EditorField::Name;
-                    }
-                    cx.notify();
-                }),
-            )
-            .into_any_element(),
-        );
-        rows.push(
-            self.info_row("目标", &ed.target).into_any_element(),
-        );
-        if ed.is_broken {
-            rows.push(
-                self.action_row("重新定位…", cx.listener(|this, _e, window, cx| {
-                    this.prompt_relocate(window, cx);
-                }))
-                .into_any_element(),
-            );
+        let mut rows:Vec<gpui::AnyElement>=Vec::new();
+        rows.push(self.editor_input(EditorField::Name,"名称",&ed.name,cx));
+        if matches!(ed.kind,rolan_core::model::ItemKind::SystemAction|rolan_core::model::ItemKind::UwpApp){
+            rows.push(self.info_row("目标",&ed.target).into_any_element());
+        }else{
+            rows.push(self.editor_input(EditorField::Target,"目标 · 支持 %环境变量%",&ed.target,cx));
         }
-        rows.push(
-            self.editor_field_row(
-                "启动参数",
-                &ed.arguments,
-                ed.focus == EditorField::Arguments,
-                cx.listener(|this, _e, _w, cx| {
-                    if let Some(ed) = this.item_editor.as_mut() {
-                        ed.focus = EditorField::Arguments;
-                    }
-                    cx.notify();
-                }),
-            )
-            .into_any_element(),
-        );
-        rows.push(
-            self.editor_field_row(
-                "工作目录",
-                &ed.working_directory,
-                ed.focus == EditorField::WorkingDirectory,
-                cx.listener(|this, _e, _w, cx| {
-                    if let Some(ed) = this.item_editor.as_mut() {
-                        ed.focus = EditorField::WorkingDirectory;
-                    }
-                    cx.notify();
-                }),
-            )
-            .into_any_element(),
-        );
+        if ed.is_broken && ed.kind.is_filesystem(){
+            rows.push(self.action_row("重新定位…",cx.listener(|this,_e,w,cx|this.prompt_relocate(w,cx))).into_any_element());
+        }
+        if !matches!(ed.kind,rolan_core::model::ItemKind::SystemAction|rolan_core::model::ItemKind::UwpApp){
+            rows.push(self.editor_input(EditorField::Arguments,"启动参数",&ed.arguments,cx));
+            rows.push(self.editor_input(EditorField::WorkingDirectory,"工作目录",&ed.working_directory,cx));
+            if ed.kind.is_filesystem() && !ed.supports_folder_mode(){
+                rows.push(self.editor_input(EditorField::OpenWith,"指定打开程序",&ed.open_with_path,cx));
+            }
+        }
         if ed.supports_admin() {
             rows.push(
                 self.toggle_row(
@@ -2276,20 +2286,7 @@ impl RolanApp {
             );
         }
         if ed.supports_browser() {
-            rows.push(
-                self.editor_field_row(
-                    "指定浏览器",
-                    &ed.browser_path,
-                    ed.focus == EditorField::Browser,
-                    cx.listener(|this, _e, _w, cx| {
-                        if let Some(ed) = this.item_editor.as_mut() {
-                            ed.focus = EditorField::Browser;
-                        }
-                        cx.notify();
-                    }),
-                )
-                .into_any_element(),
-            );
+            rows.push(self.editor_input(EditorField::Browser,"指定浏览器",&ed.browser_path,cx));
         }
         let hotkey_label = if ed.capturing_hotkey {
             "热键：按下组合键…".to_string()
@@ -2310,7 +2307,7 @@ impl RolanApp {
                         ed.focus = EditorField::Hotkey;
                         ed.error = None;
                     }
-                    cx.notify();
+                    this.focus_panel(_w,cx);cx.notify();
                 }),
             )
             .into_any_element(),
@@ -2334,6 +2331,7 @@ impl RolanApp {
             rows.push(
                 self.action_row("还原默认图标", cx.listener(|this, _e, _w, cx| {
                     if let Some(ed) = this.item_editor.as_mut() {
+                        this.jobs.icon_pending=None;
                         ed.custom_icon = None;
                     }
                     cx.notify();
@@ -2341,7 +2339,7 @@ impl RolanApp {
                 .into_any_element(),
             );
         }
-        if !ed.is_broken {
+        if !ed.is_broken && ed.kind.is_filesystem(){
             rows.push(
                 self.action_row("重新定位…", cx.listener(|this, _e, window, cx| {
                     this.prompt_relocate(window, cx);
@@ -2390,55 +2388,41 @@ impl RolanApp {
             .child(
                 div()
                     .flex_1()
-                    .overflow_hidden()
+                    .id("editor-scroll").min_h_0().overflow_y_scroll()
                     .p(space(3.0))
                     .flex()
                     .flex_col()
                     .gap(space(1.0))
-                    .children(rows),
+                    .children(rows.into_iter().map(|row|div().flex_none().child(row))),
             )
             .children(self.render_toast())
             .into_any_element()
     }
 
-    fn editor_field_row(
-        &self,
-        label: &'static str,
-        value: &str,
-        focused: bool,
-        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-    ) -> impl IntoElement {
-        let theme = self.theme;
-        div()
-            .id(SharedString::from(format!("editor-field-{label}")))
-            .flex()
-            .flex_col()
-            .px(space(2.0))
-            .py(space(1.0))
-            .rounded(radius_keycap())
-            .cursor_pointer()
-            .when(focused, |el| el.bg(theme.cell_hover()).border_1().border_color(theme.accent()))
-            .when(!focused, |el| el.hover(|e| e.bg(theme.cell_hover())))
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(theme.text_secondary())
-                    .child(label),
-            )
-            .child(
-                div().child(if value.is_empty() {
-                    if focused {
-                        "▌".to_string()
-                    } else {
-                        "（空，点击后键入）".to_string()
-                    }
-                } else if focused {
-                    format!("{value}▌")
-                } else {
-                    value.to_string()
-                }),
-            )
-            .on_click(on_click)
+    fn editor_input(&mut self,kind:EditorField,label:&'static str,text:&str,cx:&mut Context<Self>)->gpui::AnyElement{
+        let field=if let Some((_,f))=self.edit_fields.iter().find(|(k,_)|*k==kind){f.clone()}else{
+            let f=cx.new(|cx|crate::field::Field::new(label,text,cx));
+            cx.observe(&f,move|this,field,cx|{
+                if this.screen!=Screen::ItemEditor || this.restricted(){return;}
+                let Some(ed)=this.item_editor.as_mut()else{return;};
+                let text=field.read(cx).text();
+                ed.capturing_hotkey=false;
+                ed.focus=kind;
+                match kind{
+                    EditorField::Name=>ed.name=text,
+                    EditorField::Target=>ed.target=text,
+                    EditorField::Arguments=>ed.arguments=text,
+                    EditorField::OpenWith=>ed.open_with_path=text,
+                    EditorField::WorkingDirectory=>ed.working_directory=text,
+                    EditorField::Browser=>ed.browser_path=text,
+                    EditorField::Hotkey=>{}
+                }
+            }).detach();
+            self.edit_fields.push((kind,f.clone()));f
+        };
+        div().flex_none().flex().flex_col().gap_1()
+            .child(div().text_xs().text_color(self.theme.text_secondary()).child(label))
+            .child(field).into_any_element()
     }
 
     // ---------------- 勾选导入（PRD §5.2.2c）----------------
@@ -2448,9 +2432,17 @@ impl RolanApp {
         let Some(state) = self.app_import.as_ref() else {
             return div().child("无导入会话").into_any_element();
         };
-        let filtered = state.filtered();
+        let filtered:Vec<_> = state.filtered().into_iter().map(|(i,_)|i).collect();
         let selected_count = state.selected_count();
-        let filter = state.filter.clone();
+        let filter=state.filter.clone();
+        let filter=if let Some(field)=&self.filter_field{field.clone()}else{
+            let f=cx.new(|cx|crate::field::Field::new("筛选应用…",filter,cx));
+            cx.observe(&f,|this,field,cx|{
+                if this.screen!=Screen::AppImport || this.restricted(){return;}
+                if let Some(state)=this.app_import.as_mut(){state.filter=field.read(cx).text();cx.notify();}
+            }).detach();
+            self.filter_field=Some(f.clone());f
+        };
 
         div()
             .size_full()
@@ -2496,58 +2488,27 @@ impl RolanApp {
                     .py(space(1.5))
                     .rounded(radius_cell())
                     .bg(theme.search_bg())
-                    .child(if filter.is_empty() {
-                        "筛选：键入应用名…".to_string()
-                    } else {
-                        format!("筛选：{filter}▌")
-                    }),
+                    .child(filter),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .overflow_hidden()
-                    .px(space(2.0))
-                    .flex()
-                    .flex_col()
-                    .gap(space(0.5))
-                    .children(filtered.into_iter().take(80).map(|(index, app)| {
-                        let checked = self
-                            .app_import
-                            .as_ref()
-                            .is_some_and(|s| s.selected.contains(&index));
-                        let name = app.name.clone();
-                        let kind = app.kind.display_name();
-                        div()
-                            .id(("import-app", index))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px(space(2.0))
-                            .py(space(1.0))
-                            .rounded(radius_keycap())
-                            .cursor_pointer()
-                            .hover(|el| el.bg(theme.cell_hover()))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(name)
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_secondary())
-                                            .child(kind),
-                                    ),
-                            )
-                            .child(div().child(if checked { "✓" } else { "○" }))
-                            .on_click(cx.listener(move |this, _e, _w, cx| {
-                                if let Some(s) = this.app_import.as_mut() {
-                                    s.toggle(index);
-                                }
-                                cx.notify();
-                            }))
-                    })),
-            )
+            .child(gpui::uniform_list("import-rows",filtered.len(),cx.processor(move|this,range,_,cx|{
+                let mut rows=Vec::new();
+                let Some(state)=this.app_import.as_ref()else{return rows;};
+                for row in range {
+                    let Some(&index)=filtered.get(row)else{continue;};
+                    let Some(app)=state.apps.get(index)else{continue;};
+                    let checked=state.selected.contains(&index);
+                    rows.push(div().id(("import-app",index)).flex().h(px(44.)).w_full().px_3()
+                        .items_center().gap_2().cursor_pointer().hover(|e|e.bg(theme.cell_hover()))
+                        .child(if checked{"✓"}else{"○"})
+                        .child(div().flex_1().min_w_0().truncate().child(app.name.clone()))
+                        .child(div().text_xs().text_color(theme.text_secondary()).child(app.kind.display_name()))
+                        .on_click(cx.listener(move|this,_,_,cx|{
+                            if let Some(s)=this.app_import.as_mut(){s.toggle(index);}
+                            cx.notify();
+                        })));
+                }
+                rows
+            })).flex_1().min_h_0())
             .children(self.render_toast())
             .into_any_element()
     }
@@ -2646,7 +2607,7 @@ impl RolanApp {
                 })))
                 .into_any_element(),
             Overlay::SnapshotRestore => {
-                let snaps = self.store.list_snapshots();
+                let snaps=self.jobs.snapshots.clone().unwrap_or_default();
                 div()
                     .flex()
                     .flex_col()
@@ -2662,7 +2623,7 @@ impl RolanApp {
                     .children(if snaps.is_empty() {
                         vec![div()
                             .text_color(theme.text_secondary())
-                            .child("暂无快照")
+                            .child(if self.jobs.snapshots.is_some(){"暂无快照"}else{"读取快照中…"})
                             .into_any_element()]
                     } else {
                         snaps
@@ -2859,7 +2820,7 @@ impl RolanApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择图标文件（png/jpg/ico）".into()),
+            prompt: Some("选择图标文件（PNG/JPG/ICO/EXE）".into()),
         });
         cx.spawn(async move |this, cx| {
             let outcome=receiver.await;

@@ -9,6 +9,7 @@ if ($smoke.ExitCode -ne 0) { throw "Application entry point failed: $($smoke.Exi
 Move-Item dist/desktop-smoke.txt .
 Get-Content desktop-smoke.txt
 if (!(Select-String -Path desktop-smoke.txt -Pattern 'GPUI desktop lifecycle completed' -Quiet)) { throw 'GPUI smoke did not finish' }
-if (@(Select-String -Path desktop-smoke.txt -SimpleMatch -Pattern 'dispatch_to_visible_and_focus_requested_us=').Count -ne 6) { throw 'Missing summon probes' }
+if (@(Select-String -Path desktop-smoke.txt -SimpleMatch -Pattern 'dispatch_to_visible_and_focus_requested_us=').Count -ne 31) { throw 'Missing summon probes' }
+if (@(Select-String -Path desktop-smoke.txt -SimpleMatch -Pattern 'gpui_synthetic_character_and_search_us=').Count -ne 31) { throw 'Missing GPUI input samples' }
 $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
 "$hash  pa-work-tools.exe" | Set-Content dist/SHA256SUMS -Encoding ascii

@@ -32,7 +32,7 @@ use anyhow::{ensure,Context as _,Result};
 
 type Point=(i32,i32);
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub enum Action {Hover,Press,Menu,Top,Home,Host,Close,Quit,Pick(String),Position(Point),Tick,Rows(Vec<(String,String)>)}
+pub enum Action {Hover,Press,Menu,Top,Home,Host,Close,Quit,Pick(String),Position(Point),Tick(Instant),Rows(Vec<(String,String)>)}
 static QUEUE:Mutex<Vec<Action>>=Mutex::new(vec![]);
 fn emit(action:Action){QUEUE.lock().unwrap().push(action);wake();}
 pub fn collect()->Vec<Action>{std::mem::take(&mut *QUEUE.lock().unwrap())}
@@ -163,7 +163,7 @@ impl Surface {
             }
             let mut actual=RECT::default();
             ensure!(GetWindowRect(hwnd,&mut actual)!=0 && (actual.right-actual.left,actual.bottom-actual.top)==(w,h),"系统未接受浮窗物理尺寸");
-            if self.kind==Kind::Ball && resize {
+            if self.kind==Kind::Ball && (resize || w!=r.width() || h!=r.height()) {
                 let region=CreateEllipticRgn(0,0,w,h);
                 ensure!(!region.is_null(),"创建圆形命中区失败");
                 if PtInRegion(region,0,0)!=0 || PtInRegion(region,w/2,h/2)==0 || SetWindowRgn(hwnd,region,1)==0{
@@ -172,17 +172,24 @@ impl Surface {
             }
             if self.current.is_none(){ShowWindow(hwnd,SW_SHOWNOACTIVATE);}
             ensure!(IsWindowVisible(hwnd)!=0 && GetWindowLongPtrW(hwnd,GWL_EXSTYLE)&WS_EX_NOACTIVATE as isize!=0,"浮窗不可见或有激活风险");
-            self.current=Some((r,top));
+            ensure!(GetWindowRect(hwnd,&mut actual)!=0 && (actual.right-actual.left,actual.bottom-actual.top)==(w,h),"显示后尺寸不符");
+            self.current=Some((Rect::from_size(actual.left,actual.top,w,h),top));
         }
         Ok(())
     }
 }
 
+// A 1s session refresh must never defer a 15ms drag. A superseded
+// timer may wake once but its stale deadline cannot spawn a second loop.
+fn arm_earlier(armed:&mut Option<Instant>,deadline:Instant)->bool{
+    if armed.is_some_and(|current|current<=deadline){return false;}
+    *armed=Some(deadline);true
+}
 struct Drag{start:Point, origin:Point, moved:bool}
 pub struct Deck {
     ball:Surface,list:Surface,menu:Surface,screens:MonitorSet,
     prefs:Options, enabled:bool,top:bool,menu_open:bool,expanded:bool,
-    last:Instant,drag:Option<Drag>,down:bool,armed:bool,scan:bool,last_scan:Option<Instant>,
+    last:Instant,drag:Option<Drag>,down:bool,armed:Option<Instant>,scan:bool,last_scan:Option<Instant>,live_position:Option<Point>,
     rows:Vec<(String,String)>,dirty:bool,forced_collapse:bool,
 }
 impl Deck {
@@ -191,7 +198,7 @@ impl Deck {
         let list=Surface::open(Kind::List,cx).await?;
         let menu=Surface::open(Kind::Menu,cx).await?;
         Ok(Self{ball,list,menu,screens:monitors::enumerate(),prefs:Options::default(),enabled:false,
-            top:true,menu_open:false,expanded:false,last:Instant::now(),drag:None,down:false,armed:false,
+            top:true,menu_open:false,expanded:false,last:Instant::now(),drag:None,down:false,armed:None,live_position:None,
             scan:false,last_scan:None,rows:vec![],dirty:true,forced_collapse:false})
     }
     pub fn refresh(&mut self){
@@ -201,8 +208,12 @@ impl Deck {
     pub fn configure(&mut self,enabled:bool,prefs:&Options){
         if self.enabled!=enabled || self.prefs!=*prefs {
             self.enabled=enabled;
+            // A drag uses live coordinates independent of the asynchronous
+            // settings transaction. Replaying the previous snapshot must not
+            // snap the window back between mouse-down and persisted mouse-up.
+            if !enabled || self.prefs.position!=prefs.position{self.live_position=None;}
             self.prefs=prefs.clone();self.dirty=true;
-            if !enabled {self.collapse();self.drag=None;self.rows.clear();self.last_scan=None;}
+            if !enabled {self.collapse();self.armed=None;self.drag=None;self.rows.clear();self.last_scan=None;}
             if enabled && prefs.always_show_tabs {self.forced_collapse=false;}
         }
     }
@@ -210,11 +221,14 @@ impl Deck {
     fn list_open(&self)->bool{
         !self.menu_open && (self.expanded || (self.prefs.always_show_tabs && !self.forced_collapse))
     }
-    fn layout(&self)->Option<Layout>{geometry(&self.screens,self.prefs.position,self.rows.len())}
+    fn layout(&self)->Option<Layout>{geometry(&self.screens,self.live_position.or(self.prefs.position),self.rows.len())}
     /// UI events enter only through these typed decisions. A missed mouse-up is
     /// recovered by the drag timer, never by a process-wide keyboard hook.
     pub fn react(&mut self,action:Action)->Option<Action>{
-        if action==Action::Tick{self.armed=false;}
+        if let Action::Tick(deadline)=&action {
+            if self.armed!=Some(*deadline){return None;}
+            self.armed=None;
+        }
         if matches!(action,Action::Rows(_)){self.scan=false;}
         if !self.enabled{return None;}
         let layout=self.layout()?;
@@ -228,7 +242,7 @@ impl Deck {
             Action::Menu=>{self.menu_open=!self.menu_open;self.expanded=false;self.down=true;}
             Action::Top=>{self.top=!self.top;self.menu_open=false;self.dirty=true;}
             Action::Rows(rows)=>{if self.rows!=rows {self.rows=rows;self.dirty=true;}}
-            Action::Tick=>{
+            Action::Tick(_)=>{
                 let Some(point)=monitors::cursor_position() else{self.drag=None;self.menu_open=false;self.expanded=false;return None};
                 let (left,right)=unsafe{(GetAsyncKeyState(VK_LBUTTON as i32)<0,GetAsyncKeyState(VK_RBUTTON as i32)<0)};
                 if let Some(drag)=self.drag.as_mut(){
@@ -237,13 +251,13 @@ impl Deck {
                         let p=(drag.origin.0+point.0-drag.start.0,drag.origin.1+point.1-drag.start.1);
                         if let Some(screen)=self.screens.from_point(point.0,point.1){
                             let r=clamp(screen.work_rect,p,Kind::Ball.physical(0,screen.scale));
-                            self.prefs.position=Some((r.left,r.top));
+                            self.live_position=Some((r.left,r.top));
                         }
                     }
                     if !left {
                         let moved=drag.moved;
                         self.drag=None;
-                        return if moved {self.prefs.position.map(Action::Position)}else{Some(Action::Home)};
+                        return if moved {self.live_position.map(Action::Position)}else{Some(Action::Home)};
                     }
                 }
                 if self.menu_open{
@@ -286,10 +300,11 @@ impl Deck {
             }).detach();
         }
         let delay=if self.drag.is_some(){15}else if self.menu_open{40}else if self.expanded{60}else if self.list_open(){1000}else{return Ok(())};
-        if !self.armed{
-            self.armed=true;
-            let timer=cx.background_executor().timer(Duration::from_millis(delay));
-            cx.background_executor().spawn(async move{timer.await;emit(Action::Tick);}).detach();
+        let delay=Duration::from_millis(delay);
+        let deadline=Instant::now()+delay;
+        if arm_earlier(&mut self.armed,deadline){
+            let timer=cx.background_executor().timer(delay);
+            cx.background_executor().spawn(async move{timer.await;emit(Action::Tick(deadline));}).detach();
         }
         Ok(())
     }
@@ -330,6 +345,14 @@ mod tests{
     fn screen(left:i32,scale:f32)->MonitorInfo{
         let bounds=Rect::from_size(left,0,1600,900);
         MonitorInfo{key:left.to_string(),monitor_rect:bounds,work_rect:bounds,scale,is_primary:left==0}
+    }
+    #[test] fn drag_preempts_list_refresh_but_no_duplicate_timer(){
+        let now=Instant::now();
+        let mut armed=None;
+        assert!(arm_earlier(&mut armed,now+Duration::from_secs(1)));
+        assert!(arm_earlier(&mut armed,now+Duration::from_millis(15)));
+        assert!(!arm_earlier(&mut armed,now+Duration::from_millis(60)));
+        assert_eq!(armed,Some(now+Duration::from_millis(15)));
     }
     #[test] fn physical_rows_flip_drag_and_mixed_dpi(){
         let screens=MonitorSet::new(vec![screen(0,1.),screen(-1900,1.5)]);

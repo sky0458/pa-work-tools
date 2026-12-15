@@ -40,7 +40,7 @@ pub fn parse(input: &str) -> Result<Shortcut> {
                 .is_some_and(|n| n.parse::<u8>().is_ok_and(|n| (1..=12).contains(&n))),
         "请使用字母、数字、F1–F12、Space 或方向键"
     );
-    if (mods.len() == 1
+    if (mods.len()==1 && mods.contains("Ctrl") && key=="SPACE") || (mods.len() == 1
         && mods.contains("Super")
         && matches!(key, "Q" | "W" | "H" | "M" | "L" | "D" | "R" | "SPACE"))
         || (mods.len() == 1 && mods.contains("Alt") && key == "F4")
@@ -146,6 +146,7 @@ mod tests {
             "Alt+F4",
             "Control+Ctrl+A",
             "Meta+Space",
+            "Ctrl+Space",
             "Ctrl+F99",
         ] {
             assert!(parse(invalid).is_err(), "{invalid}");

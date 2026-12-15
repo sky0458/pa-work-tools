@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 面板内的动作与默认快捷键（PRD §8.4，已按 Windows 习惯重映射）。
 //!
 //! | 功能 | macOS | Windows / 本实现 |
@@ -71,6 +72,7 @@ pub fn bind_default_keys(cx: &mut App) {
     let ctx = Some(CONTEXT_PANEL);
     cx.bind_keys([
         KeyBinding::new("escape", HidePanel, ctx),
+        KeyBinding::new("escape", HidePanel, Some("RolanForm")),
         KeyBinding::new("enter", Activate, ctx),
         KeyBinding::new("up", MoveUp, ctx),
         KeyBinding::new("down", MoveDown, ctx),

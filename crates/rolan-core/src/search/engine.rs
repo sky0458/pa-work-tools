@@ -216,42 +216,46 @@ impl SearchEngine {
             QueryMode::Empty | QueryMode::Command(_) => return Vec::new(),
             QueryMode::Text(q) => q.to_lowercase(),
         };
-        let mut hits: Vec<SearchHit> = Vec::new();
-        for entry in &self.entries {
-            if let Some(match_kind) = match_entry(entry, &query) {
-                let mut score = match_kind.base_score() + usage_bonus(&entry.usage);
-                // 已安装应用排在同类面板项目之后
-                if entry.source == HitSource::InstalledApp {
-                    score -= 150;
-                }
-                // 名称越短越贴合查询
-                score -= (entry.name.chars().count() as i64).min(40) / 2;
-                hits.push(SearchHit {
-                    item_id: entry.item_id.clone(),
-                    group_id: entry.group_id.clone(),
-                    name: entry.name.clone(),
-                    subtitle: entry.subtitle.clone(),
-                    kind: entry.kind,
-                    source: entry.source,
-                    match_kind,
-                    score,
-                });
+        // Rank references, not cloned strings. In a broad 2,000-item prefix
+        // search only the visible result cap should allocate names/subtitles.
+        let ascii=query.bytes().all(|c|c.is_ascii_alphanumeric());
+        let now=crate::now_unix();
+        let mut ranks=Vec::with_capacity(self.entries.len().min(2048));
+        for (index,entry) in self.entries.iter().enumerate() {
+            if let Some(kind)=match_entry(entry,&query,ascii){
+                let mut score=kind.base_score()+usage_bonus(&entry.usage,now);
+                if entry.source==HitSource::InstalledApp {score-=150;}
+                score-=entry.name.chars().take(40).count() as i64/2;
+                ranks.push((index,score,kind));
             }
         }
-        hits.sort_by(|a, b| {
-            b.score
-                .cmp(&a.score)
-                .then_with(|| a.match_kind.cmp(&b.match_kind))
-                .then_with(|| a.name.cmp(&b.name))
-        });
-        if limit > 0 && hits.len() > limit {
-            hits.truncate(limit);
+        type Rank=(usize,i64,MatchKind);
+        let by_rank=|a:&Rank,b:&Rank|{
+            b.1.cmp(&a.1).then_with(||a.2.cmp(&b.2))
+                .then_with(||self.entries[a.0].name.cmp(&self.entries[b.0].name))
+                .then_with(||a.0.cmp(&b.0))
+        };
+        if limit>0 && ranks.len()>limit{
+            ranks.select_nth_unstable_by(limit,by_rank);
+            ranks.truncate(limit);
         }
-        hits
+        ranks.sort_unstable_by(by_rank);
+        ranks.into_iter().map(|(index,score,match_kind)|{
+            let entry=&self.entries[index];
+            SearchHit{item_id:entry.item_id.clone(),group_id:entry.group_id.clone(),
+                name:entry.name.clone(),subtitle:entry.subtitle.clone(),kind:entry.kind,
+                source:entry.source,match_kind,score}
+        }).collect()
+    }
+
+    pub(crate) fn update_usage(&mut self,item:&Item){
+        if let Some(entry)=self.entries.iter_mut().find(|e|e.source==HitSource::Panel && e.item_id==item.id){
+            entry.usage=item.usage.clone();
+        }
     }
 }
 
-fn match_entry(entry: &Entry, query: &str) -> Option<MatchKind> {
+fn match_entry(entry: &Entry, query: &str, ascii:bool) -> Option<MatchKind> {
     let name = &entry.index.lowered;
     if name == query {
         return Some(MatchKind::NameExact);
@@ -263,7 +267,7 @@ fn match_entry(entry: &Entry, query: &str) -> Option<MatchKind> {
         return Some(MatchKind::NameSubstring);
     }
     // 拼音只在查询是纯 ASCII 字母数字时才有意义
-    if query.chars().all(|c| c.is_ascii_alphanumeric()) {
+    if ascii {
         if entry.index.initials.iter().any(|s| s.starts_with(query)) {
             return Some(MatchKind::InitialsPrefix);
         }
@@ -284,12 +288,12 @@ fn match_entry(entry: &Entry, query: &str) -> Option<MatchKind> {
 }
 
 /// “使用频率 + 最近使用”加权（PRD §5.4.2）。
-fn usage_bonus(usage: &Usage) -> i64 {
+fn usage_bonus(usage: &Usage,now:i64) -> i64 {
     let freq = (usage.launch_count.min(50) as i64) * 4;
     let recency = match usage.last_launched_at {
         None => 0,
         Some(ts) => {
-            let age = crate::now_unix().saturating_sub(ts).max(0);
+            let age = now.saturating_sub(ts).max(0);
             match age {
                 0..=3_600 => 120,          // 1 小时内
                 3_601..=86_400 => 80,      // 1 天内
@@ -321,6 +325,33 @@ mod tests {
         (engine, ids)
     }
 
+    #[test]
+    fn ranked_search_2000_items_keeps_stable_order_and_latency(){
+        let mut engine=SearchEngine::default();
+        let names=["音乐","重庆","Visual Studio Code","QQ"];
+        for index in 0..2000 {
+            let name=names[index%names.len()];
+            let mut item=Item::new(name,ItemKind::App,format!(r"C:\Samples\{index}.exe"));
+            item.id=Id::from_raw(format!("synthetic-{index}"));
+            engine.index_item(&Id::from_raw(format!("g-{}",index%7)),&item);
+        }
+        let queries=["yinyue","chongqing","vsc","qq"];
+        let mut timings=Vec::new();
+        for _ in 0..15{
+            for q in queries{
+                let start=std::time::Instant::now();
+                let hits=engine.search(q,60);
+                timings.push(start.elapsed().as_micros());
+                assert_eq!(hits.len(),60);
+                let full=engine.search(q,0);
+                assert_eq!(hits.as_slice(),&full[..60],"top-k must equal stable full search");
+            }
+        }
+        timings.sort_unstable();
+        let p95=timings[(timings.len()*95).div_ceil(100)-1];
+        println!("rolan_index_search items=2000 samples={} p50_us={} p95_us={} max_us={} (index only, not presentation)",timings.len(),timings[timings.len()/2],p95,timings.last().unwrap());
+        if !cfg!(debug_assertions){assert!(p95<=50_000,"index alone exceeded 50ms");}
+    }
     #[test]
     fn query_mode_parsing() {
         assert_eq!(QueryMode::parse(""), QueryMode::Empty);

@@ -40,7 +40,19 @@ fn main()->anyhow::Result<()>{
     let sources=if smoke{migration::Sources::default()}else{migration::Sources::detect(&root)};
     let base=std::env::current_exe()?.parent().map(|p|p.to_owned()).filter(|p|!smoke&&p.join("portable.flag").is_file()).unwrap_or_else(||root.clone());
     let paths=DataPaths::with_root(base.join("Launcher"));
-    let (store,_,warnings)=AppStore::load(Repository::new(paths.clone()));
+    let repository=Repository::new(paths.clone());
+    if smoke{
+        // Only the private temporary profile above is populated. No real file,
+        // app, credential, network endpoint, receiver or user hotkey is used.
+        use rolan_core::model::{Database,Item,ItemKind};
+        let mut db=Database::first_run();
+        db.settings.onboarding_done=true;
+        db.settings.search.search_installed_apps=false;
+        db.settings.general.fetch_favicons=false;
+        db.groups[0].items=(0..2000).map(|n|Item::new(format!("Quick {n:04}"),ItemKind::Url,format!("https://example.invalid/{n}"))).collect();
+        repository.save(&mut db)?;
+    }
+    let (store,_,warnings)=AppStore::load(repository);
     let wake=rolan_platform_windows::listen();
     let desk=Arc::new(Desk::start(root,login));
     if !smoke{desk.activate(false);}
@@ -90,12 +102,17 @@ fn main()->anyhow::Result<()>{
                     let weak=cx.weak_entity();
                     win.on_window_should_close(cx,move |w,cx|{
                         let _=weak.update(cx,|h,cx|{
-                            if tray{h.hide(w,cx);}else{h.tray(TrayCommand::Quit,w,cx);rolan_platform_windows::wake();}
+                            if h.tray_ready{h.hide(w,cx);}else{h.tray(TrayCommand::Quit,w,cx);rolan_platform_windows::wake();}
                         });
                         false
                     });
                     if let Ok(root)=panel.entity(cx){
-                        cx.observe(&root,|h,_,cx|{if h.shown{cx.notify();}}).detach();
+                        let mut seen=None;
+                        cx.observe(&root,move |h,panel,cx|{
+                            let p=panel.read(cx);
+                            let projection=(p.store.revision(),p.restricted());
+                            if seen.replace(projection)!=Some(projection) && h.shown{cx.notify();}
+                        }).detach();
                     }
                     home::Home::new(host,panel,signal,sources,cx)
                 })
@@ -116,16 +133,39 @@ fn main()->anyhow::Result<()>{
                     cx.background_executor().timer(std::time::Duration::from_millis(90)).await;
                 }
                 main.update(cx,|h,w,cx|h.hide(w,cx)).unwrap();
-                for index in 0..6{
+                let shell_ready=panel.update(cx,|p,_,_|p.services.tray.poll_commands().into_iter().find_map(|c|if let TrayCommand::Presence(v)=c{Some(v)}else{None})).unwrap();
+                report.push_str(&format!("\ntray_dispatch={tray} shell_icon_ack={shell_ready:?}"));
+                let mut sample_us=Vec::new();
+                for index in 0..31{
                     let at=std::time::Instant::now();
                     panel.update(cx,|p,w,cx|{
                         p.show_panel(None);p.focus_panel(w,cx);cx.notify();
                         assert!(p.session.is_visible()&&p.services.window.is_visible(p.native_window.unwrap()));
                     }).unwrap();
                     report.push_str(&format!("\nsummon[{index}] dispatch_to_visible_and_focus_requested_us={}",at.elapsed().as_micros()));
-                    cx.background_executor().timer(std::time::Duration::from_millis(130)).await;
-                    panel.update(cx,|p,_,_|{p.hide_panel();}).unwrap();
+                    // Exercise GPUI's Windows input handler, not an OS-wide
+                    // input hook or keyboard injection. No other window sees it.
+                    let window:gpui::AnyWindowHandle=panel.into();
+                    loop{
+                        window.update(cx,|_,win,app|{
+                            win.dispatch_keystroke(gpui::Keystroke::parse("q").unwrap(),app);
+                        }).unwrap();
+                        let accepted=panel.update(cx,|p,_,_|p.session.query()=="q" && p.session.hits().len()==60).unwrap();
+                        if accepted {break;}
+                        assert!(at.elapsed()<std::time::Duration::from_secs(2),"panel input did not become ready");
+                        cx.background_executor().timer(std::time::Duration::from_millis(5)).await;
+                    }
+                    let us=at.elapsed().as_micros();
+                    sample_us.push(us);
+                    report.push_str(&format!("\nsummon[{index}] gpui_synthetic_character_and_search_us={us}"));
+                    cx.background_executor().timer(std::time::Duration::from_millis(65)).await;
+                    panel.update(cx,|p,_,cx|{p.hide_panel();cx.notify();}).unwrap();
+                    cx.background_executor().timer(std::time::Duration::from_millis(32)).await;
                 }
+                let first=sample_us[0];
+                sample_us.sort_unstable();
+                report.push_str(&format!("\nGPUI synthetic samples={} items=2000 first_us={first} p50_us={} p95_us={} max_us={}",
+                    sample_us.len(),sample_us[sample_us.len()/2],sample_us[(sample_us.len()*95).div_ceil(100)-1],sample_us.last().unwrap()));
                 panel.update(cx,|p,_,_|{p.save_before_exit();p.services.tray.remove();}).unwrap();
                 report.push_str("\nGPUI desktop lifecycle completed; no 17763, visual or true input latency claim\n");
                 if std::env::var_os("GITHUB_ACTIONS").is_some(){std::fs::write("desktop-smoke.txt",report).unwrap();}
@@ -201,8 +241,8 @@ fn main()->anyhow::Result<()>{
                 }
                 if refresh{
                     let _=panel.update(cx,|p,_,cx|{
-                        p.refresh_monitors();p.restore_position(false);
-                        p.set_system_dark(p.services.backdrop.system_is_dark());cx.notify();
+                        p.refresh_monitors();if !p.dock.is_docked(){p.restore_position(false);}
+                        let dark=p.services.backdrop.system_is_dark();if !p.set_system_dark(dark){p.refresh_theme();}cx.notify();
                     });
                 }
                 if enabled && deck.is_none(){
@@ -240,6 +280,15 @@ fn bind_lifecycle(panel:&mut RolanApp,win:&mut Window,cx:&mut Context<RolanApp>)
     }).detach();
     cx.observe_window_bounds(win,|panel,win,_|{
         if !panel.session.is_visible() || panel.is_peeking(){return;}
+        if let Some(hwnd)=panel.native_window{
+            let mut r=windows_sys::Win32::Foundation::RECT::default();
+            // SAFETY: observer is attached to this live GPUI window.
+            if unsafe{windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd as _,&mut r)}!=0{
+                let physical=rolan_core::geometry::Rect::from_size(r.left,r.top,r.right-r.left,r.bottom-r.top);
+                if panel.remember_physical(physical){panel.save_if_changed(false);}
+                return;
+            }
+        }
         let b=win.bounds();
         let logical=rolan_core::geometry::Rect::from_size(
             f32::from(b.origin.x).round() as i32,f32::from(b.origin.y).round() as i32,

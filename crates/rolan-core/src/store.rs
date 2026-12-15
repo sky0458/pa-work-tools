@@ -286,11 +286,17 @@ impl AppStore {
 
     /// 批量删除（框选后 Delete，PRD §5.1.3c）。
     pub fn remove_items(&mut self, item_ids: &[Id]) -> usize {
-        let mut removed = 0;
-        for id in item_ids {
-            if self.remove_item(id) {
-                removed += 1;
-            }
+        let ids:std::collections::HashSet<_>=item_ids.iter().collect();
+        let mut removed=0;
+        let mut changed=Vec::new();
+        for group in &mut self.db.groups{
+            let n=group.items.len();
+            group.items.retain(|item|!ids.contains(&item.id));
+            if group.items.len()!=n{removed+=n-group.items.len();changed.push(group.id.clone());}
+        }
+        if removed>0 {
+            self.mark_dirty();self.reindex();
+            for id in changed{self.emit(StoreEvent::ItemsChanged(id));}
         }
         removed
     }
@@ -371,11 +377,26 @@ impl AppStore {
         if self.db.group_index(target_group).is_none() {
             return 0;
         }
-        let mut moved = 0;
-        for id in item_ids {
-            if self.move_item_to_group(id, target_group) {
-                moved += 1;
+        let ids:std::collections::HashSet<_>=item_ids.iter().collect();
+        let mut picked=std::collections::HashMap::new();
+        let mut changed=Vec::new();
+        for group in &mut self.db.groups{
+            if &group.id==target_group || !group.items.iter().any(|i|ids.contains(&i.id)){continue;}
+            changed.push(group.id.clone());
+            let source=std::mem::take(&mut group.items);
+            group.items.reserve(source.len());
+            for item in source{
+                if ids.contains(&item.id){picked.insert(item.id.clone(),item);}
+                else{group.items.push(item);}
             }
+        }
+        let moved=picked.len();
+        if moved>0{
+            let target=self.db.group_mut(target_group).unwrap();
+            target.items.extend(item_ids.iter().filter_map(|id|picked.remove(id)));
+            self.mark_dirty();self.reindex();
+            for id in changed{self.emit(StoreEvent::ItemsChanged(id));}
+            self.emit(StoreEvent::ItemsChanged(target_group.clone()));
         }
         moved
     }
@@ -386,9 +407,9 @@ impl AppStore {
             return false;
         };
         self.db.groups[gi].items[ii].record_launch();
+        self.engine.update_usage(&self.db.groups[gi].items[ii]);
         let gid = self.db.groups[gi].id.clone();
         self.mark_dirty();
-        self.reindex();
         self.emit(StoreEvent::ItemsChanged(gid));
         true
     }

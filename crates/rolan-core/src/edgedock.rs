@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 贴边吸附自动隐藏的状态机（PRD §5.3.2）。
 //!
 //! 行为：面板拖到屏幕左/右/上边缘吸附并收起，保留 3px 感应条；
@@ -92,6 +93,14 @@ impl EdgeDockController {
         self.phase = DockPhase::Concealed;
         self.pending_since = None;
         DockAction::Conceal(concealed_rect(edge, monitor, revealed, PEEK_DIP))
+    }
+
+    /// Explicit keyboard or window commands change visibility, not the saved anchor.
+    pub fn set_revealed(&mut self,visible:bool,monitor:&MonitorInfo)->Option<Rect>{
+        let rect=if visible{self.revealed_rect(monitor)?}else{self.concealed_rect(monitor)?};
+        self.phase=if visible{DockPhase::Revealed}else{DockPhase::Concealed};
+        self.pending_since=None;
+        Some(rect)
     }
 
     /// 解除吸附，恢复完整显示。
@@ -452,6 +461,16 @@ mod tests {
         assert!(c.undock(&m).is_none(), "重复解除吸附应无动作");
     }
 
+    #[test]
+    fn explicit_keyboard_summon_keeps_docked_edge(){
+        let m=monitor();let mut c=EdgeDockController::default();
+        c.dock(ScreenEdge::Right,&m,panel());
+        assert_eq!(c.set_revealed(true,&m),c.revealed_rect(&m));
+        assert_eq!(c.phase(),DockPhase::Revealed);
+        assert_eq!(c.set_revealed(false,&m),c.concealed_rect(&m));
+        assert_eq!(c.phase(),DockPhase::Concealed);
+        assert_eq!(c.edge(),Some(ScreenEdge::Right));
+    }
     #[test]
     fn rebind_after_cross_monitor_drag_uses_new_monitor_dpi() {
         // PRD §5.3.2：跨屏拖动时感应条必须重建

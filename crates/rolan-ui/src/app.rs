@@ -187,6 +187,8 @@ pub struct RolanApp {
     pub tab_scroll: f32,
     /// 项目编辑草稿
     pub item_editor: Option<ItemEditorState>,
+    pub(crate) edit_fields:Vec<(EditorField,gpui::Entity<crate::field::Field>)>,
+    pub(crate) filter_field:Option<gpui::Entity<crate::field::Field>>,
     /// 勾选导入状态
     pub app_import: Option<AppImportState>,
     /// 浮层
@@ -243,6 +245,7 @@ impl RolanApp {
             scroll_top: 0.0,
             tab_scroll: 0.0,
             item_editor: None,
+            edit_fields:Vec::new(),filter_field:None,
             app_import: None,
             overlay: None,
             settings_tab: SettingsTab::General,
@@ -258,7 +261,7 @@ impl RolanApp {
         };
         // 面板初始为隐藏：窗口先离屏渲染一次（PRD §5.1.7），
         // 由组合根决定是立刻呼出还是保持隐藏（`--autostart`）。
-        app.register_hotkeys();
+        app.refresh_theme();app.register_hotkeys();
         app
     }
 
@@ -267,6 +270,9 @@ impl RolanApp {
     /// 重新解析主题（设置变更或系统深浅色变化后调用）。
     pub fn refresh_theme(&mut self) {
         self.theme = UiTheme::resolve(&self.store.settings().appearance, self.system_is_dark);
+        if self.store.settings().appearance.accent_override.is_none(){
+            if let Some(accent)=self.services.backdrop.system_accent_color(){self.theme.palette.accent=accent;}
+        }
     }
 
     /// 是否应该播放动效（PRD §5.3.6：遵循系统"动画效果"开关）。
@@ -294,6 +300,19 @@ impl RolanApp {
             (logical.width() as f32 * monitor.scale).round() as i32,
             (logical.height() as f32 * monitor.scale).round() as i32,
         );
+        self.remember_on(physical,monitor)
+    }
+
+    /// Coordinates from a PMv2 HWND are already physical. Never rescale the
+    /// entire virtual desktop by the scale of the monitor under the pointer.
+    pub fn remember_physical(&mut self,physical:Rect)->bool{
+        if self.dock.is_docked() || physical.width()<=0 || physical.height()<=0{return false;}
+        let (x,y)=physical.center();
+        let Some(monitor)=self.monitors.from_point(x,y).cloned() else{return false;};
+        self.remember_on(physical,monitor)
+    }
+
+    fn remember_on(&mut self,physical:Rect,monitor:rolan_core::geometry::MonitorInfo)->bool{
         let next = rolan_core::geometry::capture_panel_geometry(physical, &monitor);
         if rolan_core::geometry::geometry_is_close(&next, &self.store.settings().panel) {
             // 即便几何未变到持久化阈值，拖到边缘仍可能需要吸附
@@ -477,7 +496,11 @@ impl RolanApp {
         let lock = self.store.settings().general.lock_when_hidden;
         let was_hidden = !self.session.is_visible();
         if was_hidden {
-            self.restore_position(true);
+            if let Some(m)=self.current_monitor().cloned().filter(|_|self.dock.is_docked()){
+                if let (Some(h),Some(r))=(self.native_window,self.dock.set_revealed(true,&m)){
+                    self.services.window.set_bounds(h,r);
+                }
+            }else{self.restore_position(true);}
             self.session.show(foreground, lock);
         }
         if was_hidden {
@@ -507,6 +530,9 @@ impl RolanApp {
         if let Some(handle) = self.native_window {
             self.services.window.hide(handle);
         }
+        if let Some(m)=self.current_monitor().cloned().filter(|_|self.dock.is_docked()){
+            self.dock.set_revealed(false,&m);
+        }
         let restore = self.session.hide();
         if let Some(window) = restore {
             if !self.services.foreground.restore(window) {
@@ -521,7 +547,6 @@ impl RolanApp {
         if self.session.is_visible() && !self.is_peeking() {
             self.hide_panel();
         } else {
-            if self.is_peeking(){self.undock();}
             self.show_panel(foreground);
         }
     }
@@ -551,7 +576,7 @@ impl RolanApp {
             return cached.clone();
         }
         if self.jobs.request_icon(key.clone(),request.clone()) {
-            if self.icon_file_memo.len()>=2048 {self.icon_file_memo.retain(|_,v| v.is_none());}
+            if self.icon_file_memo.len()>=2048 {self.icon_file_memo.clear();}
             self.icon_file_memo.insert(key,None);
         }
         None
@@ -650,7 +675,7 @@ impl RolanApp {
     /// 根据容器宽度更新列数与摊宽后的单元格宽。
     pub fn update_columns(&mut self, available_width: f32) -> bool {
         let (cell_w, cell_h) = self.theme.cell_size();
-        let m = GridMetrics::justified(
+        let mut m = GridMetrics::justified(
             available_width,
             f32::from(cell_w),
             f32::from(cell_h),
@@ -658,6 +683,10 @@ impl RolanApp {
             tokens::PANEL_PADDING,
             tokens::GRID_MAX_STRETCH,
         );
+        if self.store.settings().appearance.layout==rolan_core::model::LayoutDirection::Vertical{
+            m.columns=1;
+            m.cell_width=(available_width-2.*tokens::PANEL_PADDING).max(1.);
+        }
         if m.columns == self.grid_columns
             && (m.cell_width - self.grid_cell_width).abs() < 0.25
         {
@@ -970,6 +999,8 @@ impl RolanApp {
             self.warn("项目不存在".to_string());
             return;
         };
+        self.jobs.icon_pending=None;
+        self.edit_fields.clear();
         self.item_editor = Some(ItemEditorState::from_item(&item));
         self.screen = Screen::ItemEditor;
         self.overlay = None;
@@ -979,14 +1010,17 @@ impl RolanApp {
     /// 关闭编辑器回到面板。
     pub fn close_item_editor(&mut self) {
         self.item_editor = None;
+        self.edit_fields.clear();
         self.screen = Screen::Panel;
     }
 
     /// 保存编辑器草稿。
     pub fn save_item_editor(&mut self) -> bool {
+        if self.restricted() || self.store.settings().general.layout_locked{return false;}
         let Some(mut state) = self.item_editor.clone() else {
             return false;
         };
+        if self.jobs.icon_pending.is_some(){self.warn("图标处理中，请稍后保存");return false;}
         if !state.validate() {
             self.item_editor = Some(state);
             return false;
@@ -1010,6 +1044,7 @@ impl RolanApp {
         });
         self.register_hotkeys();
         self.item_editor = None;
+        self.edit_fields.clear();
         self.screen = Screen::Panel;
         self.info("已保存".to_string());
         true
@@ -1021,36 +1056,12 @@ impl RolanApp {
         let Some(state) = self.item_editor.as_mut() else {
             return;
         };
-        let id = state.item_id.clone();
-        if self.store.relocate_item(&id, path.clone()) {
-            state.target = path;
-            state.is_broken = false;
-            state.error = None;
-            self.info("已重新定位".to_string());
-        }
-    }
-
-    /// 编辑器内更换自定义图标（复制到 Icons/ 后记文件名）。
-    pub fn apply_custom_icon(&mut self, source: &std::path::Path) {
-        let Some(state) = self.item_editor.as_mut() else {
-            return;
-        };
-        let Some(paths) = self.store.paths() else {
-            state.error = Some("无数据目录，无法保存图标".into());
-            return;
-        };
-        let ext = source
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("png");
-        let file_name = format!("{}-{}.{}", state.item_id.as_str(), rolan_core::now_unix(), ext);
-        let dest = paths.icon_path(&file_name);
-        if let Err(err) = std::fs::copy(source, &dest) {
-            state.error = Some(format!("复制图标失败：{err}"));
-            return;
-        }
-        state.custom_icon = Some(file_name);
-        state.error = None;
+        if !state.kind.is_filesystem(){return;}
+        state.target=path;
+        state.is_broken=false;
+        state.error=None;
+        self.edit_fields.clear();
+        self.info("已更改目标，保存后生效");
     }
 
     /// 打开勾选导入页（扫描后展示列表）。
@@ -1172,7 +1183,7 @@ impl RolanApp {
     /// 结束引导：标记完成并落盘，避免下次再弹。
     pub fn finish_onboarding(&mut self) {
         self.update_settings(|s| s.onboarding_done = true);
-        self.store.save_now();
+        self.queue_snapshot(false);
         self.screen = Screen::Panel;
     }
 
@@ -1226,7 +1237,11 @@ impl RolanApp {
             return;
         };
         let action = self.dock.dock(edge, &monitor, panel);
-        self.apply_dock_action(action);
+        if self.session.is_visible(){
+            if let (Some(h),Some(r))=(self.native_window,self.dock.set_revealed(true,&monitor)){
+                self.services.window.set_bounds(h,r);
+            }
+        }else{self.apply_dock_action(action);}
         self.update_settings(|s| s.summon.edge_dock.docked_edge = Some(edge));
     }
 
@@ -1264,7 +1279,7 @@ impl RolanApp {
         };
         // 排序模式与拖拽中冻结（PRD §5.1.3b）
         let frozen = self.session.mode() == PanelMode::Reorder || self.session.is_reordering() || self.reorder_mod_held
-            || self.jobs.verifying||self.jobs.dialog||self.jobs.pending.is_some()||self.screen!=Screen::Panel;
+            || self.jobs.verifying||self.jobs.dialog||self.jobs.pending.is_some()||(self.session.is_visible() && self.screen!=Screen::Panel);
         if self.should_suppress_for_fullscreen(){return false;}
         // 每次 tick 前刷新鼠标坐标（不装钩子，只主动查询）
         self.cursor_position = self.services.window.cursor_position();
@@ -1329,7 +1344,7 @@ impl RolanApp {
 
     /// 退出前落盘。
     pub fn save_before_exit(&mut self) {
-        self.save_if_changed(false);self.jobs.shutdown();
+        self.queue_snapshot(false);self.jobs.shutdown();
     }
 
     // ---------------- 鼠标 ----------------
@@ -1392,6 +1407,7 @@ impl RolanApp {
         if event.pressed_button == Some(MouseButton::Left) {
             // 拖动过程中实时复核：漏掉 modifiers_changed 也能起拖
             if self.session.reorder.is_none()
+                && !self.store.settings().general.layout_locked
                 && reorder_modifier_held(
                     event.modifiers.alt,
                     event.modifiers.platform,
@@ -1518,57 +1534,19 @@ impl RolanApp {
             return;
         }
 
-        // 项目编辑器：热键捕获 / 字段输入
+        // Text goes through Field's EntityInputHandler and the Windows IME.
+        // Key names are only inspected during an explicit hotkey recording.
         if self.screen == Screen::ItemEditor {
-            if let Some(ed) = self.item_editor.as_mut() {
-                if ed.capturing_hotkey {
-                    let key = event.keystroke.key.as_str();
-                    let mods = &event.keystroke.modifiers;
-                    if let Some(hk) = hotkey_from_keystroke(
-                        key,
-                        mods.control,
-                        mods.alt,
-                        mods.shift,
-                        mods.platform,
-                    ) {
-                        ed.set_captured_hotkey(hk);
-                        cx.notify();
-                    }
-                    return;
+            if let Some(ed)=self.item_editor.as_mut().filter(|ed|ed.capturing_hotkey){
+                let mods=&event.keystroke.modifiers;
+                if let Some(hk)=hotkey_from_keystroke(event.keystroke.key.as_str(),mods.control,mods.alt,mods.shift,mods.platform) {
+                    ed.set_captured_hotkey(hk);cx.notify();
                 }
-                let key = event.keystroke.key.as_str();
-                if key == "backspace" {
-                    ed.backspace();
-                    cx.notify();
-                    return;
-                }
-                if key.len() == 1 {
-                    if let Some(c) = key.chars().next() {
-                        ed.type_char(c);
-                        cx.notify();
-                    }
-                }
+                cx.stop_propagation();
             }
             return;
         }
-
-        // 勾选导入页：过滤框输入
-        if self.screen == Screen::AppImport {
-            if let Some(state) = self.app_import.as_mut() {
-                let key = event.keystroke.key.as_str();
-                if key == "backspace" {
-                    state.filter.pop();
-                    cx.notify();
-                } else if key.len() == 1 {
-                    if let Some(c) = key.chars().next() {
-                        state.filter.push(c);
-                        cx.notify();
-                    }
-                }
-            }
-            return;
-        }
-
+        if self.screen != Screen::Panel || self.overlay.is_some(){return;}
         if self.apply_reorder_modifiers(&event.keystroke.modifiers) {
             cx.notify();
         }
@@ -1594,7 +1572,7 @@ impl RolanApp {
         event: &ModifiersChangedEvent,
         cx: &mut Context<Self>,
     ) {
-        if self.apply_reorder_modifiers(&event.modifiers) {
+        if self.screen==Screen::Panel && !self.restricted() && self.jobs.pending.is_none() && self.apply_reorder_modifiers(&event.modifiers) {
             cx.notify();
         }
     }

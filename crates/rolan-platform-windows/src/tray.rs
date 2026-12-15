@@ -43,6 +43,7 @@ struct Shared {
     commands: Mutex<Vec<TrayCommand>>,
     notifications: Mutex<Vec<(String, String)>>,
     ready: AtomicBool,
+    availability:Mutex<rolan_platform::tray::Availability>,
 }
 
 /// Windows 托盘。
@@ -71,6 +72,7 @@ impl WindowsTray {
             commands: Mutex::new(Vec::new()),
             notifications: Mutex::new(Vec::new()),
             ready: AtomicBool::new(false),
+            availability:Mutex::default(),
         });
         let (tx, rx) = channel::<ControlMessage>();
         let hwnd_slot = Arc::new(Mutex::new(0isize));
@@ -120,6 +122,9 @@ impl Drop for WindowsTray {
 }
 
 impl TrayIcon for WindowsTray {
+    fn set_availability(&self,state:rolan_platform::tray::Availability){
+        if let Ok(mut v)=self.shared.availability.lock(){*v=state;}
+    }
     fn install(&mut self) -> anyhow::Result<()> {
         if !self.shared.ready.load(Ordering::Acquire) {
             anyhow::bail!("托盘消息窗口未就绪");
@@ -182,7 +187,7 @@ fn tray_loop(shared: Arc<Shared>, hwnd_slot: Arc<Mutex<isize>>, control: Receive
         if msg.message == taskbar_created && taskbar_created != 0 {
             if want_icon {
                 tracing::info!("检测到 TaskbarCreated，重建托盘图标");
-                add_icon(hwnd);
+                push_command(&shared,TrayCommand::Presence(add_icon(hwnd)));
             }
             continue;
         }
@@ -193,7 +198,7 @@ fn tray_loop(shared: Arc<Shared>, hwnd_slot: Arc<Mutex<isize>>, control: Receive
                     match cmd {
                         ControlMessage::Install => {
                             want_icon = true;
-                            add_icon(hwnd);
+                            push_command(&shared,TrayCommand::Presence(add_icon(hwnd)));
                         }
                         ControlMessage::Remove => {
                             want_icon = false;
@@ -218,7 +223,7 @@ fn tray_loop(shared: Arc<Shared>, hwnd_slot: Arc<Mutex<isize>>, control: Receive
                 match event {
                     WM_LBUTTONUP => push_command(&shared, TrayCommand::Toggle),
                     WM_RBUTTONUP => {
-                        if let Some(command) = show_context_menu(hwnd) {
+                        if let Some(command) = show_context_menu(hwnd,&shared) {
                             push_command(&shared, command);
                         }
                     }
@@ -259,7 +264,7 @@ fn base_icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
     }
 }
 
-fn add_icon(hwnd: HWND) {
+fn add_icon(hwnd: HWND)->bool {
     let mut data = base_icon_data(hwnd);
     data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     data.uCallbackMessage = WM_ROLAN_TRAY;
@@ -282,10 +287,9 @@ fn add_icon(hwnd: HWND) {
     if !ok.as_bool() {
         // 已存在时 NIM_ADD 会失败，改为 NIM_MODIFY
         // SAFETY: 同上
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
-        }
+        return unsafe { Shell_NotifyIconW(NIM_MODIFY,&data).as_bool() };
     }
+    true
 }
 
 fn delete_icon(hwnd: HWND) {
@@ -311,14 +315,17 @@ fn show_balloon(hwnd: HWND, title: &str, body: &str) {
     }
 }
 
-fn show_context_menu(hwnd: HWND) -> Option<TrayCommand> {
+fn show_context_menu(hwnd: HWND,shared:&Shared) -> Option<TrayCommand> {
+    let state=*shared.availability.lock().ok()?;
     // SAFETY: 创建弹出菜单，用完销毁
     let menu = unsafe { CreatePopupMenu() }.ok()?;
     for (index, command) in TrayCommand::MENU.iter().enumerate() {
-        let text = WideString::new(command.label());
+        let (label,enabled)=state.menu(*command);
+        let text = WideString::new(&label);
+        let flags=if enabled{MF_STRING}else{MF_STRING|windows::Win32::UI::WindowsAndMessaging::MF_GRAYED};
         // SAFETY: menu 有效，text 在调用期间保持有效
         unsafe {
-            let _ = AppendMenuW(menu, MF_STRING, MENU_ID_BASE + index, text.as_pcwstr());
+            let _ = AppendMenuW(menu, flags, MENU_ID_BASE + index, text.as_pcwstr());
         }
     }
     let mut point = windows::Win32::Foundation::POINT::default();

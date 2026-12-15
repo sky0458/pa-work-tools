@@ -49,7 +49,7 @@ jobs:
           cargo tree --workspace --locked --target x86_64-pc-windows-msvc > graph.txt
           if ($LASTEXITCODE -or (Select-String -Path graph.txt -Pattern 'tauri(-| )|wry v|webview2-com' -Quiet)) { throw 'Unexpected web runtime or unresolved graph' }
       - name: Native workspace tests (no real user profiles)
-        run: cargo test --release --workspace --all-targets --locked --no-fail-fast
+        run: cargo test --release --workspace --all-targets --locked --no-fail-fast -- --show-output
       - name: Windows only qualification package
         run: |
           cargo build --workspace --release --locked

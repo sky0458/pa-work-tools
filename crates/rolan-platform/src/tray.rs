@@ -9,6 +9,7 @@
 pub enum TrayCommand {
     /// 左键：呼出 / 隐藏
     Toggle,
+    Presence(bool),
     Workbench, Controller, Host, Power, Wheel, Refresh,
     OpenSettings,
     OpenDataFolder,
@@ -28,6 +29,7 @@ impl TrayCommand {
 
     pub fn label(self) -> &'static str {
         match self {
+            TrayCommand::Presence(_) => "托盘状态",
             TrayCommand::Workbench => "显示工作台",
             TrayCommand::Toggle => "快速启动",
             TrayCommand::Controller => "远程浮窗 · 显示 / 隐藏",
@@ -56,8 +58,27 @@ pub fn tray_icon_size(scale: f32) -> u32 {
         .unwrap_or(32)
 }
 
+/// Dispatchability, not the contents of private profiles or saved devices.
+#[derive(Clone,Copy,Debug,Default)]
+pub struct Availability{pub launcher:bool,pub remote:bool,pub controller:bool,pub wheel:bool,pub power:bool}
+impl Availability{
+    pub fn menu(self,command:TrayCommand)->(String,bool){
+        let enabled=match command{
+            TrayCommand::Toggle|TrayCommand::OpenDataFolder=>self.launcher,
+            TrayCommand::Controller|TrayCommand::Host=>self.remote,
+            TrayCommand::Power=>self.power,
+            TrayCommand::Wheel=>self.wheel,
+            _=>true,
+        };
+        let label=if command==TrayCommand::Controller{
+            if self.controller{"隐藏远程浮窗"}else{"显示远程浮窗"}
+        }else{command.label()};
+        if enabled{(label.to_owned(),true)}else{(format!("{label} · 未启用"),false)}
+    }
+}
 /// 托盘图标。
 pub trait TrayIcon: Send {
+    fn set_availability(&self,_state:Availability){}
     /// 安装 / 重建托盘图标。资源管理器重启后需再次调用。
     fn install(&mut self) -> anyhow::Result<()>;
     fn remove(&mut self);
@@ -102,6 +123,15 @@ impl TrayIcon for NoopTray {
 mod tests {
     use super::*;
 
+    #[test]
+    fn gated_modules_keep_a_path_to_settings(){
+        let state=Availability::default();
+        assert!(!state.menu(TrayCommand::Power).1);
+        assert!(!state.menu(TrayCommand::Host).1);
+        assert!(state.menu(TrayCommand::OpenSettings).1);
+        assert!(state.menu(TrayCommand::Workbench).1);
+        assert_eq!(Availability{remote:true,controller:true,..state}.menu(TrayCommand::Controller),("隐藏远程浮窗".to_owned(),true));
+    }
     #[test]
     fn menu_matches_prd() {
         let labels: Vec<&str> = TrayCommand::MENU.iter().map(|c| c.label()).collect();
