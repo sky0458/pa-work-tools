@@ -1296,7 +1296,6 @@ impl RolanApp {
                             })),
                     ),
             )
-            .children(self.render_toast())
     }
 
     // ---------------- 设置 ----------------
@@ -1349,7 +1348,6 @@ impl RolanApp {
                     .overflow_y_scroll()
                     .children(self.render_settings_body(tab, cx)),
             )
-            .children(self.render_toast())
     }
 
     fn render_settings_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2464,7 +2462,6 @@ impl RolanApp {
                     .gap(space(1.0))
                     .children(rows.into_iter().map(|row|div().flex_none().child(row))),
             )
-            .children(self.render_toast())
             .into_any_element()
     }
 
@@ -2578,7 +2575,6 @@ impl RolanApp {
                 }
                 rows
             })).flex_1().min_h_0())
-            .children(self.render_toast())
             .into_any_element()
     }
 
