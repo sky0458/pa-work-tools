@@ -70,8 +70,14 @@ async fn cycle_context(raw:u64,cx:&mut AsyncApp)->Result<()>{
     wait(cx,Duration::from_secs(2),"WM_CONTEXTMENU did not open an actual USER32 tray menu",|_|native_menu(raw)).await
 }
 fn invoke_native_menu_item(raw:u64,label:&str)->Result<()>{
-    use windows::{core::Interface,Win32::Foundation::HWND as RustHwnd,Win32::System::Variant::VARIANT,
-        Win32::UI::Accessibility::{AccessibleObjectFromWindow,IAccessible}};
+    use std::ffi::c_void;
+    use windows::{core::{GUID,HRESULT,Interface,s,w},
+        Win32::{Foundation::{FreeLibrary,HMODULE,HWND as RustHwnd},
+            System::{LibraryLoader::{GetProcAddress,LOAD_LIBRARY_SEARCH_SYSTEM32,LoadLibraryExW},Variant::VARIANT},
+            UI::Accessibility::IAccessible}};
+    struct TestOleAcc(HMODULE);
+    impl Drop for TestOleAcc { fn drop(&mut self){unsafe{let _=FreeLibrary(self.0);}} }
+    type GetAccessible=unsafe extern "system" fn(RustHwnd,u32,*const GUID,*mut *mut c_void)->HRESULT;
     let (_,thread)=owned(raw)?;
     ensure!(native_menu(raw)?,"no real native popup precedes accessibility invocation");
     let mut menu:HWND=std::ptr::null_mut();
@@ -80,12 +86,18 @@ fn invoke_native_menu_item(raw:u64,label:&str)->Result<()>{
     ensure!(!menu.is_null(),"USER32 popup window #32768 not found");
     owned(menu as u64)?;
     let _com=rolan_platform_windows::util::ComGuard::new();
+    // This only runs under --check-package. Do not add oleacc.dll to the
+    // ordinary loader's import table and bias the app's memory comparison.
+    let library=TestOleAcc(unsafe{LoadLibraryExW(w!("oleacc.dll"),None,LOAD_LIBRARY_SEARCH_SYSTEM32)}?);
+    let symbol=unsafe{GetProcAddress(library.0,s!("AccessibleObjectFromWindow"))}.context("system MSAA entry missing")?;
+    // SAFETY: exact system export signature from oleacc.h; library outlives every COM object below.
+    let accessible:GetAccessible=unsafe{std::mem::transmute(symbol)};
     let mut found=Vec::new();
     for id in [OBJID_CLIENT,OBJID_MENU,OBJID_WINDOW]{
         let mut acc=std::ptr::null_mut();
         // Query the system-generated accessibility object of the test's real
         // popup. No HWND outside this process and no synthesized system input.
-        if unsafe{AccessibleObjectFromWindow(RustHwnd(menu),id as u32,&IAccessible::IID,&mut acc)}.is_err()
+        if unsafe{accessible(RustHwnd(menu),id as u32,&IAccessible::IID,&mut acc)}.is_err()
             || acc.is_null(){continue;}
         let acc=unsafe{IAccessible::from_raw(acc)};
         let count=unsafe{acc.accChildCount()}.unwrap_or(0).min(64);
