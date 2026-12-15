@@ -269,9 +269,21 @@ async fn remove_confirmation(raw:u64,panel:Panel,cx:&mut AsyncApp,probe:&Package
     ensure!(panel.update(cx,|p,_,_|matches!(&p.jobs.pending,Some(Pending::Remove(ids)) if ids.as_slice()==std::slice::from_ref(id))
         && p.store.find_item(id).is_some())?,"menu did not stage precisely the right ID for confirmation");
     let decision=if confirm{CheckControl::Confirm}else{CheckControl::Cancel};
-    click(raw,physical(raw,live_control(probe,decision,cx).await?)?,false)?;
-    ensure!(panel.update(cx,|p,_,_|p.jobs.pending.is_none() && p.store.find_item(id).is_some()!=confirm)?,
-        "confirmation/cancel did not update the intended item");
+    probe.take_gate_input();
+    let target=physical(raw,live_control(probe,decision,cx).await?)?;
+    ensure!(open_and_focused(raw),"removal confirmation was not in the foreground");
+    send(raw,WM_MOUSEMOVE,0,mouse_coords(target.0,target.1))?;
+    wait(cx,SHORT).await;
+    down(raw,target,false)?;
+    wait(cx,Duration::from_millis(50)).await;
+    ensure!(panel.update(cx,|p,_,_|p.jobs.pending.is_some() && p.store.find_item(id).is_some())?,
+        "removal changed data before release");
+    up(raw,target,false)?;
+    let input=probe.take_gate_input();
+    let state=panel.update(cx,|p,_,_|(p.jobs.pending.is_some(),p.store.find_item(id).is_some(),
+        p.store.settings().general.layout_locked,p.restricted()))?;
+    ensure!(input==(Some(confirm),Some(confirm)) && !state.0 && state.1!=confirm,
+        "remove decision confirm={confirm} index={index} native_button={target:?} input(down,click)={input:?} state(pending,exists,locked,restricted)={state:?}");
     Ok(())
 }
 

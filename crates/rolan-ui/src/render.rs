@@ -54,6 +54,8 @@ pub enum CheckControl { RemoveRow, Confirm, Cancel, Pin }
 pub struct PackageControls{
     marks:Rc<Cell<[Option<Bounds<Pixels>>;4]>>,
     stale_blur:Rc<Cell<usize>>,
+    gate_press:Rc<Cell<Option<bool>>>,
+    gate_click:Rc<Cell<Option<bool>>>,
 }
 impl PackageControls {
     pub fn take(&self, control:CheckControl)->Option<Bounds<Pixels>> {
@@ -64,6 +66,9 @@ impl PackageControls {
     }
     pub fn stale_blur_count(&self)->usize{self.stale_blur.get()}
     pub fn record_stale_blur(&self){self.stale_blur.set(self.stale_blur.get()+1);}
+    pub fn take_gate_input(&self)->(Option<bool>,Option<bool>){
+        (self.gate_press.take(),self.gate_click.take())
+    }
 }
 
 #[derive(Clone)]
@@ -3001,6 +3006,30 @@ mod tests {
 }
 
 impl RolanApp {
+    fn gate_button(&self, label:&'static str, accepted:bool, cx:&mut Context<Self>)->impl IntoElement {
+        let theme=self.theme;
+        let control=if accepted{CheckControl::Confirm}else{CheckControl::Cancel};
+        div().id(if accepted{"rolan-gate-confirm"}else{"rolan-gate-cancel"})
+            .relative().h(px(34.)).min_w(px(86.)).px_2().rounded(radius_keycap())
+            .flex().items_center().justify_center().cursor_pointer()
+            .border_1().border_color(theme.separator())
+            .text_color(theme.accent()).hover(|e|e.bg(theme.cell_hover()))
+            .child(label)
+            .children(self.measure(control))
+            .when(self.package_controls.is_some(),|e|e.on_mouse_down(MouseButton::Left,
+                cx.listener(move|this,_,_,_|{
+                    if let Some(probe)=&this.package_controls{probe.gate_press.set(Some(accepted));}
+                })))
+            .on_click(cx.listener(move|this,_,_,cx|{
+                if let Some(probe)=&this.package_controls{probe.gate_click.set(Some(accepted));}
+                if this.restricted(){
+                    if accepted{this.authenticate();}else{this.hide_panel();}
+                }else{this.decide(accepted);}
+                cx.stop_propagation();
+                cx.notify();
+            }))
+    }
+
     /// Render an isolated root, not a translucent overlay: no underlying list,
     /// search events, keyboard actions, or hidden accessibility nodes survive.
     fn gate(&self,cx:&mut Context<Self>)->impl IntoElement {
@@ -3030,11 +3059,7 @@ impl RolanApp {
           }))
           .child(div().text_lg().child(title)).child(div().text_sm().child(body))
           .child(div().flex().gap_3()
-           .child(div().relative()
-               .child(self.action_row(no,cx.listener(|this,_,_,cx|{if this.restricted(){this.hide_panel();}else{this.decide(false);}cx.notify();})))
-               .children(self.measure(CheckControl::Cancel)))
-           .when(!yes.is_empty(),|d|d.child(div().relative()
-               .child(self.action_row(yes,cx.listener(|this,_,_,cx|{if this.restricted(){this.authenticate();}else{this.decide(true);}cx.notify();})))
-               .children(self.measure(CheckControl::Confirm)))))
+           .child(self.gate_button(no,false,cx))
+           .when(!yes.is_empty(),|d|d.child(self.gate_button(yes,true,cx))))
     }
 }
