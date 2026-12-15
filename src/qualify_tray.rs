@@ -103,7 +103,7 @@ fn invoke_native_menu_item(raw:u64,label:&str)->Result<()>{
         let count=unsafe{acc.accChildCount()}.unwrap_or(0).min(64);
         for i in 1..=count{
             let child=VARIANT::from(i);
-            let Ok(name)=unsafe{acc.get_accName(&child)}else{continue;};
+            let Ok(name)=(unsafe{acc.get_accName(&child)})else{continue;};
             let name=name.to_string();
             if name!=label {found.push(name);continue;}
             if unsafe{acc.accDoDefaultAction(&child)}.is_ok(){return Ok(());}
