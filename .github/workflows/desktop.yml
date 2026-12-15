@@ -1,0 +1,109 @@
+name: Desktop
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: desk-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  source:
+    name: Source boundary and dependency graph
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: python3 ci/source_policy.py
+      - name: Resolve once for all runners
+        run: |
+          if [ ! -f Cargo.lock ]; then cargo +stable generate-lockfile; fi
+          cargo +stable metadata --locked --format-version 1 --no-deps > /dev/null
+      - name: Prepare style review without changing tested files
+        run: |
+          cargo +stable fmt --all
+          git diff -- build.rs src wheel/src > rustfmt.patch
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dependency-graph
+          path: |
+            Cargo.lock
+            rustfmt.patch
+          retention-days: 7
+          if-no-files-found: error
+  interface:
+    name: UI / WebKit + Chromium
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Exercise the packaged HTML with simulated native services
+        run: |
+          for script in web/*.js; do node --check "$script"; done
+          npm install --no-save --ignore-scripts --no-audit --no-fund playwright@1.60.0
+          npx playwright install --with-deps chromium webkit
+          node ci/interface.mjs
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: interface-captures
+          path: captures/
+          retention-days: 7
+          if-no-files-found: warn
+  native:
+    needs: source
+    name: Desktop / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, macos-15]
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: dependency-graph
+      - name: Install stable toolchain
+        run: rustup update stable --no-self-update
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/release
+          key: desk-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}-v1
+      - name: Test the workspace including platform adapters
+        run: cargo +stable test --release --workspace --locked --all-targets
+      - name: Build the application
+        run: cargo +stable build --release --locked -p pa-work-tools
+      - name: Package Windows and check application entry
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./ci/windows.ps1
+      - name: Package macOS, verify ad-hoc signature and check app bundle entry
+        if: runner.os == 'macOS'
+        run: bash ci/mac.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: pa-work-tools-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+          path: dist/
+          retention-days: 14
+          if-no-files-found: error
