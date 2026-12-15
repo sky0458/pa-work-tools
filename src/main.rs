@@ -12,6 +12,7 @@ mod launcher;
 mod power;
 mod popup;
 mod qualify_rolan;
+mod qualify_tray;
 mod remote;
 mod rolan_badge;
 mod shortcuts;
@@ -194,6 +195,8 @@ fn main()->anyhow::Result<()>{
                 let peer=qualify_rolan::open_peer(cx).await.expect("isolated foreground peer");
                 qualify_rolan::close_to_tray(main,panel,cx,hwnd).await.expect("real main HWND hidden to tray");
                 report.push_str(&format!("\ntray_dispatch={tray} shell_icon_ack=true workbench_native_hidden=true"));
+                let tray_report=qualify_tray::exercise(main,panel,cx,hwnd).await.expect("native notification-area menu contract");
+                report.push_str(&format!("\n{tray_report}"));
                 let mut sample_us=Vec::new();
                 for index in 0..31{
                     let at=std::time::Instant::now();

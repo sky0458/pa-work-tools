@@ -76,8 +76,21 @@ impl Availability{
         if enabled{(label.to_owned(),true)}else{(format!("{label} · 未启用"),false)}
     }
 }
+#[doc(hidden)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum TrayProtocol { Legacy=1, Version4=4 }
+
+#[doc(hidden)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct TrayRegistration {
+    pub hwnd:u64,
+    pub protocol:TrayProtocol,
+}
+
 /// 托盘图标。
 pub trait TrayIcon: Send {
+    #[doc(hidden)]
+    fn shell_registration(&self)->Option<TrayRegistration>{None}
     fn set_availability(&self,_state:Availability){}
     /// 安装 / 重建托盘图标。资源管理器重启后需再次调用。
     fn install(&mut self) -> anyhow::Result<()>;

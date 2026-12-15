@@ -123,7 +123,7 @@ pub async fn close_to_tray(main:Workbench,panel:Panel,cx:&mut AsyncApp,raw:u64)-
     }).await?;
     close_main(main,cx,raw)
 }
-fn close_main(main:Workbench,cx:&mut AsyncApp,raw:u64)->Result<()>{
+pub(crate) fn close_main(main:Workbench,cx:&mut AsyncApp,raw:u64)->Result<()>{
     send(raw,WM_CLOSE,0,0)?;
     ensure!(!visible(raw) && unsafe{IsIconic(raw as HWND)==0},"Workbench did not close to tray, or only minimized");
     ensure!(main.update(cx,|h,_,_|h.tray_ready && !h.shown)?,"Workbench did not run its real close-to-tray handler");
