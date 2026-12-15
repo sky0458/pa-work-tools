@@ -5,6 +5,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: desk-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -70,6 +71,11 @@ jobs:
       - name: Launch the shipping desktop from its extracted directory
         shell: pwsh
         run: ./ci/windows.ps1
+      - name: Measure real release-process memory on the same Windows runner
+        shell: pwsh
+        env:
+          PA_MEMORY_ACTIONS_TOKEN: ${{ github.token }}
+        run: ./ci/windows-memory.ps1
       - name: Generate formatting changes for the exact revision
         if: always()
         run: |
@@ -87,6 +93,8 @@ jobs:
             imports.json
             desktop-imports.json
             desktop-smoke.txt
+            memory-windows.json
+            memory-windows.txt
             isolated-views/*.png
             graph.txt
             probe.txt
