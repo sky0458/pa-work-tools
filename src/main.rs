@@ -247,7 +247,7 @@ fn main()->anyhow::Result<()>{
                 assert_eq!(items.len(),1);
                 assert_eq!(items[0].usage.launch_count,0);
                 assert_eq!(saved.settings.summon.desktop_entry_position,Some(position));
-                report.push_str("\nRolan own GPUI badge: left opens, drag only moves, right menu; Ctrl blur retention/release; FileDrop empty+populated, duplicate rejected, durable config, no launch");
+                report.push_str("\nRolan own GPUI badge: left opens, drag only moves, right menu; Ctrl blur retention/release; FileDrop after keyboard in empty+populated, duplicate rejected, durable config, no launch");
                 report.push_str("\nGPUI desktop lifecycle completed; no 17763, visual or true input latency claim\n");
                 if std::env::var_os("GITHUB_ACTIONS").is_some(){std::fs::write("desktop-smoke.txt",report).unwrap();}
                 passed.store(true,Ordering::Release);cx.update(|cx|cx.quit());return;
@@ -439,10 +439,17 @@ async fn check_rolan_drop_and_badge(panel:home::Panel,cx:&mut gpui::AsyncApp,roo
         anyhow::ensure!(bounds.size.width>px(40.) && bounds.size.height>px(40.),"Rolan's drop hitbox has no usable area: {bounds:?}");
         let at=point(bounds.origin.x+px(28.),bounds.origin.y+px(28.));
         let w:gpui::AnyWindowHandle=panel.into();
-        w.update(cx,|_,win,app|{
+        let corrected=w.update(cx,|_,win,app|{
+            // A no-op key establishes the failing source modality without
+            // changing selection or typing into the group. Do not separately
+            // deliver a synthetic MouseMove in this harness.
+            win.dispatch_keystroke(gpui::Keystroke::parse("f24").unwrap(),app);
+            let was_keyboard=win.last_input_was_keyboard();
             let paths=ExternalPaths([fixture.clone(),fixture.clone(),invalid.clone()].into_iter().collect());
             win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered {position:at,paths}),app);
+            (was_keyboard,!win.last_input_was_keyboard(),app.has_active_drag())
         })?;
+        anyhow::ensure!(corrected==(true,true,true),"Rolan did not switch from keyboard to an active typed file drag: {corrected:?}");
         // Explorer drives enter, hover and submit in separate dispatches.
         // Let GPUI paint the ExternalPaths drag state for the measured hitbox.
         cx.background_executor().timer(std::time::Duration::from_millis(32)).await;

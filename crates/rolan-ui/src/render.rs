@@ -596,6 +596,17 @@ impl RolanApp {
         let slot=self.grid_bounds_slot();
         let entity=cx.entity();
         div().id("rolan-file-drop-zone").relative().w_full().flex_1().min_h_0().flex().flex_col().overflow_hidden()
+            .on_drag_move::<ExternalPaths>(|drag,win,app|{
+                // Fixed GPUI converts OLE FileDrop to a pointer move *after*
+                // recording input modality. The on_drop hitbox consequently
+                // stays suppressed after keyboard use. The typed Capture
+                // listener runs regardless of hover: replay this same move
+                // inside its own GPUI window only when a real file drag enters.
+                // No Windows input injection or unrelated keyboard handling.
+                if win.last_input_was_keyboard() && drag.bounds.contains(&drag.event.position) {
+                    win.dispatch_event(gpui::PlatformInput::MouseMove(drag.event.clone()),app);
+                }
+            })
             .on_drop(cx.listener(|this,paths:&ExternalPaths,_,cx|{
                 this.drop_paths(paths.paths());
                 cx.notify();
