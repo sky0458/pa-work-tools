@@ -1,3 +1,4 @@
+// Adapted from Rolan for PA Work Tools (Windows GPUI); see docs/SOURCES.md and docs/ROLAN-Apache-2-0.txt.
 //! 热键模型。存储 Windows `vkCode` + `MOD_*` 修饰位（附录 B：Carbon 虚拟键码不可迁移）。
 
 use std::fmt;
@@ -38,6 +39,8 @@ pub mod vk {
     pub const KEY_A: u32 = 0x41;
     pub const KEY_Z: u32 = 0x5A;
     pub const F1: u32 = 0x70;
+    pub const F4: u32 = 0x73;
+    pub const F12: u32 = 0x7B;
     pub const F24: u32 = 0x87;
     /// `` ` `` / `~`
     pub const OEM_3: u32 = 0xC0;
@@ -83,13 +86,41 @@ impl Hotkey {
         self.vk_code == vk::SPACE && self.modifiers == MOD_CONTROL
     }
 
-    /// 是否是一个合法可注册的组合：必须至少含一个修饰键，且主键不能是修饰键本身。
+    /// 基本语法检查；旧配置仍可读取和显示，不能据此注册全局键。
     pub fn is_valid(self) -> bool {
         if self.modifiers & (MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN) == 0 {
             return false;
         }
         // 0x10..=0x12 = SHIFT/CONTROL/MENU，0x5B..=0x5C = LWIN/RWIN
         !matches!(self.vk_code, 0x10..=0x12 | 0x5B..=0x5C | 0x00)
+    }
+
+    /// Shared by the workbench, Rolan editor and the final OS registration boundary.
+    /// Keep decoding separate so an invalid legacy entry can be inspected and corrected.
+    pub fn registration_error(self) -> Option<&'static str> {
+        // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-registerhotkey
+        if self.vk_code == vk::F12 {
+            return Some("F12 由系统调试器保留，即使加修饰键也不可用");
+        }
+        if self.modifiers & MOD_WIN != 0 {
+            return Some("含 Win 的组合由 Windows 保留，请改用 Ctrl 或 Alt");
+        }
+        if self.modifiers & (MOD_CONTROL | MOD_ALT) == 0 {
+            return Some("全局快捷键必须包含 Ctrl 或 Alt，不能只用 Shift");
+        }
+        if !self.is_valid()
+            || self.modifiers & !(MOD_CONTROL | MOD_ALT | MOD_SHIFT) != 0
+            || matches!(self.vk_code, 0xA0..=0xA5 | 0xFF..)
+        {
+            return Some("请使用有效的主键和修饰键");
+        }
+        if self.conflicts_with_ime() {
+            return Some("Ctrl+Space 由中文输入法保留");
+        }
+        if self.modifiers == MOD_ALT && self.vk_code == vk::F4 {
+            return Some("Alt+F4 用于关闭窗口，请换一组");
+        }
+        None
     }
 
     /// 人类可读表示，如 `Alt+Space`、`Ctrl+Shift+F1`。
@@ -224,6 +255,30 @@ fn parse_key_name(token: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registration_policy_applies_to_legacy_values_not_just_typed_text() {
+        let legacy: Hotkey = serde_json::from_str(r#"{"vkCode":65,"modifiers":4}"#).unwrap();
+        assert_eq!(legacy.display(), "Shift+A");
+        assert!(legacy.registration_error().is_some());
+        for mods in 0..=15 {
+            let hk = Hotkey::new(mods, vk::F12);
+            assert!(hk.registration_error().unwrap().contains("F12"), "{hk}");
+        }
+        for raw in ["Win+E", "Win+Shift+S", "Ctrl+Win+Z", "Ctrl+Space", "Alt+F4"] {
+            assert!(Hotkey::parse(raw).unwrap().registration_error().is_some(), "{raw}");
+        }
+        for hk in [
+            Hotkey::new(MOD_CONTROL | MOD_NOREPEAT, vk::SPACE),
+            Hotkey::new(MOD_ALT, 0xA0),
+            Hotkey::new(MOD_CONTROL, 0x100),
+        ] {
+            assert!(hk.registration_error().is_some(), "{hk}");
+        }
+        for raw in ["Ctrl+A", "Alt+1", "Ctrl+Alt+Shift+F19", "Alt+Space", "Ctrl+Alt+Space"] {
+            assert_eq!(Hotkey::parse(raw).unwrap().registration_error(), None, "{raw}");
+        }
+    }
 
     #[test]
     fn default_summon_is_alt_space() {

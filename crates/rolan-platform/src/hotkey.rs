@@ -46,7 +46,7 @@ pub enum HotkeyError {
 
 /// 全局热键管理器。
 pub trait HotkeyManager: Send {
-    /// 注册一个绑定。已存在同 binding 的注册会先解绑。
+    /// 注册一个绑定。替换失败时保留同 binding 的原有合法组合。
     fn register(&mut self, binding: HotkeyBinding, hotkey: Hotkey) -> Result<(), HotkeyError>;
 
     /// 解除一个绑定。
@@ -107,8 +107,8 @@ impl NoopHotkeyManager {
 
 impl HotkeyManager for NoopHotkeyManager {
     fn register(&mut self, binding: HotkeyBinding, hotkey: Hotkey) -> Result<(), HotkeyError> {
-        if !hotkey.is_valid() {
-            return Err(HotkeyError::Invalid(hotkey.display()));
+        if let Some(reason) = hotkey.registration_error() {
+            return Err(HotkeyError::Invalid(format!("{hotkey}：{reason}")));
         }
         if self.blocked.contains(&hotkey) {
             return Err(HotkeyError::AlreadyRegistered(hotkey.display()));
@@ -193,6 +193,24 @@ mod tests {
             m.register(HotkeyBinding::Summon, hk),
             Err(HotkeyError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn restoring_invalid_item_does_not_replace_or_trigger_over_previous_binding() {
+        let mut manager = NoopHotkeyManager::default();
+        let item = HotkeyBinding::Item(Id::from_raw("old"));
+        let previous = Hotkey::parse("Ctrl+Alt+Q").unwrap();
+        manager.register(item.clone(), previous).unwrap();
+        for raw in ["Shift+A", "Ctrl+F12", "Win+Shift+S"] {
+            let invalid = Hotkey::parse(raw).unwrap();
+            let failures = apply_bindings(&mut manager, &[(item.clone(), invalid)]);
+            assert!(matches!(failures.as_slice(), [(_, _, HotkeyError::Invalid(_))]));
+            assert_eq!(manager.active_bindings(), vec![(item.clone(), previous)]);
+            manager.simulate(invalid);
+            assert!(manager.poll_events().is_empty());
+            manager.simulate(previous);
+            assert_eq!(manager.poll_events()[0].binding, item);
+        }
     }
 
     #[test]

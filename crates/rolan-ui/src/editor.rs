@@ -113,12 +113,8 @@ impl ItemEditorState {
     /// 写入捕获到的热键；非法组合写入 error 并返回 false。
     pub fn set_captured_hotkey(&mut self, hotkey: Hotkey) -> bool {
         self.capturing_hotkey = false;
-        if !hotkey.is_valid() {
-            self.error = Some("热键至少需要一个修饰键（Ctrl / Alt / Shift / Win）".into());
-            return false;
-        }
-        if hotkey.conflicts_with_ime() {
-            self.error = Some("Ctrl+Space 被中文输入法占用，请换一组".into());
+        if let Some(reason) = hotkey.registration_error() {
+            self.error = Some(format!("{reason}。原快捷键未更改"));
             return false;
         }
         self.hotkey = Some(hotkey);
@@ -296,7 +292,8 @@ pub fn hotkey_from_keystroke(
     }
     let vk = vk_from_key_name(key)?;
     let hk = Hotkey::new(modifiers, vk);
-    hk.is_valid().then_some(hk)
+    // Even bare F12 should show the debugger reservation instead of waiting silently.
+    (hk.is_valid() || vk == rolan_core::model::hotkey::vk::F12).then_some(hk)
 }
 
 fn vk_from_key_name(key: &str) -> Option<u32> {
@@ -398,6 +395,27 @@ mod tests {
         let hk = hotkey_from_keystroke("space", false, true, false, false).unwrap();
         assert_eq!(hk.modifiers, MOD_ALT);
         assert_eq!(hk.display(), "Alt+Space");
+    }
+
+    #[test]
+    fn rejected_recording_explains_failure_and_keeps_the_old_chord() {
+        let item = Item::new("Demo", ItemKind::App, "demo.exe");
+        let mut state = ItemEditorState::from_item(&item);
+        let previous = Hotkey::parse("Ctrl+Alt+Q").unwrap();
+        assert!(state.set_captured_hotkey(previous));
+        for candidate in [
+            hotkey_from_keystroke("a", false, false, true, false),
+            hotkey_from_keystroke("f12", false, false, false, false),
+            hotkey_from_keystroke("f12", true, false, false, false),
+            hotkey_from_keystroke("s", false, false, true, true),
+        ] {
+            state.capturing_hotkey = true;
+            let hk = candidate.unwrap();
+            assert!(!state.set_captured_hotkey(hk));
+            assert_eq!(state.hotkey, Some(previous));
+            assert!(!state.capturing_hotkey);
+            assert!(state.error.as_ref().unwrap().contains(hk.registration_error().unwrap()));
+        }
     }
 
     #[test]

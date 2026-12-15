@@ -130,8 +130,8 @@ impl Drop for WindowsHotkeyManager {
 
 impl HotkeyManager for WindowsHotkeyManager {
     fn register(&mut self, binding: HotkeyBinding, hotkey: Hotkey) -> Result<(), HotkeyError> {
-        if !hotkey.is_valid() {
-            return Err(HotkeyError::Invalid(hotkey.display()));
+        if let Some(reason) = hotkey.registration_error() {
+            return Err(HotkeyError::Invalid(format!("{hotkey}：{reason}")));
         }
         if !self.shared.ready.load(Ordering::Acquire) {
             return Err(HotkeyError::Unsupported);
@@ -400,11 +400,14 @@ mod tests {
     #[test]
     fn invalid_combo_is_rejected_before_touching_the_os() {
         let mut m = WindowsHotkeyManager::new();
-        let bad = Hotkey::new(0, rolan_core::model::hotkey::vk::KEY_A);
-        assert!(matches!(
-            m.register(HotkeyBinding::Summon, bad),
-            Err(HotkeyError::Invalid(_))
-        ));
+        for raw in ["A", "Shift+A", "F12", "Alt+F12", "Win+E", "Ctrl+Space", "Alt+F4"] {
+            let bad = Hotkey::parse(raw).unwrap();
+            assert!(matches!(
+                m.register(HotkeyBinding::Summon, bad),
+                Err(HotkeyError::Invalid(_))
+            ), "{raw}");
+        }
+        assert!(m.active_bindings().is_empty());
     }
 
     #[test]

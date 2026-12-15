@@ -450,7 +450,7 @@ impl AppStore {
     /// 给项目绑定热键。冲突或非法则返回 false。
     pub fn set_item_hotkey(&mut self, item_id: &Id, hotkey: Option<Hotkey>) -> bool {
         if let Some(hk) = hotkey {
-            if !hk.is_valid() || self.hotkey_conflict(hk, Some(item_id)).is_some() {
+            if hk.registration_error().is_some() || self.hotkey_conflict(hk, Some(item_id)).is_some() {
                 return false;
             }
         }

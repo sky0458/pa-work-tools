@@ -468,7 +468,7 @@ impl RolanApp {
         let failures =
             rolan_platform::hotkey::apply_bindings(self.services.hotkeys.as_mut(), &desired);
         if let Some((_,hotkey,err))=failures.first() {
-            self.warn(format!("{} 个键位未注册，首个冲突：{} · {err}",failures.len(),hotkey.display()));
+            self.warn(format!("{} 个键位未注册，首个原因：{} · {err}",failures.len(),hotkey.display()));
         }
     }
 
@@ -1039,8 +1039,13 @@ impl RolanApp {
         let id = state.item_id.clone();
         let desired_hotkey = state.hotkey;
         if let Some(hk) = desired_hotkey {
-            if !hk.is_valid() || self.store.hotkey_conflict(hk,Some(&id)).is_some() {
-                state.error = Some("热键无效或与呼出键/其他项目冲突".into());
+            if let Some(reason) = hk.registration_error() {
+                state.error = Some(format!("{reason}。原快捷键未更改"));
+                self.item_editor = Some(state);
+                return false;
+            }
+            if self.store.hotkey_conflict(hk,Some(&id)).is_some() {
+                state.error = Some("热键与呼出键或其他项目冲突".into());
                 self.item_editor = Some(state); return false;
             }
             if let Err(e) = self.services.hotkeys.register(HotkeyBinding::Item(id.clone()),hk) {
