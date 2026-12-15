@@ -6,12 +6,12 @@
 //! 2. 内容区：图标网格（justified 自适应列）；
 //! 3. 排序态浮动提示胶囊；浮层：右键菜单、框选、设置。
 
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    Animation, AnimationExt as _, Context, ElementInputHandler, ExternalPaths, MouseButton,
-    MouseDownEvent, PathPromptOptions, ScrollDelta, ScrollEvent, SharedString, Window,
-    WindowControlArea, canvas, div, ease_out_quint, img, prelude::*, px, svg,
+    Animation, AnimationExt as _, Bounds, Context, ElementInputHandler, ExternalPaths, MouseButton,
+    MouseDownEvent, PathPromptOptions, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Size, Window,
+    WindowControlArea, canvas, div, ease_out_quint, img, point, prelude::*, px, size, svg,
 };
 use rolan_core::l10n::s;
 use rolan_core::model::{
@@ -22,7 +22,7 @@ use rolan_core::session::PanelMode;
 use rolan_core::store::CapacityWarning;
 
 use crate::app::{
-    CellStyleFlags, CellView, OnboardingStep, Overlay, RolanApp, Screen, is_mac_host, keycap_for,
+    CellStyleFlags, CellView, MenuCommand, OnboardingStep, Overlay, RolanApp, Screen, is_mac_host, keycap_for,
     terminal_label,
 };
 use crate::editor::{EditorField, GROUP_EMOJIS};
@@ -31,6 +31,35 @@ use crate::theme::{radius_cell, radius_keycap, radius_panel, space};
 
 /// 顶部条高度（DIP）。
 const HEADER_HEIGHT: f32 = 44.0;
+const MENU_MARGIN: f32 = 5.0;
+const MENU_WIDTH: f32 = 190.0;
+const MENU_ROW: f32 = 28.0;
+
+fn menu_bounds(at:Point<Pixels>, viewport:Size<Pixels>, count:usize)->Bounds<Pixels>{
+    let width=f32::from(viewport.width);
+    let height=f32::from(viewport.height);
+    let w=MENU_WIDTH.min((width-MENU_MARGIN*2.).max(0.));
+    let h=(MENU_ROW*count as f32+2.).min((height-MENU_MARGIN*2.).max(0.));
+    let x=f32::from(at.x).clamp(MENU_MARGIN,(width-w-MENU_MARGIN).max(MENU_MARGIN));
+    let y=f32::from(at.y).clamp(MENU_MARGIN,(height-h-MENU_MARGIN).max(MENU_MARGIN));
+    Bounds{origin:point(px(x),px(y)),size:size(px(w),px(h))}
+}
+
+/// Captures actual GPUI hit boxes only in the isolated shipping-binary check.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum CheckControl { RemoveRow, Confirm, Cancel, Pin }
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct PackageControls(Rc<Cell<[Option<Bounds<Pixels>>;4]>>);
+impl PackageControls {
+    pub fn take(&self, control:CheckControl)->Option<Bounds<Pixels>> {
+        let mut all=self.0.get();
+        let value=all[control as usize].take();
+        self.0.set(all);
+        value
+    }
+}
 
 #[derive(Clone)]
 struct TabDrag(rolan_core::model::Id,String);
@@ -41,7 +70,8 @@ impl Render for TabDrag{
 }
 
 impl Render for RolanApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.arm_toast_expiry(cx);
         self.save_if_changed(false);
         self.store.drain_events();
         let theme=self.theme;
@@ -92,7 +122,7 @@ impl Render for RolanApp {
                 if this.recording_item {
                     this.end_item_capture();
                     this.focus_panel(_window,cx);
-                }else if this.overlay.take().is_some() {
+                }else if this.overlay.take().is_some() || this.context_menu.take().is_some() {
                     // 先关浮层
                 } else if matches!(
                     this.screen,
@@ -212,6 +242,8 @@ impl Render for RolanApp {
             } else {
                 body
             })
+            .children(self.render_toast(cx))
+            .children(self.render_context_menu(window,cx))
             .children(overlay).into_any_element()
     }
 }
@@ -275,17 +307,6 @@ impl RolanApp {
             .when(show_reorder_hint, |el| {
                 el.child(self.render_reorder_hint_capsule())
             })
-            .children(self.render_context_menu(cx))
-            .children(self.render_toast())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _event: &MouseDownEvent, _window, cx| {
-                    if this.context_menu.is_some() {
-                        this.close_context_menu();
-                        cx.notify();
-                    }
-                }),
-            )
 
     }
 
@@ -424,6 +445,8 @@ impl RolanApp {
                 };
                 div()
                     .id("header-button-pin")
+                    .relative()
+                    .when(pinned,|e|e.bg(theme.cell_selected_fill()))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -439,6 +462,7 @@ impl RolanApp {
                             .h(px(14.0))
                             .text_color(pin_color),
                     )
+                    .children(self.measure(CheckControl::Pin))
                     .on_click(cx.listener(|this, _e, _w, cx| {
                         this.toggle_pin();
                         cx.notify();
@@ -1002,46 +1026,49 @@ impl RolanApp {
             .child(div().text_color(theme.text_secondary()).child(s::locked_hint()))
     }
 
-    /// 右键菜单浮层（PRD §5.1.3d）。
-    fn render_context_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn measure(&self, control:CheckControl)->Option<gpui::AnyElement>{
+        let probe=self.package_controls.clone()?;
+        Some(canvas(move|bounds,_,_|{
+            let mut all=probe.0.get();
+            all[control as usize]=Some(bounds);
+            probe.0.set(all);
+        },|_,_,_,_|{}).absolute().size_full().into_any_element())
+    }
+
+    /// An isolated menu surface: a press IN the menu stays there through
+    /// mouse-up, and a press OUT dismisses it without selecting/launching an
+    /// underlying grid cell. Rows near a window edge remain reachable.
+    fn render_context_menu(&self, window:&Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let menu = self.context_menu.as_ref()?;
         let theme = self.theme;
         let commands = self.context_menu_items();
+        if commands.is_empty(){return None;}
+        let bounds=menu_bounds(menu.position,window.viewport_size(),commands.len());
         Some(
-            div()
-                .absolute()
-                .left(menu.position.x)
-                .top(menu.position.y)
-                .w(px(190.0))
-                .py(space(1.0))
-                .rounded(radius_cell())
-                .bg(theme.search_bg())
-                .border_1()
-                .border_color(theme.separator())
-                .shadow_lg()
+            div().id("rolan-item-menu").absolute().left(bounds.origin.x).top(bounds.origin.y)
+                .w(bounds.size.width).h(bounds.size.height).flex().flex_col().overflow_y_scroll().occlude()
+                .rounded(radius_cell()).bg(theme.search_bg()).border_1().border_color(theme.separator()).shadow_lg()
+                .on_mouse_down_out(cx.listener(|this,_,_,cx|{
+                    this.close_context_menu();
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
                 .children(commands.into_iter().enumerate().map(|(index, command)| {
-                    div()
-                        .id(("menu", index))
-                        .px(space(3.0))
-                        .py(space(1.5))
-                        .cursor_pointer()
-                        .text_color(if command.is_destructive() {
-                            theme.danger()
-                        } else {
-                            theme.text_primary()
-                        })
-                        .hover(|el| el.bg(theme.cell_hover()))
+                    div().id(("menu",index)).relative().h(px(MENU_ROW)).flex_none().flex().items_center()
+                        .px(space(3.0)).cursor_pointer()
+                        .text_color(if command.is_destructive(){theme.danger()}else{theme.text_primary()})
+                        .hover(|el|el.bg(theme.cell_hover()))
                         .child(command.label())
-                        .on_click(cx.listener(move |this, _event, _window, cx| {
+                        .children(if command==MenuCommand::Delete{self.measure(CheckControl::RemoveRow)}else{None})
+                        .on_click(cx.listener(move|this,_,_,cx|{
                             this.run_menu_command(command);
                             cx.notify();
                         }))
-                })),
+                }))
         )
     }
 
-    /// 提示条。
-    fn render_toast(&self) -> Option<impl IntoElement> {
+    fn render_toast(&self,cx:&mut Context<Self>) -> Option<impl IntoElement> {
         let toast = self.toast.as_ref()?;
         let theme = self.theme;
         Some(
@@ -1059,7 +1086,11 @@ impl RolanApp {
                     theme.accent()
                 })
                 .text_color(theme.tab_active_text())
-                .child(toast.text.clone()),
+                .flex().items_center().justify_between().gap_3()
+                .child(toast.text.clone())
+                .when(toast.is_error,|toast|toast.child(div().id("dismiss-rolan-warning")
+                    .px_2().rounded(radius_cell()).cursor_pointer().child("关闭")
+                    .on_click(cx.listener(|this,_,_,cx|{this.dismiss_toast();cx.notify();})))),
         )
     }
 
@@ -2955,12 +2986,16 @@ mod tests {
     }
 
     #[test]
-    fn pin_inverts_hide_after_launch() {
-        // 纯语义：pinned ⇔ !hide_after_launch
-        assert!(!(true) == false); // hide_after_launch=true → not pinned
-        let hide_after_launch = false;
-        let pinned = !hide_after_launch;
-        assert!(pinned);
+    fn context_menu_moves_away_from_clipped_bottom_and_right_edges() {
+        use super::*;
+        for (w,h,count) in [(420.,300.,10),(720.,460.,7),(250.,120.,10)] {
+            let viewport=size(px(w),px(h));
+            let b=menu_bounds(point(px(w-3.),px(h-3.)),viewport,count);
+            assert!(b.origin.x>=px(MENU_MARGIN) && b.origin.y>=px(MENU_MARGIN));
+            assert!(b.origin.x+b.size.width<=viewport.width-px(MENU_MARGIN));
+            assert!(b.origin.y+b.size.height<=viewport.height-px(MENU_MARGIN));
+            assert_eq!(b.size.height,px((count as f32*MENU_ROW+2.).min(h-MENU_MARGIN*2.)));
+        }
     }
 }
 
@@ -2994,7 +3029,11 @@ impl RolanApp {
           }))
           .child(div().text_lg().child(title)).child(div().text_sm().child(body))
           .child(div().flex().gap_3()
-           .child(self.action_row(no,cx.listener(|this,_,_,cx|{if this.restricted(){this.hide_panel();}else{this.decide(false);}cx.notify();})))
-           .when(!yes.is_empty(),|d|d.child(self.action_row(yes,cx.listener(|this,_,_,cx|{if this.restricted(){this.authenticate();}else{this.decide(true);}cx.notify();})))))
+           .child(div().relative()
+               .child(self.action_row(no,cx.listener(|this,_,_,cx|{if this.restricted(){this.hide_panel();}else{this.decide(false);}cx.notify();})))
+               .children(self.measure(CheckControl::Cancel)))
+           .when(!yes.is_empty(),|d|d.child(div().relative()
+               .child(self.action_row(yes,cx.listener(|this,_,_,cx|{if this.restricted(){this.authenticate();}else{this.decide(true);}cx.notify();})))
+               .children(self.measure(CheckControl::Confirm)))))
     }
 }

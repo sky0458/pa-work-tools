@@ -293,6 +293,7 @@ impl Home {
         };
         self.command(action,win,cx);
     }
+    pub fn check_page(&self)->&'static str{self.page}
     pub fn check_capture_begin(&mut self, win:&mut Window,cx:&mut Ctx<'_>){
         self.page="settings";
         let form=Form::new("Synthetic shortcut",Editor::Hotkey("home".into())).field(cx,"Shortcut","Ctrl+Alt+Shift+F10");

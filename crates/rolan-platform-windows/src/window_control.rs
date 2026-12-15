@@ -11,8 +11,8 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible,
-    SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetWindowPos, ShowWindow,
+    SW_HIDE, SW_SHOW, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SetForegroundWindow, SetWindowPos, ShowWindow,
 };
 
 /// Query only Ctrl's instantaneous state. Callers restrict this read to a
@@ -21,6 +21,19 @@ pub fn physical_ctrl_down() -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL};
     // SAFETY: a read-only USER32 query. Its high bit is the current state.
     unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 }
+}
+
+/// Activate only the independently shown launcher HWND after the user clicks
+/// its no-activate desktop entry. Respect Windows foreground arbitration:
+/// no Alt injection, thread attachment or activation of another window.
+pub fn foreground_launcher(window: u64) {
+    let hwnd = WindowsWindowControl::hwnd(window);
+    // SAFETY: caller passes the launcher HWND obtained from its own GPUI Window.
+    unsafe {
+        if GetForegroundWindow() != hwnd && IsWindowVisible(hwnd).as_bool() {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
 }
 
 /// Windows 窗口控制。
@@ -70,7 +83,7 @@ impl WindowControl for WindowsWindowControl {
                 0,
                 0,
                 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
             )
             .is_ok()
         }

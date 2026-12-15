@@ -441,7 +441,7 @@ impl RolanApp {
                     let broken=items.iter().filter(|i|i.link_state==LinkState::Broken).count();
                     let n=self.store.insert_batch(&group,at,items);
                     let message=format!("已添加 {n} 项 · 重复 {duplicates} · 不支持/超限 {unsupported} · 断链 {broken}");
-                    if n>0{self.info(message);}else{self.warn(message);}
+                    self.info(message);
                 }
                 Reply::Done(id,result)=>{
                     self.jobs.busy=false;
@@ -461,7 +461,7 @@ impl RolanApp {
                 }
                 Reply::Command(ok)=>{
                     self.jobs.busy=false;
-                    if ok {self.session.note_launch();if self.store.settings().summon.hide_after_launch{self.hide_panel();}}
+                    if ok {self.session.note_launch();if self.hides_after_launch(){self.hide_panel();}}
                     else{self.warn("命令未启动，请核查终端和系统策略");}
                 }
                 Reply::Exported(ok)=>if ok {self.info("已导出")} else {self.warn("导出失败，请检查写入权限")},
@@ -487,7 +487,21 @@ impl RolanApp {
         match command {
             Pending::Command(text)=>self.run_confirmed_command(text),
             Pending::Open(item)=>self.request_open(item,true),
-            Pending::Remove(ids)=>{self.store.remove_items(&ids);self.session.clear_selection();self.register_hotkeys();}
+            Pending::Remove(ids)=>{
+                // Recheck at confirmation, since the shared Workbench can
+                // lock the layout while this panel is showing the gate.
+                if self.store.settings().general.layout_locked {
+                    self.warn("解除布局锁后才能从启动台移除项目");
+                    return;
+                }
+                let removed=self.store.remove_items(&ids);
+                self.session.clear_selection();
+                if removed>0 {
+                    if self.session.mode()==rolan_core::session::PanelMode::Search{self.refresh_search();}
+                    self.register_hotkeys();
+                    self.info(format!("已移除 {removed} 项 · 源文件未删除"));
+                }
+            }
             Pending::DeleteGroup(id)=>{self.store.remove_group(&id);self.register_hotkeys();}
             Pending::Import(data,merge,_)=>self.apply_import(data,merge),
             Pending::External=>{}

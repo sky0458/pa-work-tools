@@ -1,7 +1,7 @@
 //! A separate Rolan entry. Never dispatch an MSTSC command or change its windows.
 use anyhow::{ensure, Context as _, Result};
 use gpui::{prelude::*, div, px, rgb, size, AsyncApp, Bounds, Context, MouseButton,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions};
+    Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions};
 use rolan_core::geometry::{MonitorSet,Rect};
 use rolan_platform_windows::{monitors,wake};
 use std::{sync::Mutex,time::{Duration,Instant}};
@@ -11,15 +11,16 @@ use windows_sys::Win32::{Foundation::{HWND,POINT,RECT}, Graphics::Gdi::{ClientTo
 
 type Point=(i32,i32);
 const SIZE:i32=46;
-const MENU:(i32,i32)=(156,86);
+const MENU:(i32,i32)=(174,86);
 
 #[derive(Clone,Copy,Debug)]
-pub enum Event { Press(Point), Motion(Point), Release(Point), Context, Open, Disable, Tick(Instant) }
+enum Event { Press(Point), Motion(Point), Release(Point), Context, OpenQuickLauncher, Disable, Tick(Instant) }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Action { Open, Disable, Moved(Point) }
+enum Action { OpenQuickLauncher, Disable, Moved(Point) }
 static INPUT:Mutex<Vec<Event>>=Mutex::new(vec![]);
 fn emit(e:Event){ INPUT.lock().unwrap_or_else(|e|e.into_inner()).push(e);wake(); }
-pub fn collect()->Vec<Event>{std::mem::take(&mut *INPUT.lock().unwrap_or_else(|e|e.into_inner()))}
+fn collect()->Vec<Event>{std::mem::take(&mut *INPUT.lock().unwrap_or_else(|e|e.into_inner()))}
+pub fn discard_pending(){collect();}
 
 fn client_point(win:&Window,position:gpui::Point<gpui::Pixels>)->Option<Point>{
     let raw=rolan_ui::window::native_handle(win)? as HWND;
@@ -60,7 +61,7 @@ impl Render for View{
                 .on_mouse_down(MouseButton::Right,|_,_,_|emit(Event::Context))
                 .into_any_element(),
             Kind::Menu=>div().size_full().flex().flex_col().p_1().gap_1().rounded(px(9.)).bg(rgb(0x17243a))
-                .children([("打开启动台",Event::Open),("隐藏桌面浮标",Event::Disable)].into_iter().enumerate()
+                .children([("打开 Rolan 快速启动台",Event::OpenQuickLauncher),("隐藏桌面浮标",Event::Disable)].into_iter().enumerate()
                     .map(|(i,(label,event))|div().id(("rolan-entry-menu",i)).h(px(36.)).flex().items_center().px_3()
                         .rounded(px(6.)).text_sm().text_color(rgb(0xf1f5fc))
                         .hover(|el|el.bg(rgb(0x334e75))).cursor_pointer()
@@ -70,7 +71,7 @@ impl Render for View{
     }
 }
 
-struct Layer { view:WindowHandle<View>, hwnd:isize, kind:Kind, shown:Option<Rect> }
+struct Layer { hwnd:isize, kind:Kind, shown:Option<Rect> }
 impl Layer{
     async fn new(kind:Kind,cx:&mut AsyncApp)->Result<Self>{
         let (w,h)=kind.dip();
@@ -80,7 +81,7 @@ impl Layer{
             is_resizable:false,is_movable:false,is_minimizable:false,kind:WindowKind::PopUp,
             window_background:WindowBackgroundAppearance::Transparent,..Default::default()
         },move|w,cx|{
-            w.set_window_title(match kind{Kind::Icon=>"Rolan · 打开启动台",Kind::Menu=>"Rolan 浮标菜单"});
+            w.set_window_title(match kind{Kind::Icon=>"Rolan · 打开快速启动台",Kind::Menu=>"Rolan 浮标菜单"});
             w.on_window_should_close(cx,|_,_|false);
             cx.new(|_|View(kind))
         }).await?;
@@ -95,7 +96,7 @@ impl Layer{
         }
         // Share only the generic no-activation adapter, not RDP events or hover.
         crate::popup::install(hwnd as u64,crate::popup::Role::Controller)?;
-        Ok(Self{view,hwnd,kind,shown:None})
+        Ok(Self{hwnd,kind,shown:None})
     }
 
     fn hide(&mut self){if self.shown.take().is_some(){unsafe{ShowWindow(self.hwnd as HWND,SW_HIDE);}}}
@@ -187,12 +188,12 @@ impl Badge {
         self.move_preview(p);
         let press=self.press.take()?;
         if press.dragged {self.live.map(Action::Moved)}
-        else if press.clicked(p){Some(Action::Open)}else{None}
+        else if press.clicked(p){Some(Action::OpenQuickLauncher)}else{None}
     }
-    pub fn event(&mut self,event:Event)->Option<Action>{
+    fn event(&mut self,event:Event)->Option<Action>{
         if !self.enabled{return None;}
         match event{
-            Event::Open if self.menu_open=>{self.menu_open=false;Some(Action::Open)}
+            Event::OpenQuickLauncher if self.menu_open=>{self.menu_open=false;Some(Action::OpenQuickLauncher)}
             Event::Disable if self.menu_open=>{
                 self.menu_open=false;self.enabled=false;self.press=None;Some(Action::Disable)
             }
@@ -247,20 +248,30 @@ impl Badge {
         Ok(())
     }
 
-    /// Package qualification dispatches events directly to this tool's own GPUI
-    /// window, not to the system pointer, active application, or another process.
-    pub fn smoke_press(&mut self,cx:&mut AsyncApp,delta:f32,button:MouseButton)->Result<Vec<Action>>{
-        let _:Vec<_>=collect();
-        let win:gpui::AnyWindowHandle=self.icon.view.into();
-        let center=gpui::point(px(23.),px(23.));
-        win.update(cx,|_,win,app|{
-            win.dispatch_event(gpui::PlatformInput::MouseDown(gpui::MouseDownEvent{button,
-                position:center,modifiers:Default::default(),click_count:1,first_mouse:false}),app);
-            win.dispatch_event(gpui::PlatformInput::MouseUp(gpui::MouseUpEvent{button,
-                position:gpui::point(px(23.+delta),px(23.)),modifiers:Default::default(),click_count:1}),app);
-        })?;
-        Ok(collect().into_iter().filter_map(|event|self.event(event)).collect())
+    /// Both the host event loop and package qualification use the one typed
+    /// destination. There is no Workbench handle or remote command here.
+    pub fn dispatch_pending(&mut self,panel:crate::home::Panel,cx:&mut AsyncApp)->Result<()>{
+        for event in collect(){
+            let Some(action)=self.event(event)else{continue;};
+            panel.update(cx,|p,w,cx|{
+                if !p.jobs.enabled || !p.store.settings().summon.desktop_entry{return;}
+                match action {
+                    Action::OpenQuickLauncher=>p.open_quick_launcher(w,cx),
+                    Action::Disable=>{
+                        p.update_settings(|s|s.summon.desktop_entry=false);
+                        cx.notify();
+                    }
+                    Action::Moved(point)=>{
+                        p.update_settings(|s|s.summon.desktop_entry_position=Some(point));
+                        cx.notify();
+                    }
+                }
+            })?;
+        }
+        Ok(())
     }
+
+    pub fn check_hwnd(&self)->u64{self.icon.hwnd as u64}
     pub fn menu_visible(&self)->bool{self.menu.as_ref().is_some_and(|l|l.shown.is_some())}
     pub fn validate_native(&self)->Result<()>{
         ensure!(self.icon.shown.is_some() && self.deadline.is_none(),"cold Rolan badge must be visible and idle");

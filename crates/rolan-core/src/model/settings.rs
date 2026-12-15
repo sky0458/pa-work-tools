@@ -218,6 +218,8 @@ pub struct SummonSettings {
     pub edge_dock: EdgeDockSettings,
     /// 置顶
     pub always_on_top: bool,
+    /// Pin the open launcher: remain above other windows and suppress automatic hiding.
+    pub pinned: bool,
     /// 启动项目后自动隐藏（默认开，PRD §5.1.5）
     pub hide_after_launch: bool,
     /// 失焦即隐藏（默认开，可关）
@@ -237,6 +239,7 @@ impl Default for SummonSettings {
             fullscreen_strategy: FullscreenStrategy::default(),
             edge_dock: EdgeDockSettings::default(),
             always_on_top: true,
+            pinned: false,
             hide_after_launch: true,
             hide_on_blur: true,
             desktop_entry:true,
@@ -458,6 +461,7 @@ mod tests {
     fn defaults_match_prd() {
         let s = Settings::default();
         assert_eq!(s.summon.hotkey, Hotkey::default_summon());
+        assert!(!s.summon.pinned, "旧配置默认不进入固定面板状态");
         assert!(s.summon.hide_after_launch, "启动后自动隐藏默认开");
         assert!(s.summon.hide_on_blur, "失焦即隐藏默认开");
         assert!(!s.summon.edge_dock.enabled, "贴边是 P1，默认关");

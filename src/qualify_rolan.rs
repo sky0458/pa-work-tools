@@ -1,0 +1,475 @@
+//! Shipping-binary checks against our own HWNDs and a disposable local profile.
+//! No global input, credentials, real shell shortcuts or external applications.
+use std::{path::{Path,PathBuf},time::{Duration,Instant}};
+use anyhow::{Context as _,Result,ensure};
+use gpui::{AsyncApp,Bounds,ExternalPaths,FileDropEvent,Pixels,PlatformInput,Point,WindowBounds,WindowHandle,
+    WindowOptions,Window,Context,point,prelude::*,px,size};
+use rolan_core::{model::{Id,Item,ItemKind,ScreenEdge},persist::{DataPaths,LoadSource,Repository}};
+use rolan_platform::TrayCommand;
+use rolan_ui::{Screen, jobs::Pending,render::{CheckControl,PackageControls}};
+use windows_sys::Win32::{Foundation::{HWND,RECT},System::Threading::GetCurrentThreadId,
+    UI::{HiDpi::GetDpiForWindow,Input::KeyboardAndMouse::GetFocus,
+        Shell::{DefSubclassProc,GetWindowSubclass,RemoveWindowSubclass,SetWindowSubclass},
+        WindowsAndMessaging::*}};
+use crate::{home::{Home,Panel},rolan_badge::Badge};
+
+type Workbench=WindowHandle<Home>;
+const SHORT:Duration=Duration::from_millis(20);
+const NATIVE_DEADLINE:Duration=Duration::from_secs(2);
+
+pub struct Reopen {
+    paths:DataPaths, drop_group:Id, removed:[Id;2], kept:[Id;2], source:PathBuf, position:(i32,i32),
+}
+impl Reopen {
+    pub fn reopen_profile(self)->Result<()>{
+        let loaded=Repository::new(self.paths).load();
+        ensure!(matches!(loaded.source,LoadSource::DataFile),"expected actual primary profile");
+        let saved=loaded.database;
+        let items=&saved.groups.iter().find(|g|g.id==self.drop_group).context("dropped group missing from primary profile")?.items;
+        ensure!(items.len()==1 && items[0].usage.launch_count==0,"dropped item not saved or unexpectedly ran");
+        ensure!(self.removed.iter().all(|id|saved.find_item(id).is_none()),"removed item resurrected after reopen");
+        ensure!(self.kept.iter().all(|id|saved.find_item(id).is_some()),"wrong items were removed");
+        ensure!(std::fs::read(self.source)?==b"NOT A PROGRAM","removal touched the source shortcut");
+        ensure!(saved.settings.summon.desktop_entry_position==Some(self.position),"badge drag did not persist");
+        ensure!(!saved.settings.summon.pinned,"unpin did not persist");
+        Ok(())
+    }
+}
+
+fn owned(raw:u64)->Result<HWND>{
+    let hwnd=raw as HWND;
+    // SAFETY: a query; no arbitrary external window may receive a test message.
+    ensure!(unsafe{GetWindowThreadProcessId(hwnd,std::ptr::null_mut())==GetCurrentThreadId()},
+        "probe must run on the thread that owns this HWND");
+    Ok(hwnd)
+}
+fn send(raw:u64,msg:u32,w:usize,l:isize)->Result<isize>{
+    let hwnd=owned(raw)?;
+    // SAFETY: thread ownership was checked; messages are confined to our windows.
+    Ok(unsafe{SendMessageW(hwnd,msg,w,l)})
+}
+fn mouse_coords(x:i32,y:i32)->isize{((x as u16 as u32)|((y as u16 as u32)<<16)) as isize}
+fn center(raw:u64)->Result<(i32,i32)>{
+    let mut r=RECT::default();
+    // SAFETY: local output rectangle and an owned HWND.
+    ensure!(unsafe{GetClientRect(owned(raw)?,&mut r)}!=0,"empty client bounds");
+    Ok((r.right/2,r.bottom/2))
+}
+fn physical(raw:u64,p:Point<Pixels>)->Result<(i32,i32)>{
+    let scale=unsafe{GetDpiForWindow(owned(raw)?)} as f32/96.;
+    Ok(((f32::from(p.x)*scale).round() as i32,(f32::from(p.y)*scale).round() as i32))
+}
+fn down(raw:u64,(x,y):(i32,i32),right:bool)->Result<()>{
+    send(raw,if right{WM_RBUTTONDOWN}else{WM_LBUTTONDOWN},0,mouse_coords(x,y))?;
+    Ok(())
+}
+fn up(raw:u64,(x,y):(i32,i32),right:bool)->Result<()>{
+    send(raw,if right{WM_RBUTTONUP}else{WM_LBUTTONUP},0,mouse_coords(x,y))?;
+    Ok(())
+}
+fn click(raw:u64,p:(i32,i32),right:bool)->Result<()>{
+    down(raw,p,right)?;
+    up(raw,p,right)
+}
+fn focus(raw:u64)->Result<()>{
+    // SAFETY: only the isolated package's own foreground peer.
+    unsafe{SetForegroundWindow(owned(raw)?);}
+    Ok(())
+}
+fn foreground(raw:u64)->bool{unsafe{GetForegroundWindow() as u64==raw}}
+fn visible(raw:u64)->bool{unsafe{IsWindowVisible(raw as HWND)!=0}}
+fn topmost(raw:u64)->bool{(unsafe{GetWindowLongPtrW(raw as HWND,GWL_EXSTYLE)} & WS_EX_TOPMOST as isize)!=0}
+fn open_and_focused(raw:u64)->bool{
+    visible(raw) && foreground(raw) && unsafe{GetFocus() as u64==raw}
+}
+async fn wait(cx:&mut AsyncApp,d:Duration){cx.background_executor().timer(d).await;}
+async fn until(cx:&mut AsyncApp,what:&str,mut test:impl FnMut(&mut AsyncApp)->Result<bool>)->Result<()>{
+    let deadline=Instant::now()+NATIVE_DEADLINE;
+    loop {
+        if test(cx)?{return Ok(());}
+        ensure!(Instant::now()<deadline,"{what}");
+        wait(cx,SHORT).await;
+    }
+}
+
+/// Retain an actual same-thread foreground owner in headless CI; Windows
+/// still applies its usual focus arbitration. This window is neither the
+/// Workbench nor a parent of the launcher, and never receives tested clicks.
+struct ForegroundPeer;
+impl Render for ForegroundPeer{
+    fn render(&mut self,_:&mut Window,_:&mut Context<Self>)->impl IntoElement{gpui::div()}
+}
+pub async fn open_peer(cx:&mut AsyncApp)->Result<u64>{
+    let bounds=cx.update(|cx|Bounds::centered(None,size(px(290.),px(140.)),cx));
+    let peer=cx.open_window(WindowOptions{
+        window_bounds:Some(WindowBounds::Windowed(bounds)),focus:true,show:true,
+        titlebar:Some(gpui::TitlebarOptions{title:Some("PA package check foreground peer".into()),..Default::default()}),
+        ..Default::default()
+    },|_,cx|cx.new(|_|ForegroundPeer)).await?;
+    peer.update(cx,|_,w,_|rolan_ui::window::native_handle(w))?.context("foreground peer HWND")
+}
+
+pub async fn close_to_tray(main:Workbench,panel:Panel,cx:&mut AsyncApp,raw:u64)->Result<()>{
+    until(cx,"Windows did not acknowledge the actual tray registration",|cx|{
+        let ack=panel.update(cx,|p,_,_|p.services.tray.poll_commands().into_iter()
+            .find_map(|c|if let TrayCommand::Presence(ready)=c{Some(ready)}else{None}))?;
+        if let Some(ready)=ack{
+            ensure!(ready,"Windows rejected the isolated tray icon");
+            main.update(cx,|h,w,cx|h.tray(TrayCommand::Presence(ready),w,cx))?;
+            return Ok(true);
+        }
+        Ok(false)
+    }).await?;
+    close_main(main,cx,raw)
+}
+fn close_main(main:Workbench,cx:&mut AsyncApp,raw:u64)->Result<()>{
+    send(raw,WM_CLOSE,0,0)?;
+    ensure!(!visible(raw) && unsafe{IsIconic(raw as HWND)==0},"Workbench did not close to tray, or only minimized");
+    ensure!(main.update(cx,|h,_,_|h.tray_ready && !h.shown)?,"Workbench did not run its real close-to-tray handler");
+    Ok(())
+}
+
+const WATCH_ID:usize=0x5041_5152;
+struct WorkbenchWatch(HWND);
+impl WorkbenchWatch {
+    fn start(raw:u64)->Result<Self>{
+        let hwnd=owned(raw)?;
+        // SAFETY: UI thread, static procedure, and only flag bits in ref data.
+        ensure!(unsafe{SetWindowSubclass(hwnd,Some(watch),WATCH_ID,0)}!=0,"cannot watch the test Workbench HWND");
+        Ok(Self(hwnd))
+    }
+    fn unchanged(&self)->Result<()>{
+        let mut events=0usize;
+        ensure!(unsafe{GetWindowSubclass(self.0,Some(watch),WATCH_ID,&mut events)}!=0 && events==0,
+            "quick launcher caused a transient Workbench show/focus/restore event: {events:#x}");
+        Ok(())
+    }
+}
+impl Drop for WorkbenchWatch{
+    fn drop(&mut self){unsafe{RemoveWindowSubclass(self.0,Some(watch),WATCH_ID);}}
+}
+unsafe extern "system" fn watch(hwnd:HWND,msg:u32,w:usize,l:isize,id:usize,seen:usize)->isize{
+    // SAFETY: the watch holds no application pointer and observes only this
+    // temporary owned HWND, without modifying or blocking any window event.
+    unsafe{
+        if msg==WM_NCDESTROY{RemoveWindowSubclass(hwnd,Some(watch),id);}
+        let flag=match msg{
+            WM_SHOWWINDOW if w!=0=>1,
+            WM_ACTIVATE if w&0xffff != WA_INACTIVE as usize=>2,
+            WM_SETFOCUS=>4,
+            WM_SYSCOMMAND if w&0xfff0 == SC_RESTORE as usize=>8,
+            _=>0,
+        };
+        if flag!=0{SetWindowSubclass(hwnd,Some(watch),id,seen|flag);}
+        DefSubclassProc(hwnd,msg,w,l)
+    }
+}
+fn placement(raw:u64)->Result<([i32;4],bool,bool,bool)>{
+    let hwnd=owned(raw)?;
+    let mut r=RECT::default();
+    unsafe{
+        ensure!(GetWindowRect(hwnd,&mut r)!=0,"cannot measure native bounds");
+        Ok(([r.left,r.top,r.right,r.bottom],IsWindowVisible(hwnd)!=0,IsIconic(hwnd)!=0,IsZoomed(hwnd)!=0))
+    }
+}
+fn badge_click(badge:&mut Badge,panel:Panel,cx:&mut AsyncApp)->Result<()>{
+    let raw=badge.check_hwnd();
+    click(raw,center(raw)?,false)?;
+    badge.dispatch_pending(panel,cx)
+}
+
+async fn check_destination(badge:&mut Badge,panel:Panel,main:Workbench,cx:&mut AsyncApp,peer:u64)->Result<u64>{
+    let home=main.update(cx,|_,w,_|rolan_ui::window::native_handle(w).unwrap())?;
+    let launcher=panel.update(cx,|p,_,_|p.native_window.unwrap())?;
+    ensure!(launcher!=home && launcher!=badge.check_hwnd() && home!=badge.check_hwnd(),"expected three separate HWNDs");
+    ensure!(unsafe{GetWindow(owned(launcher)?,GW_OWNER)}.is_null(),"quick launcher must not be owned by the Workbench or badge");
+    for open_main in [false,true] {
+        if open_main {
+            main.update(cx,|h,w,cx|h.command("remote",w,cx))?;
+        }else{
+            focus(peer)?;
+        }
+        let baseline=placement(home)?;
+        let page=main.update(cx,|h,_,_|h.check_page())?;
+        ensure!(baseline.1==open_main && !baseline.2 && !visible(launcher),"invalid Workbench/launcher baseline");
+        let before=if open_main{home}else{peer};
+        until(cx,"native foreground baseline not established",|_|Ok(foreground(before))).await?;
+        let watch=WorkbenchWatch::start(home)?;
+        // The previous page in this *different* window is Settings. R must
+        // deliberately return to the quick grid, not reopen either settings view.
+        panel.update(cx,|p,_,_|{p.screen=Screen::Settings;p.grid_bounds_slot().set(None);})?;
+        badge_click(badge,panel,cx)?;
+        until(cx,"R did not focus the actual quick-launch HWND",|cx|Ok(
+            open_and_focused(launcher) &&
+                panel.update(cx,|p,w,_|p.screen==Screen::Panel && w.is_window_active() && p.grid_bounds_slot().get().is_some())?
+        )).await?;
+        send(launcher,WM_CHAR,'q' as usize,1)?;
+        ensure!(panel.update(cx,|p,_,_|p.session.query()=="q" && p.session.hits().len()==60)?,
+            "quick-launch window did not accept native text input");
+        ensure!(placement(home)?==baseline && !foreground(home) &&
+            main.update(cx,|h,_,_|h.check_page()==page && h.shown==open_main)?,
+            "R changed the independent Workbench page, placement, visibility or activation");
+        watch.unchanged()?;
+        drop(watch);
+        panel.update(cx,|p,_,cx|{p.hide_panel();cx.notify();})?;
+    }
+    close_main(main,cx,home)?;
+    focus(peer)?;
+    badge_click(badge,panel,cx)?;
+    until(cx,"quick launcher did not reopen after Workbench close",|_|Ok(open_and_focused(launcher))).await?;
+    Ok(launcher)
+}
+
+async fn live_control(probe:&PackageControls,target:CheckControl,cx:&mut AsyncApp)->Result<Point<Pixels>>{
+    let mut result=None;
+    until(cx,"GPUI control was not laid out",|_|{
+        result=probe.take(target);
+        Ok(result.is_some())
+    }).await?;
+    let r=result.unwrap();
+    Ok(point(r.origin.x+r.size.width/2.,r.origin.y+r.size.height/2.))
+}
+
+async fn idle_toast(panel:Panel,cx:&mut AsyncApp,prefix:&str)->Result<()>{
+    let at=panel.update(cx,|p,_,_|p.toast.as_ref().filter(|t|t.text.starts_with(prefix)).and_then(|t|t.deadline()))?
+        .context("actual success feedback was not shown with an expiry")?;
+    ensure!(Instant::now()<at,"expected a newly shown toast");
+    // No event, dirty mark or direct expire call from the harness. Only the
+    // real GPUI one-shot can clear this during the idle interval.
+    wait(cx,at.saturating_duration_since(Instant::now())).await;
+    until(cx,"transient feedback did not go away on idle",|cx|panel.update(cx,|p,_,_|p.toast.is_none())).await
+}
+
+async fn remove_confirmation(raw:u64,panel:Panel,cx:&mut AsyncApp,probe:&PackageControls,index:usize,id:&Id,confirm:bool)->Result<()>{
+    let at=panel.update(cx,|p,_,_|{
+        let r=p.grid_bounds_slot().get()?;
+        let m=p.grid_metrics();
+        let (x,y)=m.cell_origin(index);
+        Some(point(r.origin.x+px(x+m.cell_width*0.8),r.origin.y+px(y+m.cell_height*0.8-p.scroll_top)))
+    })?.context("icon grid is not laid out")?;
+    probe.take(CheckControl::RemoveRow);
+    probe.take(CheckControl::Cancel);
+    probe.take(CheckControl::Confirm);
+    click(raw,physical(raw,at)?,true)?;
+    ensure!(panel.update(cx,|p,_,_|p.context_menu.as_ref().is_some_and(|m|&m.item_id==id))?,
+        "right click did not open the menu for the intended grid item");
+    let action=physical(raw,live_control(probe,CheckControl::RemoveRow,cx).await?)?;
+    down(raw,action,false)?;
+    wait(cx,Duration::from_millis(70)).await;
+    ensure!(panel.update(cx,|p,_,_|p.context_menu.is_some() && p.jobs.pending.is_none())?,
+        "press dismissed the menu before the Remove release");
+    up(raw,action,false)?;
+    ensure!(panel.update(cx,|p,_,_|matches!(&p.jobs.pending,Some(Pending::Remove(ids)) if ids.as_slice()==std::slice::from_ref(id))
+        && p.store.find_item(id).is_some())?,"menu did not stage precisely the right ID for confirmation");
+    let decision=if confirm{CheckControl::Confirm}else{CheckControl::Cancel};
+    click(raw,physical(raw,live_control(probe,decision,cx).await?)?,false)?;
+    ensure!(panel.update(cx,|p,_,_|p.jobs.pending.is_none() && p.store.find_item(id).is_some()!=confirm)?,
+        "confirmation/cancel did not update the intended item");
+    Ok(())
+}
+
+async fn check_removal(badge:&mut Badge,panel:Panel,cx:&mut AsyncApp,raw:u64,root:&Path,probe:&PackageControls)->Result<([Id;2],[Id;2],PathBuf)>{
+    let source=root.join("synthetic-source.lnk");
+    std::fs::write(&source,b"NOT A PROGRAM")?;
+    let (kept,removed)=panel.update(cx,|p,_,cx|{
+        let group=p.store.add_group("Synthetic removal");
+        let items=[
+            ("Alpha retained",root.join("keep-a.txt")),
+            ("Bravo retained",root.join("keep-b.txt")),
+            ("Charlie remove",source.clone()),
+            ("Zulu remove",root.join("remove-z.txt")),
+        ].map(|(name,path)|Item::new(name,ItemKind::File,path.to_string_lossy().into_owned()));
+        let [a,b,c,d]=items.each_ref().map(|i|i.id.clone());
+        p.store.insert_batch(&group,None,items.into_iter().collect());
+        p.select_group(&group);
+        p.session.toggle_select(0);p.session.toggle_select(1);
+        p.grid_bounds_slot().set(None);
+        cx.notify();([a,b],[c,d])
+    })?;
+    until(cx,"grid not ready for context test",|cx|panel.update(cx,|p,_,_|p.grid_bounds_slot().get().is_some())).await?;
+    // A right-click outside an existing multiselection must act only on the
+    // clicked item, including after a cancelled confirmation.
+    remove_confirmation(raw,panel,cx,probe,2,&removed[0],false).await?;
+    wait(cx,Duration::from_millis(70)).await;
+    remove_confirmation(raw,panel,cx,probe,2,&removed[0],true).await?;
+    idle_toast(panel,cx,"已移除 1 项").await?;
+    send(raw,WM_CHAR,'z' as usize,1)?;
+    let index=panel.update(cx,|p,_,_|p.session.hits().iter().position(|h|h.item_id==removed[1]))?
+        .context("typing did not find the independent search removal fixture")?;
+    wait(cx,Duration::from_millis(70)).await;
+    remove_confirmation(raw,panel,cx,probe,index,&removed[1],true).await?;
+    ensure!(panel.update(cx,|p,_,_|p.session.query()=="z" && p.session.hits().iter().all(|h|h.item_id!=removed[1])
+        && kept.iter().all(|id|p.store.find_item(id).is_some()) && p.toast.as_ref().is_some_and(|t|t.deadline().is_some()))?,
+        "search showed a removed hit or removed an unrelated item");
+    panel.update(cx,|p,_,cx|{p.hide_panel();cx.notify();})?;
+    badge_click(badge,panel,cx)?;
+    ensure!(panel.update(cx,|p,_,_|p.toast.is_none())?,"quick reopen replayed a transient toast");
+    ensure!(std::fs::read(&source)?==b"NOT A PROGRAM","removal wrote or removed the physical shortcut");
+    Ok((kept,removed,source))
+}
+
+async fn check_pin(badge:&mut Badge,panel:Panel,cx:&mut AsyncApp,raw:u64,peer:u64,probe:&PackageControls)->Result<()>{
+    panel.update(cx,|p,_,cx|{
+        p.update_settings(|s|{
+            s.summon.always_on_top=false;
+            s.summon.edge_dock.enabled=true;
+            s.summon.edge_dock.conceal_delay_ms=180;
+        });
+        p.dock_current_panel(ScreenEdge::Left);
+        cx.notify();
+    })?;
+    ensure!(!topmost(raw),"pin test requires normally non-topmost launcher");
+    probe.take(CheckControl::Pin);
+    panel.update(cx,|_,_,cx|cx.notify())?;
+    click(raw,physical(raw,live_control(probe,CheckControl::Pin,cx).await?)?,false)?;
+    ensure!(topmost(raw) && panel.update(cx,|p,_,_|p.is_pinned())?,"pin button did not apply native topmost");
+    focus(peer)?;
+    until(cx,"pin blur test did not move real focus to peer",|cx|Ok(foreground(peer) && panel.update(cx,|_,w,_|!w.is_window_active())?)).await?;
+    let now=Instant::now();
+    let kept=panel.update(cx,|p,_,_|{
+        !p.advance_edge_dock(now,None) && !p.advance_edge_dock(now+Duration::from_secs(2),None) &&
+            !p.advance_ctrl_release(false,false,now+Duration::from_secs(2)) &&
+            p.session.is_visible() && !p.is_peeking() && !p.needs_edge_tick()
+    })?;
+    ensure!(kept && visible(raw) && topmost(raw),"pinned panel tucked in on blur/edge/Ctrl");
+
+    badge_click(badge,panel,cx)?;
+    let any:gpui::AnyWindowHandle=panel.into();
+    any.update(cx,|_,w,cx|{w.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(),cx);})?;
+    ensure!(!visible(raw) && panel.update(cx,|p,_,_|p.is_pinned())?,"Esc must explicitly close even while pinned");
+    badge_click(badge,panel,cx)?;
+    until(cx,"pinned launcher did not reopen",|_|Ok(open_and_focused(raw))).await?;
+    probe.take(CheckControl::Pin);
+    panel.update(cx,|_,_,cx|cx.notify())?;
+    click(raw,physical(raw,live_control(probe,CheckControl::Pin,cx).await?)?,false)?;
+    ensure!(!topmost(raw) && panel.update(cx,|p,_,_|!p.is_pinned())?,"unpin did not restore saved native Z policy");
+
+    let before=placement(raw)?.0;
+    panel.update(cx,|p,_,cx|{
+        let now=Instant::now();
+        assert!(!p.advance_edge_dock(now,None),"unpin did not give the normal leave grace");
+        assert!(p.advance_edge_dock(now+Duration::from_secs(2),None) && p.is_peeking());
+        cx.notify();
+    })?;
+    ensure!(placement(raw)?.0!=before,"unpin did not tuck real native window bounds");
+    badge_click(badge,panel,cx)?;
+    until(cx,"launcher did not reappear from its actual dock",|_|Ok(open_and_focused(raw))).await?;
+    focus(peer)?;
+    until(cx,"real focus loss no longer hid an unpinned launcher",|_|Ok(foreground(peer) && !visible(raw))).await?;
+    Ok(())
+}
+
+async fn check_file_drop(panel:Panel,cx:&mut AsyncApp,root:&Path)->Result<Id>{
+    let group=panel.update(cx,|p,_,cx|{
+        let group=p.store.add_group("Synthetic drop target");
+        p.select_group(&group);cx.notify();
+        group
+    })?;
+    let fixture=root.join("synthetic-drop.exe");
+    std::fs::write(&fixture,b"NOT A PROGRAM")?;
+    let invalid=root.join("nonexistent-shortcut.lnk");
+    for pass in 0..2 {
+        cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+        let bounds=panel.update(cx,|p,_,_|p.grid_bounds_slot().get())?
+            .context("Rolan has not painted the persistent drop hitbox")?;
+        anyhow::ensure!(bounds.size.width>px(40.) && bounds.size.height>px(40.),"Rolan's drop hitbox has no usable area: {bounds:?}");
+        let at=point(bounds.origin.x+px(28.),bounds.origin.y+px(28.));
+        let w:gpui::AnyWindowHandle=panel.into();
+        let corrected=w.update(cx,|_,win,app|{
+            // A no-op key establishes the failing source modality without
+            // changing selection or typing into the group. Do not separately
+            // deliver a synthetic MouseMove in this harness.
+            win.dispatch_keystroke(gpui::Keystroke::parse("f24").unwrap(),app);
+            let was_keyboard=win.last_input_was_keyboard();
+            let paths=ExternalPaths([fixture.clone(),fixture.clone(),invalid.clone()].into_iter().collect());
+            win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Entered {position:at,paths}),app);
+            (was_keyboard,!win.last_input_was_keyboard(),app.has_active_drag())
+        })?;
+        anyhow::ensure!(corrected==(true,true,true),"Rolan did not switch from keyboard to an active typed file drag: {corrected:?}");
+        // Explorer drives enter, hover and submit in separate dispatches.
+        // Let GPUI paint the ExternalPaths drag state for the measured hitbox.
+        cx.background_executor().timer(std::time::Duration::from_millis(32)).await;
+        w.update(cx,|_,win,app|{
+            win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Pending {position:at}),app);
+        })?;
+        cx.background_executor().timer(std::time::Duration::from_millis(32)).await;
+        let submit=w.update(cx,|_,win,app|{
+            let handled=win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Submit {position:at}),app);
+            win.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Ended),app);
+            handled
+        })?;
+        let lease=panel.update(cx,|p,_,_|(p.jobs.intaking,p.screen.clone(),p.session.is_visible(),p.restricted()))?;
+        anyhow::ensure!(lease.0,"GPUI drop rejected in pass {pass}: bounds={bounds:?} propagate={} screen={:?} visible={} restricted={}",
+            submit.propagate,lease.1,lease.2,lease.3);
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        loop {
+            let done=panel.update(cx,|p,_,cx|{
+                if p.finish_work(){p.save_if_changed(false);cx.notify();}
+                !p.jobs.intaking
+            })?;
+            if done{break;}
+            anyhow::ensure!(std::time::Instant::now()<deadline,"drop worker did not complete");
+            cx.background_executor().timer(std::time::Duration::from_millis(10)).await;
+        }
+        let count=panel.update(cx,|p,_,_|{
+            assert!(!p.jobs.busy && p.jobs.pending.is_none(),"dropping never launches an item");
+            p.store.selected_group().unwrap().items.len()
+        })?;
+        anyhow::ensure!(count==1,"drop must not add duplicates or missing paths");
+        let correct_toast=if pass==0{"已添加 1 项"}else{"已添加 0 项"};
+        ensure!(panel.update(cx,|p,_,_|p.toast.as_ref().is_some_and(|t|t.text.starts_with(correct_toast) && t.deadline().is_some()))?,
+            "drop did not produce real transient feedback in pass {pass}");
+    }
+    idle_toast(panel,cx,"已添加 0 项").await?;
+    Ok(group)
+}
+
+pub async fn exercise(main:Workbench,panel:Panel,cx:&mut AsyncApp,root:&Path,peer:u64)->Result<Reopen>{
+    let mut badge=Badge::new(cx).await?;
+    let probe=PackageControls::default();
+    panel.update(cx,|p,_,_|p.package_controls=Some(probe.clone()))?;
+    badge.configure(true,None,false);
+    badge.paint(cx).await?;
+    wait(cx,Duration::from_millis(100)).await;
+    badge.validate_native()?;
+    let icon=badge.check_hwnd();
+    let (x,y)=center(icon)?;
+    let prior=placement(icon)?.0;
+    let launcher=panel.update(cx,|p,_,_|p.native_window.unwrap())?;
+    down(icon,(x,y),false)?;
+    up(icon,(x+9,y),false)?;
+    badge.dispatch_pending(panel,cx)?;
+    let position=panel.update(cx,|p,_,_|p.store.settings().summon.desktop_entry_position)?
+        .context("drag not recognized")?;
+    badge.configure(true,Some(position),false);
+    badge.paint(cx).await?;
+    ensure!(placement(icon)?.0!=prior && !visible(launcher),"drag did not just move the badge");
+    click(icon,center(icon)?,true)?;
+    badge.dispatch_pending(panel,cx)?;
+    badge.paint(cx).await?;
+    ensure!(badge.menu_visible() && !visible(launcher),"right click should only show its own menu");
+    click(icon,center(icon)?,true)?;
+    badge.dispatch_pending(panel,cx)?;
+    badge.paint(cx).await?;
+    ensure!(!badge.menu_visible(),"right click did not close the badge menu");
+
+    let launcher=check_destination(&mut badge,panel,main,cx,peer).await?;
+    let drop_group=check_file_drop(panel,cx,root).await?;
+    let (kept,removed,source)=check_removal(&mut badge,panel,cx,launcher,root,&probe).await?;
+    check_pin(&mut badge,panel,cx,launcher,peer,&probe).await?;
+
+    // The extra pin/foreground tests must not consume the old Ctrl contract.
+    badge_click(&mut badge,panel,cx)?;
+    panel.update(cx,|p,_,cx|{
+        let at=Instant::now();
+        assert!(!p.observe_blur_modifier(false,true));
+        assert!(p.waiting_for_ctrl_release() && p.session.is_visible());
+        assert!(!p.advance_ctrl_release(false,false,at));
+        assert!(p.session.is_visible(),"keep the drop target through release handoff");
+        assert!(p.advance_ctrl_release(false,false,at+Duration::from_millis(120)));
+        assert!(!p.waiting_for_ctrl_release() && !p.session.is_visible());
+        cx.notify();
+    })?;
+    let paths=panel.update(cx,|p,_,_|p.store.paths().unwrap().clone())?;
+    Ok(Reopen{paths,drop_group,removed,kept,source,position})
+}

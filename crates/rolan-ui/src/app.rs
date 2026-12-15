@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Focusable, KeyDownEvent, Modifiers,
@@ -68,9 +68,9 @@ pub enum Overlay {
 /// 右键菜单状态（PRD §5.1.3d）。
 #[derive(Debug, Clone)]
 pub struct ContextMenu {
-    /// 触发菜单的项目下标
-    pub index: usize,
     pub item_id: Id,
+    /// Stable IDs as of the right press, not whatever later occupies the slot.
+    remove: Vec<Id>,
     /// 菜单左上角（窗口坐标）
     pub position: Point<Pixels>,
 }
@@ -146,11 +146,14 @@ pub struct Toast {
 }
 
 impl Toast {
-    /// 显示时长。
-    pub const TTL: std::time::Duration = std::time::Duration::from_secs(4);
+    pub const TTL: Duration = Duration::from_secs(3);
 
-    pub fn is_expired(&self) -> bool {
-        self.at.elapsed() > Self::TTL
+    pub fn deadline(&self) -> Option<Instant> {
+        (!self.is_error).then(|| self.at + Self::TTL)
+    }
+
+    fn due(&self, armed: Instant, now: Instant) -> bool {
+        self.deadline() == Some(armed) && now >= armed
     }
 }
 
@@ -164,6 +167,9 @@ pub struct RolanApp {
     pub screen: Screen,
     pub context_menu: Option<ContextMenu>,
     pub toast: Option<Toast>,
+    toast_timer: Option<(Instant, gpui::Task<()>)>,
+    #[doc(hidden)]
+    pub package_controls: Option<crate::render::PackageControls>,
     pub monitors: MonitorSet,
     /// 系统深浅色（由平台层探测，`WM_SETTINGCHANGE` 时刷新）
     pub system_is_dark: bool,
@@ -240,6 +246,8 @@ impl RolanApp {
             screen,
             context_menu: None,
             toast: None,
+            toast_timer: None,
+            package_controls: None,
             monitors: MonitorSet::default(),
             system_is_dark,
             installed_apps: Vec::new(),
@@ -412,7 +420,11 @@ impl RolanApp {
         // 用吸附时记下的完整矩形在新屏幕上重建
         if let Some(panel) = self.dock.revealed_rect(&monitor) {
             if let Some(action) = self.dock.rebind(&monitor, panel) {
-                self.apply_dock_action(action);
+                if self.is_pinned() && self.session.is_visible() {
+                    self.reveal_docked_panel(&monitor);
+                } else {
+                    self.apply_dock_action(action);
+                }
             }
         }
         true
@@ -450,6 +462,20 @@ impl RolanApp {
             }
         }
         if after.summon.search_hotkey != before.summon.search_hotkey {self.register_hotkeys();}
+        if after.summon.pinned != before.summon.pinned ||
+            after.summon.always_on_top != before.summon.always_on_top
+        {
+            if after.summon.pinned {
+                self.blur_hold = crate::blur_hold::BlurHold::Off;
+                if self.session.is_visible() {
+                    if let Some(monitor) = self.current_monitor().cloned().filter(|_|self.dock.is_docked()) {
+                        self.reveal_docked_panel(&monitor);
+                    }
+                }
+            }
+            self.sync_panel_topmost();
+            rolan_platform_windows::wake();
+        }
         if after.summon.edge_dock!=before.summon.edge_dock || after.summon.desktop_entry!=before.summon.desktop_entry
             || after.summon.desktop_entry_position!=before.summon.desktop_entry_position {rolan_platform_windows::wake();}
         if after.general.exclude_from_capture!=before.general.exclude_from_capture {
@@ -557,40 +583,60 @@ impl RolanApp {
     }
 
     pub fn show_panel(&mut self, foreground: Option<u64>) {
-        if !self.jobs.enabled{return;}
+        self.summon(foreground, false);
+    }
+
+    /// Explicit desktop entry, not an app/manager activation or a modal dialog.
+    /// An unfinished first-run flow and a locked or protected view still win.
+    pub fn open_quick_launcher(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if !self.summon(None, true) { return; }
+        if let Some(hwnd) = self.native_window {
+            rolan_platform_windows::window_control::foreground_launcher(hwnd);
+        }
+        self.focus_panel(win,cx);
+        cx.notify();
+    }
+
+    fn reveal_docked_panel(&mut self, monitor: &rolan_core::geometry::MonitorInfo) {
+        if let (Some(h),Some(r))=(self.native_window,self.dock.set_revealed(true,monitor)){
+            self.services.window.set_bounds(h,r);
+        }
+    }
+
+    fn summon(&mut self, foreground: Option<u64>, quick: bool) -> bool {
+        if !self.jobs.enabled{return false;}
         if self.should_suppress_for_fullscreen() {
             // PRD §5.3.5：用户选择"不打扰"时，全屏应用前台不弹面板
             tracing::debug!("前台是全屏窗口且策略为不打扰，跳过呼出");
-            return;
+            return false;
         }
         let foreground = foreground.or_else(|| self.services.foreground.current());
         let lock = self.store.settings().general.lock_when_hidden;
         let was_hidden = !self.session.is_visible();
         if was_hidden {
             if let Some(m)=self.current_monitor().cloned().filter(|_|self.dock.is_docked()){
-                if let (Some(h),Some(r))=(self.native_window,self.dock.set_revealed(true,&m)){
-                    self.services.window.set_bounds(h,r);
-                }
+                self.reveal_docked_panel(&m);
             }else{self.restore_position(true);}
             self.session.show(foreground, lock);
-        }
-        if was_hidden {
             self.summon_epoch = self.summon_epoch.wrapping_add(1);
         }
-        if self.screen != Screen::Settings && !matches!(self.screen, Screen::Onboarding(_)) {
+        if (quick || self.screen != Screen::Settings)
+            && !matches!(self.screen, Screen::Onboarding(_))
+        {
             self.screen = Screen::Panel;
+            if quick {
+                self.overlay = None;
+                self.settings_dropdown = None;
+                self.close_context_menu();
+                self.end_item_capture();
+            }
         }
-        if let Some(handle) = self.native_window {
-            self.services
-                .window
-                .set_topmost(handle, self.store.settings().summon.always_on_top);
-            self.services
-                .window
-                .show(handle, rolan_platform::ShowMode::Activate);
-        }
+        self.sync_panel_topmost();
+        let shown=self.native_window.is_some_and(|h|self.services.window.show(h,rolan_platform::ShowMode::Activate));
         if lock && self.session.is_locked() {
             self.try_unlock();
         }
+        shown
     }
 
     /// 隐藏面板，必要时归还焦点（PRD §5.3.1b）。
@@ -600,11 +646,15 @@ impl RolanApp {
         self.clear_blur_hold();
         self.end_item_capture();
         self.context_menu = None;
+        self.clear_transient_toast();
         if let Some(handle) = self.native_window {
             self.services.window.hide(handle);
         }
         if let Some(m)=self.current_monitor().cloned().filter(|_|self.dock.is_docked()){
             self.dock.set_revealed(false,&m);
+            // A pinned, expanded panel had no edge polling to resume this
+            // after explicit Esc/close.
+            rolan_platform_windows::wake();
         }
         let restore = self.session.hide();
         if let Some(window) = restore {
@@ -809,15 +859,24 @@ impl RolanApp {
         .cloned()
     }
 
-    /// 面板是否置顶（启动后不自动隐藏）。
     pub fn is_pinned(&self) -> bool {
-        !self.store.settings().summon.hide_after_launch
+        self.store.settings().summon.pinned
     }
 
-    /// 切换置顶。
     pub fn toggle_pin(&mut self) {
-        let next = !self.is_pinned();
-        self.update_settings(|s| s.summon.hide_after_launch = !next);
+        self.update_settings(|s| s.summon.pinned = !s.summon.pinned);
+    }
+
+    pub(crate) fn hides_after_launch(&self) -> bool {
+        !self.is_pinned() && self.store.settings().summon.hide_after_launch
+    }
+
+    fn sync_panel_topmost(&self) {
+        if let Some(hwnd)=self.native_window {
+            self.services.window.set_topmost(
+                hwnd,self.is_pinned() || self.store.settings().summon.always_on_top || self.blur_hold.active(),
+            );
+        }
     }
 
     /// 从修饰键更新排序模式。返回是否需要重绘。
@@ -953,7 +1012,7 @@ impl RolanApp {
     pub(crate) fn after_launch(&mut self,item_id:&Id) {
         self.store.record_launch(item_id);
         self.session.note_launch();
-        if self.store.settings().summon.hide_after_launch {
+        if self.hides_after_launch() {
             self.hide_panel();
         }
     }
@@ -979,14 +1038,16 @@ impl RolanApp {
     // ---------------- 右键菜单 ----------------
 
     pub fn open_context_menu(&mut self, index: usize, position: Point<Pixels>) {
-        let cells=self.cells_range(index..index+1);
-        if let Some(cell)=cells.first() {
-            self.context_menu = Some(ContextMenu {
-                index,
-                item_id: cell.item_id.clone(),
-                position,
-            });
-        }
+        if self.restricted() || self.jobs.pending.is_some() {return;}
+        let Some(item_id)=self.panel_id_at(index).filter(|id|self.store.find_item(id).is_some()) else{return;};
+        // Search results use a different ordering from Browse. Never carry a
+        // stale grid multi-selection over to the right-clicked search result.
+        let remove=if self.session.mode()!=PanelMode::Search
+            && self.session.is_selected(index) && self.session.selection().len()>1
+        {
+            self.session.selection().iter().filter_map(|i|self.panel_id_at(*i)).collect()
+        }else{vec![item_id.clone()]};
+        self.context_menu=Some(ContextMenu{item_id,remove,position});
     }
 
     pub fn close_context_menu(&mut self) {
@@ -1007,10 +1068,8 @@ impl RolanApp {
 
     /// 执行菜单命令。
     pub fn run_menu_command(&mut self, command: MenuCommand) {
-        let Some(menu) = self.context_menu.clone() else {
-            return;
-        };
-        self.context_menu = None;
+        if self.restricted() || self.jobs.pending.is_some() {return;}
+        let Some(menu) = self.context_menu.take() else{return;};
         let item_id = menu.item_id;
         let Some(item) = self.store.database().find_item(&item_id).cloned() else {
             return;
@@ -1039,11 +1098,11 @@ impl RolanApp {
                 }
             }
             MenuCommand::Delete => {
-                if self.store.settings().general.layout_locked {return;}
-                let ids=if self.session.selection().len()>1 {
-                    self.session.selection().iter().filter_map(|i|self.panel_id_at(*i)).collect()
-                }else{vec![item_id]};
-                self.jobs.pending=Some(crate::jobs::Pending::Remove(ids));
+                if self.store.settings().general.layout_locked {
+                    self.warn("解除布局锁后才能从启动台移除项目");
+                    return;
+                }
+                self.jobs.pending=Some(crate::jobs::Pending::Remove(menu.remove));
             }
             MenuCommand::Relocate => {
                 self.open_item_editor(&item_id);
@@ -1282,6 +1341,7 @@ impl RolanApp {
     // ---------------- 提示 ----------------
 
     pub fn info(&mut self, text: impl Into<String>) {
+        if !self.session.is_visible() {return;}
         self.toast = Some(Toast {
             text: text.into(),
             at: Instant::now(),
@@ -1300,13 +1360,37 @@ impl RolanApp {
         });
     }
 
-    /// 清掉过期提示，返回是否需要重绘。
-    pub fn expire_toast(&mut self) -> bool {
-        if self.toast.as_ref().is_some_and(Toast::is_expired) {
-            self.toast = None;
-            return true;
-        }
-        false
+    pub(crate) fn dismiss_toast(&mut self) {
+        self.toast = None;
+        self.toast_timer = None;
+    }
+
+    fn clear_transient_toast(&mut self) {
+        if self.toast.as_ref().and_then(Toast::deadline).is_some() {self.dismiss_toast();}
+    }
+
+    /// One cancellable UI task only while a transient toast exists. A late
+    /// callback from a replaced toast must not dismiss its successor or a fault.
+    pub(crate) fn arm_toast_expiry(&mut self,cx:&mut Context<Self>) {
+        let deadline=self.toast.as_ref().and_then(Toast::deadline);
+        if self.toast_timer.as_ref().map(|(at,_)|*at)==deadline{return;}
+        self.toast_timer=None;
+        let Some(deadline)=deadline else{return;};
+        if Instant::now()>=deadline {self.toast=None;return;}
+        let task=cx.spawn(async move |weak,cx|{
+            loop {
+                let delay=deadline.saturating_duration_since(Instant::now());
+                if delay.is_zero(){break;}
+                cx.background_executor().timer(delay).await;
+            }
+            let _=weak.update(cx,|p,cx|{
+                if p.toast.as_ref().is_some_and(|toast|toast.due(deadline,Instant::now())){
+                    p.toast=None;
+                    cx.notify();
+                }
+            });
+        });
+        self.toast_timer=Some((deadline,task));
     }
 
 
@@ -1356,11 +1440,21 @@ impl RolanApp {
     }
 
     /// 驱动一次贴边状态机（在轮询里调用）。返回是否有动作发生。
+    pub fn needs_edge_tick(&self) -> bool {
+        self.store.settings().summon.edge_dock.enabled && self.dock.is_docked()
+            && !(self.is_pinned() && self.session.is_visible() && !self.is_peeking())
+    }
+
     pub fn tick_edge_dock(&mut self, now: Instant) -> bool {
+        if !self.needs_edge_tick() {return false;}
+        let cursor=self.services.window.cursor_position();
+        self.advance_edge_dock(now,cursor)
+    }
+
+    #[doc(hidden)]
+    pub fn advance_edge_dock(&mut self, now: Instant, cursor: Option<(i32,i32)>) -> bool {
+        if !self.needs_edge_tick() {return false;}
         let settings = self.store.settings().summon.edge_dock.clone();
-        if !settings.enabled || !self.dock.is_docked() {
-            return false;
-        }
         let Some(monitor) = self.current_monitor().cloned() else {
             return false;
         };
@@ -1371,8 +1465,7 @@ impl RolanApp {
             || self.jobs.verifying||self.jobs.dialog||self.jobs.pending.is_some()||(self.session.is_visible() && self.screen!=Screen::Panel);
         if self.should_suppress_for_fullscreen(){return false;}
         // 每次 tick 前刷新鼠标坐标（不装钩子，只主动查询）
-        self.cursor_position = self.services.window.cursor_position();
-        let cursor = self.cursor_position;
+        self.cursor_position = cursor;
         match self.dock.tick(now, cursor, &monitor, &settings, frozen) {
             Some(action) => {
                 self.apply_dock_action(action);
@@ -1400,6 +1493,7 @@ impl RolanApp {
             }
             DockAction::Conceal(rect) => {
                 self.clear_blur_hold();
+                self.clear_transient_toast();
                 self.session.note_launch();self.session.hide();
                 self.services.window.set_bounds(handle, rect);
             }
@@ -1407,19 +1501,14 @@ impl RolanApp {
     }
 
     fn eligible_for_automatic_blur(&self) -> bool {
-        self.session.is_visible() && self.store.settings().summon.hide_on_blur
+        self.session.is_visible() && !self.is_pinned() && self.store.settings().summon.hide_on_blur
             && !self.jobs.verifying && !self.jobs.dialog && !self.jobs.busy
             && self.jobs.pending.is_none() && self.overlay.is_none() && self.context_menu.is_none()
     }
 
     fn clear_blur_hold(&mut self) {
         if std::mem::take(&mut self.blur_hold).active() {
-            self.restore_blur_topmost();
-        }
-    }
-    fn restore_blur_topmost(&self) {
-        if let Some(h)=self.native_window {
-            self.services.window.set_topmost(h,self.store.settings().summon.always_on_top);
+            self.sync_panel_topmost();
         }
     }
 
@@ -1468,9 +1557,9 @@ impl RolanApp {
         let eligible=self.eligible_for_automatic_blur();
         match self.blur_hold.tick(now,eligible,active,ctrl) {
             Step::Retain=>false,
-            Step::Stop=>{self.restore_blur_topmost();false},
+            Step::Stop=>{self.sync_panel_topmost();false},
             Step::Hide=>{
-                self.restore_blur_topmost();
+                self.sync_panel_topmost();
                 self.session.note_launch();self.hide_panel();true
             }
         }
@@ -1787,18 +1876,18 @@ mod tests {
 
     #[test]
     fn toast_expires_after_ttl() {
-        let fresh = Toast {
-            text: "x".into(),
-            at: Instant::now(),
-            is_error: false,
-        };
-        assert!(!fresh.is_expired());
-        let stale = Toast {
-            text: "x".into(),
-            at: Instant::now() - Toast::TTL - std::time::Duration::from_secs(1),
-            is_error: true,
-        };
-        assert!(stale.is_expired());
+        let at=Instant::now();
+        let first=Toast{text:"first".into(),at,is_error:false};
+        let next=Toast{text:"next".into(),at:at+Duration::from_secs(2),is_error:false};
+        let fault=Toast{text:"fault".into(),at,is_error:true};
+        let drop_deadline=first.deadline().unwrap();
+        let remove_deadline=next.deadline().unwrap();
+        assert!(!first.due(drop_deadline,drop_deadline-Duration::from_millis(1)));
+        assert!(first.due(drop_deadline,drop_deadline));
+        assert!(!next.due(drop_deadline,remove_deadline));
+        assert!(next.due(remove_deadline,remove_deadline));
+        assert!(!fault.due(drop_deadline,remove_deadline));
+        assert!(fault.deadline().is_none());
     }
 
     #[test]
