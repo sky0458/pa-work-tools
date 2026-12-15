@@ -247,7 +247,11 @@ async fn idle_toast(panel:Panel,cx:&mut AsyncApp,prefix:&str)->Result<()>{
     until(cx,"transient feedback did not go away on idle",|cx|panel.update(cx,|p,_,_|p.toast.is_none())).await
 }
 
-async fn remove_confirmation(raw:u64,panel:Panel,cx:&mut AsyncApp,probe:&PackageControls,index:usize,id:&Id,confirm:bool)->Result<()>{
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum RemoveDecision { Cancel, Confirm, ReplacedBeforeRelease }
+
+async fn remove_confirmation(raw:u64,panel:Panel,cx:&mut AsyncApp,probe:&PackageControls,index:usize,id:&Id,mode:RemoveDecision)->Result<()>{
+    let confirm=mode!=RemoveDecision::Cancel;
     let at=panel.update(cx,|p,_,_|{
         let r=p.grid_bounds_slot().get()?;
         let m=p.grid_metrics();
@@ -278,6 +282,17 @@ async fn remove_confirmation(raw:u64,panel:Panel,cx:&mut AsyncApp,probe:&Package
     wait(cx,Duration::from_millis(50)).await;
     ensure!(panel.update(cx,|p,_,_|p.jobs.pending.is_some() && p.store.find_item(id).is_some())?,
         "removal changed data before release");
+    if mode==RemoveDecision::ReplacedBeforeRelease{
+        // Model an asynchronous save conflict landing just before release,
+        // while the last painted button still means "remove". No real data.
+        panel.update(cx,|p,_,_|p.jobs.pending=Some(Pending::External))?;
+        up(raw,target,false)?;
+        let input=probe.take_gate_input();
+        ensure!(input==(Some(true),None) && panel.update(cx,|p,_,_|matches!(&p.jobs.pending,Some(Pending::External))
+            && p.store.find_item(id).is_some())?,"stale Remove click acted on a new save-conflict decision");
+        panel.update(cx,|p,_,cx|{p.jobs.pending=None;cx.notify();})?;
+        return Ok(());
+    }
     up(raw,target,false)?;
     let input=probe.take_gate_input();
     let state=panel.update(cx,|p,_,_|(p.jobs.pending.is_some(),p.store.find_item(id).is_some(),
@@ -308,15 +323,17 @@ async fn check_removal(badge:&mut Badge,panel:Panel,cx:&mut AsyncApp,raw:u64,roo
     until(cx,"grid not ready for context test",|cx|panel.update(cx,|p,_,_|p.grid_bounds_slot().get().is_some())).await?;
     // A right-click outside an existing multiselection must act only on the
     // clicked item, including after a cancelled confirmation.
-    remove_confirmation(raw,panel,cx,probe,2,&removed[0],false).await?;
+    remove_confirmation(raw,panel,cx,probe,2,&removed[0],RemoveDecision::Cancel).await?;
     wait(cx,Duration::from_millis(70)).await;
-    remove_confirmation(raw,panel,cx,probe,2,&removed[0],true).await?;
+    remove_confirmation(raw,panel,cx,probe,2,&removed[0],RemoveDecision::ReplacedBeforeRelease).await?;
+    wait(cx,Duration::from_millis(70)).await;
+    remove_confirmation(raw,panel,cx,probe,2,&removed[0],RemoveDecision::Confirm).await?;
     idle_toast(panel,cx,"已移除 1 项").await?;
     send(raw,WM_CHAR,'z' as usize,1)?;
     let index=panel.update(cx,|p,_,_|p.session.hits().iter().position(|h|h.item_id==removed[1]))?
         .context("typing did not find the independent search removal fixture")?;
     wait(cx,Duration::from_millis(70)).await;
-    remove_confirmation(raw,panel,cx,probe,index,&removed[1],true).await?;
+    remove_confirmation(raw,panel,cx,probe,index,&removed[1],RemoveDecision::Confirm).await?;
     ensure!(panel.update(cx,|p,_,_|p.session.query()=="z" && p.session.hits().iter().all(|h|h.item_id!=removed[1])
         && kept.iter().all(|id|p.store.find_item(id).is_some()) && p.toast.as_ref().is_some_and(|t|t.deadline().is_some()))?,
         "search showed a removed hit or removed an unrelated item");

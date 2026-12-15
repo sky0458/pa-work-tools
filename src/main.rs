@@ -246,7 +246,7 @@ fn main()->anyhow::Result<()>{
                 let stale_blur=check.reopen_profile().expect("durable Rolan add/remove verification");
                 report.push_str(&format!("\nRolan stale GPUI blur notifications ignored using current Win32 foreground: {stale_blur}"));
                 report.push_str("\nRolan R: real Win32 clicks open only the focused, searchable quick-launch HWND; hidden and visible Workbench page/placement/activation untouched");
-                report.push_str("\nRolan context menu: actual right-click and release, isolated remove confirmation/cancel, Browse/Search, source sentinels and reopened data");
+                report.push_str("\nRolan context menu: actual right-click and release, isolated remove confirmation/cancel, stale confirmation rejected, Browse/Search, source sentinels and reopened data");
                 report.push_str("\nRolan feedback: actual drop and removal toasts clear on idle; close/reopen drops transient feedback");
                 report.push_str("\nRolan pin: actual toolbar click; native topmost, real focus transfer, explicit close, and automatic edge/blur after unpin");
                 report.push_str("\nRolan Ctrl hold/release; same native badge drag/right menu; FileDrop after keyboard in empty+populated, duplicate skipped, durable config, no launch");
