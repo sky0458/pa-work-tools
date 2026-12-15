@@ -24,17 +24,20 @@ use rolan_core::geometry::{MonitorSet,Rect};
 use rolan_platform_windows::{monitors,wake};
 use std::{sync::Mutex,time::{Duration,Instant}};
 use windows_sys::Win32::{
-    Foundation::{HWND,RECT},
+    Foundation::{HWND,POINT,RECT},
     Graphics::Gdi::{CreateEllipticRgn,DeleteObject,PtInRegion,SetWindowRgn},
-    UI::{HiDpi::GetDpiForWindow,Input::KeyboardAndMouse::{GetAsyncKeyState,VK_LBUTTON,VK_RBUTTON},WindowsAndMessaging::*}
+    UI::{Controls::WM_MOUSELEAVE,HiDpi::GetDpiForWindow,Input::KeyboardAndMouse::{GetAsyncKeyState,VK_LBUTTON,VK_RBUTTON},WindowsAndMessaging::*}
 };
 use anyhow::{ensure,Context as _,Result};
 
 type Point=(i32,i32);
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum HoverArea { Ball, Sessions }
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub enum Action {Hover,Press,Menu,Top,Home,Host,Close,Quit,Pick(String),Position(Point),Tick(Instant),Rows(Vec<(String,String)>)}
+pub enum Action {Pointer(HoverArea,bool),Press,Menu,Top,Home,Host,Close,Quit,Pick(String),Position(Point),Tick(Instant),Rows(Vec<(String,String)>)}
 static QUEUE:Mutex<Vec<Action>>=Mutex::new(vec![]);
-fn emit(action:Action){QUEUE.lock().unwrap().push(action);wake();}
+fn emit(action:Action){QUEUE.lock().unwrap_or_else(|e|e.into_inner()).push(action);wake();}
+pub fn native_presence(area:HoverArea,inside:bool){emit(Action::Pointer(area,inside));}
 pub fn collect()->Vec<Action>{std::mem::take(&mut *QUEUE.lock().unwrap())}
 
 #[derive(Clone,Copy,PartialEq,Eq,Debug)]
@@ -49,9 +52,9 @@ impl Kind {
     }
 }
 struct Popup{kind:Kind,alpha:u8,top:bool,rows:Vec<(String,String)>}
-fn row(n:usize,text:String,action:Action)->impl IntoElement{
+fn row(n:usize,text:String,action:Action,menu:bool)->impl IntoElement{
     div().id(("row",n)).w_full().h(px(32.)).flex_none().flex().items_center().px(px(8.)).text_sm()
-        .text_color(rgb(0xe5e7eb)).bg(rgb(0x0f172a)).hover(|e|e.bg(rgb(0x334155)))
+        .text_color(rgb(0xe5e7eb)).bg(rgb(0x0f172a)).when(menu,|e|e.hover(|e|e.bg(rgb(0x334155))))
         .rounded(px(6.)).cursor_pointer().on_click(move|_,_,_|emit(action.clone()))
         .child(div().truncate().child(text))
 }
@@ -62,23 +65,21 @@ impl Render for Popup {
             Kind::Ball=>div().id("rdp").size_full().bg(rgb(0x38bdf8)).rounded_full().opacity(alpha)
                 .flex().items_center().justify_center().text_color(rgb(0x082f49)).font_weight(gpui::FontWeight::BOLD)
                 .cursor_pointer().child("RDP")
-                .on_hover(|hover,_,_|if *hover {emit(Action::Hover)})
                 .on_mouse_down(MouseButton::Left,|_,_,_|emit(Action::Press))
                 .on_mouse_down(MouseButton::Right,|_,_,_|emit(Action::Menu))
                 .into_any_element(),
             Kind::List=>div().id("sessions").size_full().flex().flex_col().p(px(8.)).gap(px(4.))
                 .rounded(px(10.)).bg(rgb(0x172033)).opacity(alpha)
-                .on_hover(|hover,_,_|if *hover {emit(Action::Hover)})
-                .child(row(0,"Host Desktop".into(),Action::Host))
+                .child(row(0,"Host Desktop".into(),Action::Host,false))
                 .when(self.rows.is_empty(),|e|e.child(div().h(px(32.)).text_sm().text_color(rgb(0x94a3b8)).child("No MSTSC windows")))
-                .children(self.rows.iter().take(9).enumerate().map(|(i,(id,title))|row(i+1,format!("{}   {title}",i+1),Action::Pick(id.clone()))))
+                .children(self.rows.iter().take(9).enumerate().map(|(i,(id,title))|row(i+1,format!("{}   {title}",i+1),Action::Pick(id.clone()),false)))
                 .into_any_element(),
             Kind::Menu=>div().size_full().flex().flex_col().p(px(4.)).gap(px(4.)).rounded(px(8.)).bg(rgb(0x172033))
-                .child(row(0,"显示主窗".into(),Action::Home))
-                .child(row(1,if self.top{"取消置顶"}else{"置顶"}.into(),Action::Top))
-                .child(row(2,"本机桌面".into(),Action::Host))
-                .child(row(3,"关闭悬浮控制器".into(),Action::Close))
-                .child(row(4,"退出".into(),Action::Quit)).into_any_element(),
+                .child(row(0,"显示主窗".into(),Action::Home,true))
+                .child(row(1,if self.top{"取消置顶"}else{"置顶"}.into(),Action::Top,true))
+                .child(row(2,"本机桌面".into(),Action::Host,true))
+                .child(row(3,"关闭悬浮控制器".into(),Action::Close,true))
+                .child(row(4,"退出".into(),Action::Quit,true)).into_any_element(),
         }
     }
 }
@@ -111,6 +112,11 @@ fn in_ball(r:Rect,(x,y):Point)->bool {
     r.contains(x,y) && (x-cx).pow(2)+(y-cy).pow(2)<=(r.width()/2).pow(2)
 }
 
+pub(crate) fn hover_hit(area:HoverArea,width:i32,height:i32,p:Point)->bool{
+    let r=Rect::from_size(0,0,width,height);
+    match area{HoverArea::Ball=>in_ball(r,p),HoverArea::Sessions=>r.contains(p.0,p.1)}
+}
+
 struct Surface {
     handle:WindowHandle<Popup>,
     hwnd:isize,kind:Kind,
@@ -138,7 +144,8 @@ impl Surface {
             let style=GetWindowLongPtrW(h,GWL_STYLE) as u32;
             SetWindowLongPtrW(h,GWL_STYLE,((style&!(WS_CAPTION|WS_THICKFRAME|WS_SYSMENU|WS_MAXIMIZEBOX|WS_MINIMIZEBOX))|WS_POPUP) as isize);
         }
-        crate::popup::install(hwnd as u64,crate::popup::Role::Controller)?;
+        use crate::popup::Role;
+        crate::popup::install(hwnd as u64,match kind{Kind::Ball=>Role::Ball,Kind::List=>Role::Sessions,Kind::Menu=>Role::Controller})?;
         Ok(Self{handle,hwnd,kind,current:None})
     }
     fn hide(&mut self){
@@ -186,11 +193,40 @@ fn arm_earlier(armed:&mut Option<Instant>,deadline:Instant)->bool{
     if armed.is_some_and(|current|current<=deadline){return false;}
     *armed=Some(deadline);true
 }
+const LEAVE_GRACE:Duration=Duration::from_millis(500);
+struct Hover {
+    last:Instant,open:bool,ball:bool,list:bool,wait_for_exit:bool,
+}
+impl Hover {
+    fn new(now:Instant)->Self{Self{last:now,open:false,ball:false,list:false,wait_for_exit:false}}
+    fn hide(&mut self){
+        self.open=false;
+        self.wait_for_exit=self.ball;
+        self.list=false;
+    }
+    /// Reflect exact visible input surfaces. A hidden list cannot open itself.
+    /// Return true only on a new allowed ball entry, to re-arm a manually closed list.
+    fn sample(&mut self,now:Instant,ball:bool,list:bool,menu:bool)->bool{
+        let entering=ball&&!self.ball;
+        let left=(self.ball||self.list)&&!(ball||list);
+        self.ball=ball;self.list=list;
+        if !ball{self.wait_for_exit=false;}
+        if menu{return false;}
+        if entering && !self.wait_for_exit{
+            self.open=true;self.last=now;return true;
+        }
+        if self.open {
+            if ball||list||left{self.last=now;}
+            else if now.saturating_duration_since(self.last)>=LEAVE_GRACE{self.open=false;}
+        }
+        false
+    }
+}
 struct Drag{start:Point, origin:Point, moved:bool}
 pub struct Deck {
     ball:Surface,list:Surface,menu:Surface,screens:MonitorSet,
-    prefs:Options, enabled:bool,top:bool,menu_open:bool,expanded:bool,
-    last:Instant,drag:Option<Drag>,down:bool,armed:Option<Instant>,scan:bool,last_scan:Option<Instant>,live_position:Option<Point>,
+    prefs:Options, enabled:bool,top:bool,menu_open:bool,hover:Hover,
+    drag:Option<Drag>,down:bool,armed:Option<Instant>,scan:bool,last_scan:Option<Instant>,live_position:Option<Point>,
     rows:Vec<(String,String)>,dirty:bool,forced_collapse:bool,
 }
 impl Deck {
@@ -199,7 +235,7 @@ impl Deck {
         let list=Surface::open(Kind::List,cx).await?;
         let menu=Surface::open(Kind::Menu,cx).await?;
         Ok(Self{ball,list,menu,screens:monitors::enumerate(),prefs:Options::default(),enabled:false,
-            top:true,menu_open:false,expanded:false,last:Instant::now(),drag:None,down:false,armed:None,live_position:None,
+            top:true,menu_open:false,hover:Hover::new(Instant::now()),drag:None,down:false,armed:None,live_position:None,
             scan:false,last_scan:None,rows:vec![],dirty:true,forced_collapse:false})
     }
     pub fn refresh(&mut self){
@@ -214,15 +250,29 @@ impl Deck {
             // snap the window back between mouse-down and persisted mouse-up.
             if !enabled || self.prefs.position!=prefs.position{self.live_position=None;}
             self.prefs=prefs.clone();self.dirty=true;
-            if !enabled {self.collapse();self.armed=None;self.drag=None;self.rows.clear();self.last_scan=None;}
+            if !enabled {self.collapse();self.hover=Hover::new(Instant::now());self.armed=None;self.drag=None;self.rows.clear();self.last_scan=None;}
             if enabled && prefs.always_show_tabs {self.forced_collapse=false;}
         }
     }
-    pub fn collapse(&mut self){self.expanded=false;self.menu_open=false;self.forced_collapse=true;}
+    pub fn collapse(&mut self){self.hover.hide();self.menu_open=false;self.forced_collapse=true;}
     fn list_open(&self)->bool{
-        !self.menu_open && (self.expanded || (self.prefs.always_show_tabs && !self.forced_collapse))
+        !self.menu_open && (self.hover.open || (self.prefs.always_show_tabs && !self.forced_collapse))
     }
     fn layout(&self)->Option<Layout>{geometry(&self.screens,self.live_position.or(self.prefs.position),self.rows.len())}
+    fn accepts_list_pointer(&self)->bool{self.list_open() && self.list.current.is_some()}
+    fn observe_pointer(&mut self,now:Instant,ball:bool,list:bool){
+        if self.hover.sample(now,ball,list,self.menu_open){self.forced_collapse=false;}
+    }
+    fn sample_visible_windows(&mut self,now:Instant,p:Point){
+        // The native shell identifies the window at the physical pointer.
+        // Do not count covered surfaces, clipped corners or a hidden list.
+        let top=unsafe{WindowFromPoint(POINT{x:p.0,y:p.1})} as isize;
+        let ball=top==self.ball.hwnd && self.ball.current.is_some_and(|(r,_)|in_ball(r,p));
+        let list=top==self.list.hwnd && self.accepts_list_pointer();
+        if !ball{crate::popup::hover_fallback(self.ball.hwnd,true);}
+        if !list{crate::popup::hover_fallback(self.list.hwnd,true);}
+        self.observe_pointer(now,ball,list);
+    }
     /// UI events enter only through these typed decisions. A missed mouse-up is
     /// recovered by the drag timer, never by a process-wide keyboard hook.
     pub fn react(&mut self,action:Action)->Option<Action>{
@@ -235,17 +285,25 @@ impl Deck {
         let layout=self.layout()?;
         let now=Instant::now();
         match action{
-            Action::Hover if !self.menu_open=>{self.last=now;self.expanded=true;self.forced_collapse=false;}
+            Action::Pointer(HoverArea::Ball,inside)=>{
+                if !inside || self.ball.current.is_some(){self.observe_pointer(now,inside,self.hover.list);}
+            }
+            Action::Pointer(HoverArea::Sessions,inside)=>{
+                let eligible=inside&&self.accepts_list_pointer();
+                self.observe_pointer(now,self.hover.ball,eligible);
+            }
             Action::Press=>{
                 if self.menu_open{self.menu_open=false;return None;}
                 self.drag=monitors::cursor_position().map(|p|Drag{start:p,origin:(layout.ball.left,layout.ball.top),moved:false});
             }
-            Action::Menu=>{self.menu_open=!self.menu_open;self.expanded=false;self.down=true;}
+            Action::Menu=>{self.menu_open=!self.menu_open;self.hover.hide();self.down=true;}
             Action::Top=>{self.top=!self.top;self.menu_open=false;self.dirty=true;}
             Action::Rows(rows)=>{if self.rows!=rows {self.rows=rows;self.dirty=true;}}
             Action::Tick(_)=>{
-                let Some(point)=monitors::cursor_position() else{self.drag=None;self.menu_open=false;self.expanded=false;return None};
-                let (left,right)=unsafe{(GetAsyncKeyState(VK_LBUTTON as i32)<0,GetAsyncKeyState(VK_RBUTTON as i32)<0)};
+                let Some(point)=monitors::cursor_position() else{self.drag=None;self.menu_open=false;self.hover.hide();return None};
+                let (left,right)=if self.drag.is_some()||self.menu_open{
+                    unsafe{(GetAsyncKeyState(VK_LBUTTON as i32)<0,GetAsyncKeyState(VK_RBUTTON as i32)<0)}
+                }else{(false,false)};
                 if let Some(drag)=self.drag.as_mut(){
                     drag.moved|=moved(drag.start,point);
                     if drag.moved {
@@ -258,24 +316,25 @@ impl Deck {
                     if !left {
                         let moved=drag.moved;
                         self.drag=None;
-                        return if moved {self.live_position.map(Action::Position)}else{Some(Action::Home)};
+                        if moved{return self.live_position.map(Action::Position);}
+                        self.collapse();
+                        return Some(Action::Home);
                     }
                 }
                 if self.menu_open{
                     if (left||right) && !self.down && !layout.menu.contains(point.0,point.1) && !in_ball(layout.ball,point) {self.menu_open=false;}
                     self.down=left||right;
                 }
-                if self.expanded{
-                    if self.drag.is_some() || in_ball(layout.ball,point) || layout.list.contains(point.0,point.1){self.last=now;}
-                    else if now.duration_since(self.last)>=Duration::from_millis(500){self.expanded=false;}
-                }
+                if self.drag.is_some(){self.hover.last=now;}
+                else{self.sample_visible_windows(now,point);}
             }
             Action::Home|Action::Host|Action::Quit|Action::Close|Action::Pick(_)=>{self.collapse();return Some(action);}
             _=>{}
         }
         None
     }
-    pub fn paint(&mut self,cx:&mut AsyncApp)->Result<()>{
+    pub fn paint(&mut self,cx:&mut AsyncApp)->Result<()>{self.paint_native(cx,true)}
+    fn paint_native(&mut self,cx:&mut AsyncApp,scan_sessions:bool)->Result<()>{
         if !self.enabled{self.ball.hide();self.list.hide();self.menu.hide();return Ok(());}
         let r=self.layout().context("系统未报告可用显示器")?;
         if self.dirty {
@@ -289,10 +348,14 @@ impl Deck {
             self.dirty=false;
         }
         let n=self.rows.len();
+        let revealed=self.ball.current.is_none();
         self.ball.show(r.ball,self.top,n)?;
+        if revealed && !self.menu_open{
+            if let Some(point)=monitors::cursor_position(){self.sample_visible_windows(Instant::now(),point);}
+        }
         if self.menu_open{self.menu.show(r.menu,self.top,n)?;}else{self.menu.hide();}
         if self.list_open(){self.list.show(r.list,self.top,n)?;}else{self.list.hide();}
-        if self.list_open() && !self.scan && self.last_scan.is_none_or(|when|when.elapsed()>=Duration::from_secs(1)){
+        if scan_sessions && self.list_open() && !self.scan && self.last_scan.is_none_or(|when|when.elapsed()>=Duration::from_secs(1)){
             self.scan=true;self.last_scan=Some(Instant::now());
             cx.background_executor().spawn(async{
                 let rows=crate::remote::native::sessions().unwrap_or_default().into_iter().take(9)
@@ -300,7 +363,9 @@ impl Deck {
                 emit(Action::Rows(rows));
             }).detach();
         }
-        let delay=if self.drag.is_some(){15}else if self.menu_open{40}else if self.expanded{60}else if self.list_open(){1000}else{return Ok(())};
+        let recovering_leave=self.hover.wait_for_exit && crate::popup::hover_fallback(self.ball.hwnd,false);
+        let delay=if self.drag.is_some(){15}else if self.menu_open{40}else if self.hover.open||recovering_leave{60}
+            else if self.list_open(){1000}else{return Ok(())};
         let delay=Duration::from_millis(delay);
         let deadline=Instant::now()+delay;
         if arm_earlier(&mut self.armed,deadline){
@@ -311,13 +376,53 @@ impl Deck {
     }
     /// Exercise the same placement and region code that serves actual users.
     pub fn smoke(&mut self,cx:&mut AsyncApp)->Result<Vec<String>>{
-        self.configure(true,&Options::default());
+        let mut initial=Options::default();
+        if let (Some(p),Some(screen))=(monitors::cursor_position(),self.screens.primary()){
+            if geometry(&self.screens,None,0).is_some_and(|r|in_ball(r.ball,p)){
+                initial.position=Some((screen.work_rect.left+8,screen.work_rect.top+8));
+            }
+        }
+        self.configure(true,&initial);
         let original=unsafe{GetForegroundWindow()};
         let mut observations=vec![];
+        self.last_scan=Some(Instant::now());
+        self.paint_native(cx,false)?;
+        ensure!(self.list.current.is_none() && self.armed.is_none(),"冷启动收起时不应有指针轮询");
+        let _=collect();
+        let h=self.ball.hwnd as HWND;
+        let r=self.ball.current.unwrap().0;
+        let center=(r.width()/2 | ((r.height()/2)<<16)) as isize;
+        unsafe{
+            SendMessageW(h,WM_MOUSEMOVE,0,0); // Outside the circular hit zone.
+            SendMessageW(self.list.hwnd as HWND,WM_MOUSEMOVE,0,center); // Not visible yet.
+        }
+        ensure!(!collect().iter().any(|a|matches!(a,Action::Pointer(_,true))),"隐藏窗口或圆球透明角不应触发 hover");
+        unsafe{SendMessageW(h,WM_MOUSEMOVE,0,center);}
+        let incoming=collect();
+        ensure!(incoming.iter().any(|a|*a==Action::Pointer(HoverArea::Ball,true)),"冷启动 HWND 未收到原生 hover");
+        for event in incoming{self.react(event);}
+        self.paint_native(cx,false)?;
+        ensure!(self.list.current.is_some(),"首个原生 hover 未打开会话列表");
+        unsafe{SendMessageW(self.list.hwnd as HWND,WM_MOUSEMOVE,0,center);}
+        let list_events=collect();
+        ensure!(list_events.iter().any(|a|*a==Action::Pointer(HoverArea::Sessions,true)),"可见列表 HWND 缺少原生 hover");
+        for event in list_events{self.react(event);}
+        ensure!(self.hover.list && self.list_open(),"移至列表时不应收起");
+        self.collapse();
+        self.paint_native(cx,false)?;
+        unsafe{SendMessageW(h,WM_MOUSEMOVE,0,center);}
+        for event in collect(){self.react(event);}
+        ensure!(!self.list_open(),"主动收起后仍在圆球内不应立即重开");
+        unsafe{SendMessageW(h,WM_MOUSELEAVE,0,0);}
+        for event in collect(){self.react(event);}
+        unsafe{SendMessageW(h,WM_MOUSEMOVE,0,center);}
+        for event in collect(){self.react(event);}
+        ensure!(self.list_open(),"离开再进入圆球后应重新展开");
+        observations.push("native hover: first visible nonactivating HWND, opens on entry, recloses until exit/reentry".into());
         for n in [0,1,9,10] {
             self.rows=(0..n).map(|i|(i.to_string(),format!("sample {i}"))).collect();
             self.last_scan=Some(Instant::now());
-            self.expanded=true;self.dirty=true;self.paint(cx)?;
+            self.hover.open=true;self.dirty=true;self.paint_native(cx,false)?;
             for s in [&self.ball,&self.list]{
                 let h=s.hwnd as HWND;let mut actual=RECT::default();
                 unsafe{
@@ -330,13 +435,20 @@ impl Deck {
                 }
             }
         }
-        self.menu_open=true;self.paint(cx)?;
-        ensure!(self.menu.current.is_some() && self.list.current.is_none(),"菜单未独立显示");
+        let pinned=Options{always_show_tabs:true,..initial};
+        self.configure(true,&pinned);
+        self.hover.hide();
+        self.paint_native(cx,false)?;
+        ensure!(self.list.current.is_some(),"常显开启时不要求 pointer 进入");
+        self.react(Action::Menu);self.paint_native(cx,false)?;
+        ensure!(self.menu.current.is_some() && self.list.current.is_none(),"右键菜单必须独立遮盖会话列表");
+        self.react(Action::Menu);self.paint_native(cx,false)?;
+        ensure!(self.menu.current.is_none() && self.list.current.is_some(),"退出菜单后恢复常显列表");
         for surface in [&self.ball,&self.list,&self.menu]{crate::popup::check_controller(surface.hwnd)?;}
         observations.push("controller WM_MOUSEACTIVATE: 3 windows x 2 buttons = MA_NOACTIVATE (click retained)".to_string());
         let foreground=unsafe{GetForegroundWindow()};
         ensure!(foreground==original || ![self.ball.hwnd,self.list.hwnd,self.menu.hwnd].contains(&(foreground as isize)),"浮窗抢占焦点");
-        self.configure(false,&Options::default());self.paint(cx)?;
+        self.configure(false,&Options::default());self.paint_native(cx,false)?;
         Ok(observations)
     }
 }
@@ -374,6 +486,40 @@ mod tests{
         assert_eq!(left.menu.left,left.ball.right+2);
         assert!(!in_ball(left.ball,(0,0)));assert!(in_ball(left.ball,(32,32)));
         assert!(!moved((10,10),(13,13)));assert!(moved((10,10),(14,10)));assert!(moved((10,10),(10,6)));
+    }
+    #[test] fn hover_crosses_gap_stays_on_visible_list_and_expires_at_exact_grace(){
+        let t=Instant::now();
+        let mut hover=Hover::new(t);
+        assert!(hover.sample(t,true,false,false));
+        hover.sample(t+Duration::from_millis(10),false,false,false);
+        hover.sample(t+Duration::from_millis(499),false,false,false);
+        assert!(hover.open,"球到列表的物理间隙不应闪退");
+        hover.sample(t+Duration::from_millis(500),false,true,false);
+        assert!(hover.open);
+        hover.sample(t+Duration::from_secs(10),false,true,false);
+        assert!(hover.open);
+        hover.sample(t+Duration::from_secs(11),false,false,false);
+        hover.sample(t+Duration::from_millis(11499),false,false,false);
+        assert!(hover.open);
+        hover.sample(t+Duration::from_millis(11500),false,false,false);
+        assert!(!hover.open);
+        hover.sample(t+Duration::from_millis(12000),false,true,false);
+        assert!(!hover.open,"列表不能自行唤出");
+    }
+    #[test] fn hover_respects_explicit_dismissal_and_open_context_menu(){
+        let t=Instant::now();
+        let mut hover=Hover::new(t);
+        hover.sample(t,true,false,false);
+        hover.hide();
+        hover.sample(t,true,false,false);
+        assert!(!hover.open);
+        hover.sample(t,false,false,false);
+        hover.sample(t,true,false,true);
+        assert!(!hover.open);
+        hover.sample(t,true,false,false);
+        assert!(!hover.open,"关闭菜单不能把未离开的圆球当成重入");
+        hover.sample(t,false,false,false);
+        assert!(hover.sample(t,true,false,false));
     }
     #[test]fn opacity_steps_are_not_a_theme_value(){
         for i in 0..=101{

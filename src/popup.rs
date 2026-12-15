@@ -4,13 +4,24 @@ use anyhow::{ensure, Result};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     System::Threading::GetCurrentThreadId,
-    UI::{HiDpi::GetDpiForWindow, Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+    UI::{Controls::WM_MOUSELEAVE,HiDpi::GetDpiForWindow,
+         Input::KeyboardAndMouse::{TrackMouseEvent, TRACKMOUSEEVENT, TME_CANCEL, TME_LEAVE}, Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
          WindowsAndMessaging::*},
 };
 
 #[derive(Clone,Copy,PartialEq,Eq)]
 #[repr(usize)]
-pub enum Role{ Controller=1, Launcher=2 }
+pub enum Role{ Controller=1, Launcher=2, Ball=3, Sessions=4 }
+const TRACKING:usize=1<<8;
+const TRACK_FALLBACK:usize=1<<9;
+const POINTER_BITS:usize=TRACKING|TRACK_FALLBACK;
+fn hover_area(role:usize)->Option<crate::floating::HoverArea>{
+    match role & !POINTER_BITS {
+        n if n==Role::Ball as usize=>Some(crate::floating::HoverArea::Ball),
+        n if n==Role::Sessions as usize=>Some(crate::floating::HoverArea::Sessions),
+        _=>None,
+    }
+}
 const ID:usize=0x5041_574b;
 
 fn resize_hit(r:RECT,x:i32,y:i32,edge:i32)->Option<u32>{
@@ -38,10 +49,6 @@ unsafe extern "system" fn popup_proc(hwnd:HWND,msg:u32,w:usize,l:isize,id:usize,
     unsafe{
         if msg==WM_NCDESTROY{
             RemoveWindowSubclass(hwnd,Some(popup_proc),id);
-        }else if role==Role::Controller as usize && msg==WM_MOUSEACTIVATE {
-            // GPUI's default is MA_ACTIVATE even with WS_EX_NOACTIVATE.
-            // Do not use MA_NOACTIVATEANDEAT: GPUI must still get the click.
-            return MA_NOACTIVATE as isize;
         }else if role==Role::Launcher as usize{
             match msg {
                 // WS_THICKFRAME is required by USER32 for native sizing.
@@ -61,6 +68,39 @@ unsafe extern "system" fn popup_proc(hwnd:HWND,msg:u32,w:usize,l:isize,id:usize,
                     return DefWindowProcW(hwnd,msg,w,l);
                 }
                 _=>{}
+            }
+        }else{
+            // All three own controller windows must stay nonactivating, while
+            // retaining mouse buttons and letting GPUI render and route clicks.
+            if msg==WM_MOUSEACTIVATE{return MA_NOACTIVATE as isize;}
+            if let Some(area)=hover_area(role){
+                let tracking=role&TRACKING!=0;
+                if msg==WM_MOUSEMOVE && !tracking && IsWindowVisible(hwnd)!=0{
+                    // USER32 routes non-captured client movement only into the
+                    // real window region. A Leave is registered once per entry,
+                    // not on every pointer move and not on an idle timer.
+                    let mut client=RECT::default();
+                    if GetClientRect(hwnd,&mut client)==0 ||
+                        !crate::floating::hover_hit(area,client.right-client.left,client.bottom-client.top,point(l)){
+                        return DefSubclassProc(hwnd,msg,w,l);
+                    }
+                    let mut request=TRACKMOUSEEVENT{cbSize:std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags:TME_LEAVE,hwndTrack:hwnd,dwHoverTime:0};
+                    let fallback=if TrackMouseEvent(&mut request)==0{TRACK_FALLBACK}else{0};
+                    SetWindowSubclass(hwnd,Some(popup_proc),id,role|TRACKING|fallback);
+                    // Even if TrackMouseEvent cannot promise a Leave, this
+                    // entry was delivered to our HWND. The already-active
+                    // hover timer can reconcile it until the pointer exits.
+                    crate::floating::native_presence(area,true);
+                }else if tracking && (msg==WM_MOUSELEAVE || msg==WM_SHOWWINDOW && w==0){
+                    if msg==WM_SHOWWINDOW && role&TRACK_FALLBACK==0 {
+                        let mut request=TRACKMOUSEEVENT{cbSize:std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags:TME_LEAVE|TME_CANCEL,hwndTrack:hwnd,dwHoverTime:0};
+                        TrackMouseEvent(&mut request);
+                    }
+                    SetWindowSubclass(hwnd,Some(popup_proc),id,role & !POINTER_BITS);
+                    crate::floating::native_presence(area,false);
+                }
             }
         }
         DefSubclassProc(hwnd,msg,w,l)
@@ -87,6 +127,19 @@ pub fn install(raw:u64,role:Role)->Result<()>{
         }
     }
     Ok(())
+}
+
+/// No flag or timer when idle on the normal native path. Only after a failed
+/// leave registration, reconcile the last observed entry until its exit.
+pub fn hover_fallback(raw:isize, reset:bool)->bool{
+    let mut role=0usize;
+    let h=raw as HWND;
+    // SAFETY: only the live, owned GUI-thread HWNDs installed above.
+    unsafe{
+        if GetWindowSubclass(h,Some(popup_proc),ID,&mut role)==0 || role&TRACK_FALLBACK==0{return false;}
+        if reset{SetWindowSubclass(h,Some(popup_proc),ID,role&!POINTER_BITS);}
+    }
+    true
 }
 
 /// Synchronous queries to a window owned by this process. Never issue a
