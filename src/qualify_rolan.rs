@@ -199,10 +199,16 @@ async fn check_destination(badge:&mut Badge,panel:Panel,main:Workbench,cx:&mut A
         // deliberately return to the quick grid, not reopen either settings view.
         panel.update(cx,|p,_,_|{p.screen=Screen::Settings;p.grid_bounds_slot().set(None);})?;
         badge_click(badge,panel,cx)?;
-        until(cx,"R did not focus the actual quick-launch HWND",|cx|Ok(
+        let state=panel.update(cx,|p,_,_|(p.session.is_visible(),p.screen.clone()))?;
+        ensure!(state==(true,Screen::Panel),"R did not route to the quick-launch grid, open_main={open_main}, state={state:?}");
+        if let Err(err)=until(cx,"R did not focus and paint the quick-launch window",|cx|Ok(
             open_and_focused(launcher) &&
                 panel.update(cx,|p,w,_|p.screen==Screen::Panel && w.is_window_active() && p.grid_bounds_slot().get().is_some())?
-        )).await?;
+        )).await {
+            let gpui=panel.update(cx,|p,w,_|(p.screen.clone(),w.is_window_active(),p.grid_bounds_slot().get().is_some()))?;
+            return Err(err.context(format!("open_main={open_main} native_visible={} native_foreground={} keyboard_focus={} main_foreground={} peer_foreground={} GPUI(screen,active,grid)={gpui:?}",
+                visible(launcher),foreground(launcher),unsafe{GetFocus() as u64==launcher},foreground(home),foreground(peer))));
+        }
         send(launcher,WM_CHAR,'q' as usize,1)?;
         ensure!(panel.update(cx,|p,_,_|p.session.query()=="q" && p.session.hits().len()==60)?,
             "quick-launch window did not accept native text input");

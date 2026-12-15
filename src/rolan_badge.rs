@@ -237,7 +237,11 @@ impl Badge {
             if self.menu.is_none(){self.menu=Some(Layer::new(Kind::Menu,cx).await?);}
             self.menu.as_mut().unwrap().show(m)?;
         }else if let Some(menu)=&mut self.menu{menu.hide();}
-        let delay=if self.press.is_some(){15}else if self.menu_open{40}else{return Ok(())};
+        let delay=if self.press.is_some(){15}else if self.menu_open{40}else{
+            // A stale menu/gesture wake cannot sample the next unrelated press.
+            self.deadline=None;
+            return Ok(());
+        };
         let delay=Duration::from_millis(delay);
         let deadline=Instant::now()+delay;
         if self.deadline.is_none_or(|d|deadline<d){

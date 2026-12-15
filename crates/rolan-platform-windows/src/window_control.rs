@@ -27,11 +27,19 @@ pub fn physical_ctrl_down() -> bool {
 /// its no-activate desktop entry. Respect Windows foreground arbitration:
 /// no Alt injection, thread attachment or activation of another window.
 pub fn foreground_launcher(window: u64) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+
     let hwnd = WindowsWindowControl::hwnd(window);
     // SAFETY: caller passes the launcher HWND obtained from its own GPUI Window.
     unsafe {
-        if GetForegroundWindow() != hwnd && IsWindowVisible(hwnd).as_bool() {
+        if !IsWindowVisible(hwnd).as_bool() {return;}
+        if GetForegroundWindow() != hwnd {
             let _ = SetForegroundWindow(hwnd);
+        }
+        // Foreground permission and keyboard focus are separate. SetFocus
+        // only within the accepted foreground, never against another app.
+        if GetForegroundWindow() == hwnd && GetFocus() != hwnd {
+            let _ = SetFocus(Some(hwnd));
         }
     }
 }
