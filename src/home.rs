@@ -111,15 +111,7 @@ impl Home {
 
     pub fn show(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
         if self.quit{return;}
-        let hwnd=native(win);
-        // Never invoke GPUI's asynchronous activate() on this HWND: its
-        // Windows backend reapplies deferred placement and synthesizes Alt.
-        // USER32 owns the native titlebar; retain the position/maximized state.
-        unsafe{
-            if IsIconic(hwnd)!=0 {ShowWindow(hwnd,SW_RESTORE);}
-            else if IsWindowVisible(hwnd)==0 {ShowWindow(hwnd,SW_SHOW);}
-            if GetForegroundWindow()!=hwnd {SetForegroundWindow(hwnd);}
-        }
+        crate::workbench_caption::present(native(win) as u64, false);
         self.mounted_visible(win,cx);
         self.refresh(cx);
     }
@@ -129,6 +121,7 @@ impl Home {
             unsafe{ShowWindow(native(win),SW_MINIMIZE);}
             return;
         }
+        crate::startup_trace::mark("hide-to-tray");
         unsafe{ShowWindow(native(win),SW_HIDE);}
         self.shown=false;self.form=None;
         if self.prefs.remember_page && self.prefs.last_page!=self.page{
@@ -689,10 +682,22 @@ impl Home{
             .child(button(cx,"other-library","选择旧 PA 启动台 JSON",false,|s,_,c|s.import("library-file",c)))
             .child(button(cx,"restore","还原工作台设置",false,|s,w,c|s.present(Form::new("恢复上一份设置？如文件受损，先隔离坏文件并禁用后台模块。",Editor::Previous),w,c)))
             .child(button(cx,"data","启动台数据和快照",false,|s,_,c|s.summon(c,|p,_,_|{p.screen=Screen::Settings;p.settings_tab=rolan_core::model::SettingsTab::Data;}))));
-        let about=section("关于与诊断").child(tag(format!("PA Work Tools {}  ·  Windows x64  ·  GPUI / D3D11  ·  最低 17763",env!("CARGO_PKG_VERSION"))))
+        let revision = crate::startup_trace::BUILD_REVISION;
+        let short = &revision[..revision.len().min(12)];
+        let about=section("关于与诊断").child(tag(format!("PA Work Tools {} · {} · Windows x64 · GPUI / D3D11 · 最低 17763",env!("CARGO_PKG_VERSION"),short)))
             .child(tag(format!("Windows build {} · 登录项 {} · 不自动上传诊断",rolan_platform_windows::capability::os_version().build,yn(self.os_login))))
             .child(strip().child(button(cx,"folder","打开本机数据目录",false,|s,_,_|{
                 let path=s.desk.root.clone();std::thread::spawn(move||{let _=std::process::Command::new("explorer.exe").arg(path).spawn();});
+            })).child(button(cx,"startup-trace","导出启动拖动诊断",false,|s,_,c|{
+                // Snapshot BEFORE the save picker changes the foreground.
+                let report=crate::startup_trace::export_text();
+                s.run(c,move|_|{
+                    let Some(path)=rfd::FileDialog::new()
+                        .add_filter("文本诊断", &["txt"]).set_file_name("PA-Work-Tools-启动拖动.txt").save_file()
+                    else {return Ok("已取消导出".into());};
+                    crate::store::atomic_new(&path,report.as_bytes()).context("无法新建诊断文件，已有文件不会被覆盖")?;
+                    Ok("启动拖动诊断已导出。没有标题、连接、配置或凭据；不自动上传。".into())
+                });
             })).child(button(cx,"quit","退出工作台",false,|s,w,c|{s.tray(TrayCommand::Quit,w,c);wake();})));
         vec![startup.into_any_element(),look.into_any_element(),keys.into_any_element(),migration.into_any_element(),about.into_any_element()]
     }

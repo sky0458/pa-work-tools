@@ -2,6 +2,12 @@
 use std::{fs, io::Write};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=GITHUB_SHA");
+    if let Ok(rev) = std::env::var("GITHUB_SHA") {
+        if matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+            println!("cargo:rustc-env=PA_BUILD_REVISION={rev}");
+        }
+    }
     fs::create_dir_all("icons").unwrap();
     let side = 256;
     let mut pixels = Vec::with_capacity(side * side * 4);

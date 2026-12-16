@@ -86,6 +86,7 @@ impl Layer{
             cx.new(|_|View(kind))
         }).await?;
         let hwnd=view.update(cx,|_,w,_|rolan_ui::window::native_handle(w))?.context("未创建启动台浮标 HWND")? as isize;
+        crate::startup_trace::auxiliary(hwnd as HWND,crate::startup_trace::Role::LauncherEntry);
         // SAFETY: prepare only our own Windows, on the owning GUI thread.
         unsafe{
             let h=hwnd as HWND;

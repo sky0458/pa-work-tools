@@ -18,6 +18,7 @@ mod rolan_badge;
 mod session_labels;
 mod shortcuts;
 mod store;
+mod startup_trace;
 mod wheel;
 mod workbench_caption;
 
@@ -84,6 +85,7 @@ fn main()->anyhow::Result<()>{
     let app=gpui_platform::application().with_assets(rolan_ui::RolanAssets);
     let http=Arc::new(FaviconHttpClient::new(app.background_executor(),favicon.clone()));
     app.with_http_client(http).run(move|cx:&mut App|{
+        startup_trace::start(version.build, login, &desk.root);
         rolan_ui::bind_default_keys(cx);
         let screens=monitors::enumerate();
         let options=rolan_ui::panel_window_options(store.settings(),&screens,cx);
@@ -93,6 +95,9 @@ fn main()->anyhow::Result<()>{
             cx.new(|cx:&mut Context<RolanApp>| {
                 let mut panel=RolanApp::new(store,services,cx);
                 panel.native_window=rolan_ui::window::native_handle(win);
+                if let Some(raw)=panel.native_window {
+                    startup_trace::auxiliary(raw as _,startup_trace::Role::Launcher);
+                }
                 panel.favicon_switch=Some(favicon);
                 panel.hotkey_host=Some(Arc::new(move|pause|if pause{hotkey_host.begin_capture()}else{hotkey_host.end_capture()}));
                 panel.monitors=screens;
@@ -129,6 +134,7 @@ fn main()->anyhow::Result<()>{
             let main=cx.open_window(WindowOptions{
                 window_bounds:Some(WindowBounds::Windowed(initial)),window_min_size:Some(size(px(800.),px(545.))),
                 titlebar:Some(gpui::TitlebarOptions{title:Some("PA Work Tools".into()),appears_transparent:false,..Default::default()}),
+                kind:gpui::WindowKind::Normal,is_movable:true,
                 window_background:WindowBackgroundAppearance::Transparent,show:false,focus:false,
                 ..Default::default()
             },move|win,cx|{
@@ -156,6 +162,7 @@ fn main()->anyhow::Result<()>{
                     }
                     let mut home=home::Home::new(host,panel,signal,sources,cx);
                     home.place_initial(win,cx);
+                    startup_trace::mark("initial-bounds-applied");
                     // SetWindowPos can emit resize before the root is inserted
                     // into GPUI's window table. Synchronize the live viewport
                     // here so GPUI's mandatory initial draw uses final bounds.
@@ -178,6 +185,7 @@ fn main()->anyhow::Result<()>{
                 workbench_caption::check_before_reveal(hwnd).expect("workbench prepaint before first reveal");
             }
             if show_home {workbench_caption::reveal(hwnd);}
+            else {startup_trace::mark("initial-workbench-hidden");}
 
             let mut deck:Option<floating::Deck>=None;
             if smoke{
@@ -189,7 +197,7 @@ fn main()->anyhow::Result<()>{
                 workbench_caption::check_refresh_click(hwnd).expect("workbench refresh client hit");
                 assert_eq!(main.update(cx,|h,_,_|h.check_refresh_epoch()).unwrap(),epoch.wrapping_add(1),
                     "measured first-visible Refresh click did not reach the GPUI handler");
-                report.push_str("\nWorkbench first-visible caption: prepaint before first reveal, system and page header press routed to USER32 Move; system caption button hits and GPUI Refresh action intact");
+                report.push_str("\nWorkbench first-visible caption: prepaint and system/page header hit zones, system button hits and GPUI Refresh action intact; keyboard Move is a structural check, not a mouse test");
                 assert_eq!(main.update(cx,|h,_,_|h.check_page()).unwrap(),"remote");
                 main.update(cx,|h,w,cx|h.check_capture_begin(w,cx)).unwrap();
                 cx.background_executor().timer(std::time::Duration::from_millis(80)).await;

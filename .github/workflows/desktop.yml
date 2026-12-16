@@ -72,6 +72,11 @@ jobs:
       - name: Launch the shipping desktop from its extracted directory
         shell: pwsh
         run: ./ci/windows.ps1
+      - name: Try real Windows mouse input against normally started packaged Workbench
+        shell: pwsh
+        env:
+          PA_POINTER_ACTIONS_TOKEN: ${{ github.token }}
+        run: ./ci/workbench-pointer.ps1
       - name: Measure real release-process memory on the same Windows runner
         # Do not spend five more minutes on a binary that failed its desktop smoke.
         if: ${{ success() && steps.windows-build.outcome == 'success' }}
@@ -96,6 +101,7 @@ jobs:
             imports.json
             desktop-imports.json
             desktop-smoke.txt
+            workbench-input-*.txt
             memory-windows.json
             memory-windows.txt
             isolated-views/*.png

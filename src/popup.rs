@@ -223,8 +223,8 @@ pub fn check_workbench(raw:u64)->Result<String>{
             "已绘制的工作台页头没有原生命中");
         ensure!(SendMessageW(h,WM_NCHITTEST,0,client_to_screen(raw,refresh)?)==HTCLIENT as isize,
             "刷新按钮未保留客户区命中");
-        check_caption_press(raw,system,"workbench system title bar")?;
-        check_caption_press(raw,header,"workbench page header")?;
+        // No simulated NC press here. The hosted input driver exercises the
+        // real mouse route in a separate, normally started packaged process.
         ensure!(GetWindowRect(h,&mut r)!=0,"无法读取首挂工作台位置");
         let trace=MoveTrace::install(h)?;
         let send=std::thread::spawn(move||{
@@ -246,7 +246,7 @@ pub fn check_workbench(raw:u64)->Result<String>{
             "首挂 Win32 Move 未改变实际窗口位置");
         ensure!((moved.right-moved.left,moved.bottom-moved.top)==(r.right-r.left,r.bottom-r.top),
             "移动工作台时意外调整了窗口大小");
-        Ok(format!("workbench cold HWND caption/native move passed; delta=({},{}); no prior hide/restore",moved.left-r.left,moved.top-r.top))
+        Ok(format!("workbench cold HWND hit zones and separate keyboard Move passed; delta=({},{}); no mouse claim",moved.left-r.left,moved.top-r.top))
     }
 }
 
@@ -292,24 +292,6 @@ fn discard_move_watchdog(hwnd:HWND){
     // SAFETY: remove only the qualification watchdog for this owned HWND,
     // if the system move returned before the watchdog was posted.
     unsafe{while PeekMessageW(&mut msg,hwnd,WM_CANCELMODE,WM_CANCELMODE,PM_REMOVE)!=0{}}
-}
-
-fn check_caption_press(raw:u64,screen:isize,area:&str)->Result<()> {
-    let hwnd=raw as HWND;
-    let trace=MoveTrace::install(hwnd)?;
-    let watchdog=std::thread::spawn(move||{
-        std::thread::sleep(std::time::Duration::from_millis(70));
-        // SAFETY: disposable test HWND only. Bounds the modal call when the
-        // runner has no real mouse button with which to release its capture.
-        unsafe{PostMessageW(raw as HWND,WM_CANCELMODE,0,0);}
-    });
-    // SAFETY: the same-thread qualification owns this live HWND.
-    unsafe{SendMessageW(hwnd,WM_NCLBUTTONDOWN,HTCAPTION as usize,screen);}
-    let _=watchdog.join();
-    discard_move_watchdog(hwnd);
-    ensure!(trace.flags()&CAPTION_COMMAND!=0,
-        "{area} press never reached native SC_MOVE with a caption anchor");
-    Ok(())
 }
 
 /// Verify real native caption/controls and the exact command submitted by a

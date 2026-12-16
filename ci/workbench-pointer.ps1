@@ -1,0 +1,535 @@
+# Real USER32 pointer qualification of a disposable, ordinary release process.
+# This script is deliberately never run on a user's or a self-hosted desktop.
+$ErrorActionPreference = 'Stop'
+if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:RUNNER_OS -ne 'Windows' -or $env:RUNNER_ARCH -ne 'X64' -or $env:GITHUB_REPOSITORY -cne 'sky0458/pa-work-tools' -or !$env:RUNNER_TEMP) {
+    throw 'Pointer qualification is restricted to this repository on a GitHub-hosted Windows runner.'
+}
+
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$summary = Join-Path $repo 'workbench-input-summary.txt'
+$lines = [Collections.Generic.List[string]]::new()
+function Note([string]$Text) { $lines.Add($Text); Write-Host $Text }
+$baseSha = '04ec1c02657648a793a574532d31d6ff12513c4f46da2138da46b7aa6f08fa8f'
+$baseZipSha = 'e4761c9cb0d05517e7f69bd90aebc92bea473e4099546212d11a306d989271bc'
+$baseExpires = [DateTimeOffset]::Parse('2026-12-30T03:09:36Z')
+$baseArtifact = '16957841896'
+$root = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ("pa-pointer-" + [Guid]::NewGuid().ToString('N')))).FullName
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public static class PaColdPointer {
+    [StructLayout(LayoutKind.Sequential)] public struct Point {
+        public int X, Y;
+        public Point(int x, int y) { X=x; Y=y; }
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct Rect {
+        public int Left, Top, Right, Bottom;
+        public int Width { get { return Right-Left; } }
+        public int Height { get { return Bottom-Top; } }
+        public override string ToString() { return String.Format("{0},{1} {2}x{3}", Left, Top, Width, Height); }
+    }
+    [StructLayout(LayoutKind.Sequential)] public struct Gui {
+        public uint Size, Flags;
+        public IntPtr Active, Focus, Capture, Menu, MoveSize, Caret;
+        public Rect CaretRect;
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct Mouse {
+        public int X, Y;
+        public uint Data, Flags, Time;
+        public UIntPtr Extra;
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct Input { public uint Type; public Mouse Mouse; }
+    [StructLayout(LayoutKind.Sequential)] private struct Msg {
+        public IntPtr Hwnd;
+        public uint Message;
+        public UIntPtr Wparam;
+        public IntPtr Lparam;
+        public uint Time;
+        public Point Point;
+        public uint Private;
+    }
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate IntPtr WindowProc(IntPtr hwnd, uint message, UIntPtr w, IntPtr l);
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate bool Enumerate(IntPtr hwnd, IntPtr data);
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] private struct WndClass {
+        public uint Style;
+        public WindowProc Proc;
+        public int ClassExtra, WindowExtra;
+        public IntPtr Instance, Icon, Cursor, Brush;
+        public string Menu, Name;
+    }
+    [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr GetModuleHandle(string name);
+    [DllImport("user32.dll")] private static extern IntPtr GetProcessWindowStation();
+    [DllImport("user32.dll")] private static extern IntPtr GetThreadDesktop(uint thread);
+    [DllImport("user32.dll")] private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
+    [DllImport("user32.dll")] private static extern bool CloseDesktop(IntPtr desktop);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    private static extern bool GetUserObjectInformation(IntPtr obj, int index, StringBuilder text, int bytes, out uint needed);
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(Enumerate visit, IntPtr data);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int cap);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder text, int cap);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point p);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd, ref Point p);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] public static extern uint GetDoubleClickTime();
+    [DllImport("user32.dll")] private static extern bool GetGUIThreadInfo(uint thread, ref Gui info);
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point p);
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
+    [DllImport("user32.dll", SetLastError=true)]
+    private static extern uint SendInput(uint count, Input[] inputs, int bytes);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern uint RegisterWindowMessage(string name);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    private static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, UIntPtr w, IntPtr l, uint flags, uint millis, out UIntPtr answer);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    private static extern bool PostMessage(IntPtr hwnd, uint msg, UIntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern ushort RegisterClass(ref WndClass cls);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern bool UnregisterClass(string name, IntPtr instance);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr CreateWindowEx(
+        uint exStyle, string cls, string name, uint style, int x, int y, int w, int h,
+        IntPtr parent, IntPtr menu, IntPtr instance, IntPtr data);
+    [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    private static extern IntPtr DefWindowProc(IntPtr hwnd, uint msg, UIntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    private static extern bool PeekMessage(out Msg msg, IntPtr hwnd, uint min, uint max, uint remove);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr DispatchMessage(ref Msg msg);
+
+    private static string UserObjectName(IntPtr obj) {
+        var name=new StringBuilder(256);
+        uint needed;
+        return obj!=IntPtr.Zero && GetUserObjectInformation(obj,2,name,512,out needed) ? name.ToString() : "";
+    }
+    public static void Desktop() {
+        using (var self=Process.GetCurrentProcess()) {
+            if (self.SessionId==0) throw new InvalidOperationException("session zero has no interactive desktop");
+        }
+        var input=OpenInputDesktop(0,false,0x0081); // READOBJECTS | WRITEOBJECTS, no desktop switching
+        if (input==IntPtr.Zero) throw new InvalidOperationException("input desktop is not available");
+        try {
+            string own=UserObjectName(GetThreadDesktop(GetCurrentThreadId()));
+            string target=UserObjectName(input);
+            if (!String.Equals(UserObjectName(GetProcessWindowStation()),"WinSta0",StringComparison.OrdinalIgnoreCase)
+                || !String.Equals(own,"Default",StringComparison.OrdinalIgnoreCase) ||
+                !String.Equals(own,target,StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("runner thread is not on the default input desktop");
+        } finally { CloseDesktop(input); }
+    }
+    public static IntPtr Find(uint pid, string name, bool byClass, bool visible) {
+        IntPtr found=IntPtr.Zero;
+        EnumWindows(delegate(IntPtr hwnd,IntPtr _) {
+            uint owner;
+            if (GetWindowThreadProcessId(hwnd,out owner)==0 || owner!=pid || (visible && !IsWindowVisible(hwnd))) return true;
+            var s=new StringBuilder(180);
+            int n=byClass?GetClassName(hwnd,s,s.Capacity):GetWindowText(hwnd,s,s.Capacity);
+            if(n>0 && s.ToString()==name) { found=hwnd; return false; }
+            return true;
+        },IntPtr.Zero);
+        return found;
+    }
+    public static uint OwnerThread(uint expected, IntPtr hwnd) {
+        uint owner;
+        uint thread=GetWindowThreadProcessId(hwnd,out owner);
+        if (expected==0 || thread==0 || owner!=expected) throw new InvalidOperationException("test HWND is not owned by the isolated child");
+        return thread;
+    }
+    public static Rect Frame(IntPtr hwnd) {
+        Rect r;
+        if (!GetWindowRect(hwnd,out r)) throw new InvalidOperationException("cannot measure window");
+        return r;
+    }
+    public static Gui Queue(uint thread) {
+        var gui=new Gui {Size=(uint)Marshal.SizeOf<Gui>()};
+        if(!GetGUIThreadInfo(thread,ref gui)) throw new InvalidOperationException("cannot read owned GUI queue");
+        return gui;
+    }
+    public static UIntPtr Request(uint pid, IntPtr hwnd, uint msg, IntPtr l) {
+        OwnerThread(pid,hwnd);
+        UIntPtr answer;
+        if (SendMessageTimeout(hwnd,msg,UIntPtr.Zero,l,0x0002,900,out answer)==IntPtr.Zero)
+            throw new InvalidOperationException("bounded message to owned GUI did not complete");
+        return answer;
+    }
+    public static void Post(uint pid, IntPtr hwnd, uint msg) {
+        OwnerThread(pid,hwnd);
+        if(!PostMessage(hwnd,msg,UIntPtr.Zero,IntPtr.Zero))
+            throw new InvalidOperationException("cannot post to isolated GUI");
+    }
+    public static Point Start(IntPtr hwnd, bool client) {
+        Point o=new Point(0,0);
+        Rect area, frame=Frame(hwnd);
+        if (!GetClientRect(hwnd,out area) || !ClientToScreen(hwnd,ref o) || GetDpiForWindow(hwnd)==0)
+            throw new InvalidOperationException("client geometry is missing");
+        if(client) return new Point(o.X+area.Width*58/100,o.Y+32*(int)GetDpiForWindow(hwnd)/96);
+        return new Point(frame.Left+frame.Width/2,frame.Top+(o.Y-frame.Top)*2/3);
+    }
+    public static int Hint(uint pid, IntPtr hwnd, Point p) {
+        return unchecked((int)Request(pid,hwnd,0x0084, // WM_NCHITTEST
+            new IntPtr(unchecked((int)(((uint)(ushort)p.Y<<16) | (uint)(ushort)p.X)))).ToUInt64());
+    }
+    public static bool Held() { return GetAsyncKeyState(1)<0; }
+    public static Point Cursor() {
+        Point p;
+        if(!GetCursorPos(out p)) throw new InvalidOperationException("cursor position unavailable");
+        return p;
+    }
+    private static void MouseInput(Mouse move) {
+        int length=Marshal.SizeOf<Input>();
+        if (length!=40 || SendInput(1,new[] {new Input {Type=0,Mouse=move}},length)!=1)
+            throw new InvalidOperationException("SendInput did not enqueue the mouse event (Win32 "+Marshal.GetLastWin32Error()+")");
+    }
+    public static void Move(Point p) {
+        int l=GetSystemMetrics(76), t=GetSystemMetrics(77), w=GetSystemMetrics(78), h=GetSystemMetrics(79);
+        if(w<2 || h<2 || p.X<l || p.X>=l+w || p.Y<t || p.Y>=t+h)
+            throw new InvalidOperationException("pointer point outside the test desktop");
+        MouseInput(new Mouse {X=(int)Math.Round((p.X-l)*65535.0/(w-1)),Y=(int)Math.Round((p.Y-t)*65535.0/(h-1)),
+            Flags=0xe001}); // ABSOLUTE | VIRTUALDESK | MOVE_NOCOALESCE | MOVE
+    }
+    public static void Button(bool down) { MouseInput(new Mouse {Flags=down?2u:4u}); }
+    private static bool sawDown,sawUp;
+    private static readonly WindowProc ProbeProc=delegate(IntPtr h,uint m,UIntPtr w,IntPtr l) {
+        if (m==0x0201) sawDown=Held();
+        if (m==0x0202) sawUp=true;
+        return DefWindowProc(h,m,w,l);
+    };
+    private static bool PumpUntil(IntPtr hwnd,Func<bool> check) {
+        var elapsed=Stopwatch.StartNew();
+        while(elapsed.ElapsedMilliseconds<600) {
+            Msg msg;
+            for(int n=0;n<128 && PeekMessage(out msg,hwnd,0,0,1);n++) DispatchMessage(ref msg);
+            if(check()) return true;
+            Thread.Sleep(10);
+        }
+        return false;
+    }
+    public static void ProveInput() {
+        Desktop();
+        if(Held()) throw new InvalidOperationException("left button already down before qualification");
+        Point original=Cursor();
+        var instance=GetModuleHandle(null);
+        string name="PaPointerProbe-"+Guid.NewGuid().ToString("N");
+        var cls=new WndClass { Name=name, Instance=instance, Proc=ProbeProc };
+        if(RegisterClass(ref cls)==0) throw new InvalidOperationException("scratch window class unavailable");
+        IntPtr h=IntPtr.Zero;
+        bool down=false;
+        try {
+            var p=new Point(GetSystemMetrics(0)/2,GetSystemMetrics(1)/2);
+            // Scratch is the only recipient; no activation or foreground change.
+            h=CreateWindowEx(0x08000088,name,"",0x90000000,p.X-30,p.Y-30,60,60,
+                IntPtr.Zero,IntPtr.Zero,instance,IntPtr.Zero);
+            if(h==IntPtr.Zero || WindowFromPoint(p)!=h)
+                throw new InvalidOperationException("scratch window is not on the input surface");
+            Move(p);
+            if(!PumpUntil(h,delegate {return WindowFromPoint(Cursor())==h;}))
+                throw new InvalidOperationException("cursor did not reach the owned scratch window");
+            sawDown=false; sawUp=false;
+            down=true; Button(true);
+            if(!PumpUntil(h,delegate {return sawDown;}))
+                throw new InvalidOperationException("desktop did not deliver a real left down");
+            Button(false); down=false;
+            if(!PumpUntil(h,delegate {return sawUp;}) || Held())
+                throw new InvalidOperationException("desktop did not deliver a real left up");
+        } finally {
+            try { if(down) Button(false); }
+            finally {
+                if(h!=IntPtr.Zero) DestroyWindow(h);
+                UnregisterClass(name,instance);
+                Move(original);
+            }
+        }
+    }
+}
+'@
+
+function Read-PackageExe([string]$Directory) {
+    $exe = (Resolve-Path (Join-Path $Directory 'pa-work-tools.exe')).Path
+    $checksum = (Get-Content -Raw (Join-Path $Directory 'SHA256SUMS')).Trim()
+    if ($checksum -cmatch '^([0-9a-f]{64})  pa-work-tools\.exe$') { $expected = $Matches[1] }
+    else { throw 'Package EXE SHA256SUMS is not well formed.' }
+    if ((Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected) {
+        throw 'Package EXE SHA256SUMS failed verification.'
+    }
+    return $exe
+}
+function Read-Baseline {
+    if ([DateTimeOffset]::UtcNow -ge $baseExpires) {
+        Note "BASELINE NOT-TESTED: pinned artifact expired; revision=$baseSha"
+        return
+    }
+    if (!$env:PA_POINTER_ACTIONS_TOKEN) { throw 'Missing Actions read token for #33 baseline.' }
+    $headers = @{Authorization="Bearer $env:PA_POINTER_ACTIONS_TOKEN"; 'X-GitHub-Api-Version'='2022-11-28'}
+    $url = "https://api.github.com/repos/sky0458/pa-work-tools/actions/artifacts/$baseArtifact"
+    $meta = Invoke-RestMethod -Uri $url -Headers $headers -TimeoutSec 25
+    if ($meta.expired -or $meta.workflow_run.head_sha -cne $baseSha -or $meta.digest -cne "sha256:$baseZipSha") {
+        throw 'Pinned #33 artifact metadata failed verification.'
+    }
+    $zip = Join-Path $root 'baseline.zip'
+    Invoke-WebRequest -Uri "$url/zip" -Headers $headers -OutFile $zip -TimeoutSec 45
+    if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $baseZipSha) {
+        throw 'Pinned #33 ZIP bytes failed verification.'
+    }
+    $dest = Join-Path $root 'baseline'
+    Expand-Archive -LiteralPath $zip -DestinationPath $dest
+    return (Read-PackageExe $dest)
+}
+function Wait-Owned([Diagnostics.Process]$Child,[string]$Name,[bool]$ByClass,[bool]$Visible) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($Child.HasExited) { throw "Isolated release process exited: $($Child.ExitCode)." }
+        $hwnd = [PaColdPointer]::Find([uint32]$Child.Id,$Name,$ByClass,$Visible)
+        if ($hwnd -ne [IntPtr]::Zero) { return $hwnd }
+        Start-Sleep -Milliseconds 12
+    } while ($clock.ElapsedMilliseconds -lt 8000)
+    throw "Owned window did not become available: $Name"
+}
+function New-Fixture([string]$Name) {
+    $folder = Join-Path $root $Name
+    $local = Join-Path $folder 'Local'
+    $roam = Join-Path $folder 'Roaming'
+    $profile = Join-Path $local 'io.github.sky0458.pa-work-tools/gpui-v2'
+    $launcher = Join-Path $profile 'Launcher'
+    $null = New-Item -ItemType Directory -Path $launcher,$roam -Force
+    $config = @{
+        version=1; glass=$true; floating=$true; keys=@{};
+        modules=@{launcher=@{enabled=$true;login=$false}; remote=@{enabled=$true;login=$false}
+            wheel=@{enabled=$false;login=$false}; power=@{enabled=$false;login=$false}};
+        plan=@{periods=@();display=$false}; library=@{groups=@('Synthetic');items=@();locked=$false;compact=$false};
+        controller=@{global_hotkeys=$false;always_show_tabs=$false;floating_opacity_percent=50};
+        login_visible=$false; remember_page=$false; last_page=''
+    }
+    $config | ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath (Join-Path $profile 'settings.json') -Encoding utf8NoBOM
+    $db = @{
+        schemaVersion=1; platform='windows'; selectedGroup='pointer-fixture'; lastWriteAt=0
+        settings=@{onboardingDone=$true;search=@{searchInstalledApps=$false};
+            general=@{fetchFavicons=$false;launchAtLogin=$false};summon=@{desktopEntry=$true}}
+        groups=@(@{id='pointer-fixture';name='Synthetic';items=@()})
+    }
+    $db | ConvertTo-Json -Depth 9 -Compress | Set-Content -LiteralPath (Join-Path $launcher 'data.json') -Encoding utf8NoBOM
+    return @{folder=$folder;local=$local;roam=$roam;profile=$profile}
+}
+
+function Invoke-Drag([uint32]$PidUnderTest,[IntPtr]$Hwnd,[bool]$PageHeader,[string]$Case) {
+    [PaColdPointer]::Desktop()
+    $ownerThread = [PaColdPointer]::OwnerThread($PidUnderTest,$Hwnd)
+    $p = [PaColdPointer]::Start($Hwnd,$PageHeader)
+    $before = [PaColdPointer]::Frame($Hwnd)
+    $initial = [PaColdPointer]::Queue($ownerThread)
+    if (![PaColdPointer]::IsWindowEnabled($Hwnd) -or [PaColdPointer]::IsIconic($Hwnd) -or
+        [PaColdPointer]::IsZoomed($Hwnd) -or [PaColdPointer]::Held()) { throw 'Cold workbench is not in the normal, enabled input state.' }
+    $saved = [PaColdPointer]::Cursor()
+    $down = $false
+    $inMove = $false
+    $captured = $false
+    $held = $false
+    $flagsDuring = [uint32]0
+    $during = $before
+    try {
+        if ([PaColdPointer]::WindowFromPoint($p) -ne $Hwnd) { throw 'Cold gesture point does not identify the exact Workbench HWND.' }
+        [PaColdPointer]::Move($p)
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $at = [PaColdPointer]::Cursor()
+            if ([Math]::Abs($at.X-$p.X) -le 2 -and [Math]::Abs($at.Y-$p.Y) -le 2) { break }
+            Start-Sleep -Milliseconds 8
+        } while ($wait.ElapsedMilliseconds -lt 450)
+        if ([Math]::Abs($at.X-$p.X) -gt 2 -or [Math]::Abs($at.Y-$p.Y) -gt 2 -or
+            [PaColdPointer]::WindowFromPoint($at) -ne $Hwnd) { throw 'Injected cursor did not reach the verified Workbench point.' }
+        $hint = [PaColdPointer]::Hint($PidUnderTest,$Hwnd,$at)
+        if ($hint -notin 1,2) { throw "Unsafe test area hit code: $hint" }  # only passive client or caption
+        $activeBefore = [PaColdPointer]::GetForegroundWindow() -eq $Hwnd
+        Note "$Case down-destination hit=$hint dpi=$([PaColdPointer]::GetDpiForWindow($Hwnd)) foreground-before=$activeBefore flags-before=$($initial.Flags) capture-before=$($initial.Capture -eq $Hwnd) rect-before=$before"
+        $down = $true
+        [PaColdPointer]::Button($true)
+        # Hold long enough for USER32 to dispatch physical state and the NC press.
+        # Do not wait for a move loop here: the OS may require crossing drag threshold.
+        Start-Sleep -Milliseconds 65
+        $held = [PaColdPointer]::Held()
+        for ($step=1; $step -le 8; $step++) {
+            $end = [PaColdPointer+Point]::new($p.X+$step*8,$p.Y+$step*3)
+            [PaColdPointer]::Move($end)
+            Start-Sleep -Milliseconds 22
+            $gui = [PaColdPointer]::Queue($ownerThread)
+            $flagsDuring = $flagsDuring -bor $gui.Flags
+            $inMove = $inMove -or $gui.MoveSize -eq $Hwnd -or
+                (($gui.Flags -band 2) -ne 0 -and ($gui.Active -eq $Hwnd -or $gui.Capture -eq $Hwnd))
+            $captured = $captured -or $gui.Capture -eq $Hwnd
+            $during = [PaColdPointer]::Frame($Hwnd)
+        }
+        [PaColdPointer]::Button($false)
+        $down = $false
+        $elapsed = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $last = [PaColdPointer]::Queue($ownerThread)
+            $after = [PaColdPointer]::Frame($Hwnd)
+            if (![PaColdPointer]::Held() -and $last.MoveSize -eq [IntPtr]::Zero -and $last.Capture -eq [IntPtr]::Zero) { break }
+            Start-Sleep -Milliseconds 12
+        } while ($elapsed.ElapsedMilliseconds -lt 700)
+        $dx = $after.Left-$before.Left
+        $dy = $after.Top-$before.Top
+        $released = ![PaColdPointer]::Held() -and $last.MoveSize -eq [IntPtr]::Zero -and $last.Capture -eq [IntPtr]::Zero
+        $pass = $hint -eq 2 -and $held -and $inMove -and $released -and $dx -ge 24 -and $dy -ge 8 -and
+            $after.Width -eq $before.Width -and $after.Height -eq $before.Height
+        Note "$Case same-HWND move=$inMove capture=$captured flags-during=$flagsDuring flags-after=$($last.Flags) button-held=$held released=$released during=$during after=$after delta=($dx,$dy) result=$pass"
+        return $pass
+    } finally {
+        try {
+            if ($down -or [PaColdPointer]::Held()) { [PaColdPointer]::Button($false) }
+            $last = [PaColdPointer]::Queue($ownerThread)
+            if ($last.MoveSize -eq $Hwnd -or $last.Capture -eq $Hwnd) {
+                [PaColdPointer]::Post($PidUnderTest,$Hwnd,0x001f)  # WM_CANCELMODE only to this test HWND
+            }
+        } finally {
+            [PaColdPointer]::Desktop()
+            [PaColdPointer]::Move($saved)
+        }
+    }
+}
+function Export-CandidateTrace([uint32]$PidUnderTest,[IntPtr]$Hwnd,[string]$Profile,[string]$Case,
+                               [bool]$NativePassed,[int]$MinimumGestures) {
+    if ([PaColdPointer]::Request($PidUnderTest,$Hwnd,0x83d0,[IntPtr]::Zero).ToUInt64() -ne 1) {
+        throw 'Owned candidate did not acknowledge its CI trace export.'
+    }
+    $src = Join-Path $Profile 'workbench-input-ci.txt'
+    $dst = Join-Path $repo "workbench-input-$Case.txt"
+    Copy-Item -LiteralPath $src -Destination $dst
+    if (!$NativePassed) { return $false }
+    $t = Get-Content -LiteralPath $dst -Raw
+    if (!$t.Contains('stage=first-show-returned') -or
+        ([regex]::Matches($t,'event=nc-left-down hit=2 ')).Count -lt $MinimumGestures -or
+        ($MinimumGestures -eq 1 -and $t.Contains('stage=hide-to-tray')) -or
+        ($MinimumGestures -eq 2 -and !$t.Contains('stage=workbench-show-returned'))) { return $false }
+    $start = $t.LastIndexOf('event=nc-left-down hit=2 ')
+    if ($start -lt 0) { return $false }
+    $gesture = $t.Substring($start)
+    $first = ($gesture -split '\r?\n',2)[0]
+    $origin = $first -match '^event=nc-left-down hit=2 origin=Injected mouse=true left_down=true\b' -or
+        $first -match '^event=nc-left-down hit=2 origin=Unavailable mouse=(?:true|false) left_down=true\b'
+    if ($first.Contains('origin=Unavailable')) { Note "$Case InputOrigin unavailable; owned HWND/move-loop/position evidence required." }
+    $a = $gesture.IndexOf('event=enter-size-move')
+    $b = $gesture.IndexOf('event=moving')
+    $c = $gesture.IndexOf('event=exit-size-move')
+    return ($origin -and $a -ge 0 -and $b -gt $a -and $c -gt $b)
+}
+function Invoke-Case([string]$Exe,[string]$Variant,[bool]$PageHeader) {
+    $area = if ($PageHeader) {'page-header'} else {'system-caption'}
+    $case = "$Variant-$area"
+    $scratch = New-Fixture $case
+    $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
+    $psi.UseShellExecute = $false
+    $psi.WorkingDirectory = $scratch.folder
+    $psi.Environment['LOCALAPPDATA'] = $scratch.local
+    $psi.Environment['APPDATA'] = $scratch.roam
+    $psi.Environment['PA_CI_STARTUP_TRACE'] = '1'
+    [void]$psi.Environment.Remove('PA_POINTER_ACTIONS_TOKEN')
+    $child = [Diagnostics.Process]::Start($psi)  # no --check-package or alternate entry point
+    $first = $false
+    $again = $false
+    $finished = $false
+    try {
+        if ($child.SessionId -eq 0 -or $child.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) {
+            throw 'Child did not start on the verified input session.'
+        }
+        $id = [uint32]$child.Id
+        $hwnd = Wait-Owned $child 'PA Work Tools' $false $true
+        # No foreground priming, focus calls, keyboard commands, or hiding before this.
+        try {
+            $first = Invoke-Drag $id $hwnd $PageHeader "$case-cold"
+        } catch {
+            Note "$case-cold FAIL: $($_.Exception.Message)"
+        } finally {
+            if ($Variant -eq 'candidate') {
+                $tracePassed = Export-CandidateTrace $id $hwnd $scratch.profile "$area-cold" $first 1
+                $first = $first -and $tracePassed
+                Note "$case-cold trace-confirmed=$tracePassed"
+            }
+        }
+
+        $tray = Wait-Owned $child 'RolanTrayWindow' $true $false
+        [PaColdPointer]::Post($id,$hwnd,0x0010) # normal Workbench WM_CLOSE / hide to tray
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while ([PaColdPointer]::IsWindowVisible($hwnd) -and $wait.ElapsedMilliseconds -lt 1600) {
+            Start-Sleep -Milliseconds 15
+        }
+        if ([PaColdPointer]::IsWindowVisible($hwnd) -or [PaColdPointer]::IsIconic($hwnd)) {
+            throw 'Normal close did not park the same Workbench in the tray.'
+        }
+        # If the cold drag failed at the original point, the next press at
+        # that same point must not become a synthetic double-click/maximize.
+        $doubleClick = [PaColdPointer]::GetDoubleClickTime()
+        if ($doubleClick -gt 5000) { throw 'Unexpected Win32 double-click interval.' }
+        Start-Sleep -Milliseconds ([int]$doubleClick + 25)
+        $wake = [PaColdPointer]::RegisterWindowMessage('PaWorkTools.Gpui.Wake')
+        if (!$wake) { throw 'Could not register the normal single-instance wake message.' }
+        [PaColdPointer]::Post($id,$tray,$wake) # real tray dispatch, never broadcast to other windows
+        if ((Wait-Owned $child 'PA Work Tools' $false $true) -ne $hwnd) { throw 'Tray wake did not reveal the same HWND.' }
+        try {
+            $again = Invoke-Drag $id $hwnd $PageHeader "$case-reopen"
+        } catch {
+            Note "$case-reopen FAIL: $($_.Exception.Message)"
+        } finally {
+            if ($Variant -eq 'candidate') {
+                $tracePassed = Export-CandidateTrace $id $hwnd $scratch.profile "$area-reopen" $again 2
+                $again = $again -and $tracePassed
+                Note "$case-reopen trace-confirmed=$tracePassed"
+            }
+        }
+        $finished = $true
+    } catch {
+        Note "$case FAIL: $($_.Exception.Message)"
+    } finally {
+        try {
+            if (!$child.HasExited) {
+                $child.Kill()
+                if (!$child.WaitForExit(3000)) { throw 'Known test child did not exit' }
+            }
+        } finally { $child.Dispose() }
+    }
+    Note "$case cold=$first reopened=$again"
+    return ($finished -and $first -and $again)
+}
+
+$dpi = [PaColdPointer]::SetThreadDpiAwarenessContext([IntPtr](-4)) # PMv2; restore below
+try {
+    $candidate = Read-PackageExe (Join-Path $repo 'dist')
+    Note "Pointer lane revision=$env:GITHUB_SHA; Windows=$([Environment]::OSVersion.Version) x64; ordinary release process, synthetic working profile."
+    try {
+        if ($dpi -eq [IntPtr]::Zero) { throw 'Can not enter DPI-aware probe context.' }
+        [PaColdPointer]::ProveInput()
+        Note 'ENVIRONMENT VERIFIED: owned scratch window received real SendInput movement, left down and up.'
+    } catch {
+        Note "NOT-TESTED: no verified interactive pointer pathway on this disposable runner ($($_.Exception.Message))."
+        return
+    }
+    $baseline = Read-Baseline
+    if ($baseline) {
+        Note "BASELINE #33: verified archive and exe; revision=$baseSha"
+        $null = Invoke-Case $baseline 'baseline' $false
+        $null = Invoke-Case $baseline 'baseline' $true
+    }
+    $system = Invoke-Case $candidate 'candidate' $false
+    $page = Invoke-Case $candidate 'candidate' $true
+    if (!$system -or !$page) {
+        throw 'Real-pointer Workbench qualification failed on verified interactive desktop; inspect workbench-input-* evidence.'
+    }
+    Note 'PASS: candidate moved on both first press routes and after a real tray reopen; hardware and Windows 10 1809 remain separate.'
+} finally {
+    if ($dpi -ne [IntPtr]::Zero) { [void][PaColdPointer]::SetThreadDpiAwarenessContext($dpi) }
+    $lines | Set-Content -LiteralPath $summary -Encoding utf8NoBOM
+}

@@ -144,6 +144,7 @@ impl Surface {
             cx.new(|_|Popup{kind,alpha:50,top:true,rows:Vec::new()})
         }).await?;
         let hwnd=handle.update(cx,|_,win,_|rolan_ui::window::native_handle(win))?.context("没有 Windows 原生句柄")? as isize;
+        crate::startup_trace::auxiliary(hwnd as HWND,crate::startup_trace::Role::RdpController);
         // GPUI initially uses CW_USEDEFAULT for hidden windows. Replace any
         // implicit overlapped frame before sizing, never take foreground focus.
         unsafe {

@@ -1,5 +1,6 @@
 //! Give the ordinary workbench HWND one native move route before its first
 //! reveal. The parallel Rolan popup has its own layout and subclass.
+use crate::startup_trace::{self, Hit, HitReason};
 use anyhow::{ensure, Context as _, Result};
 use gpui::{canvas, prelude::*, Bounds, Pixels, Window};
 use rolan_core::geometry::Rect;
@@ -10,6 +11,7 @@ use windows_sys::Win32::{
     System::Threading::GetCurrentThreadId,
     UI::{
         HiDpi::GetDpiForWindow,
+        Input::KeyboardAndMouse::IsWindowEnabled,
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
@@ -52,16 +54,34 @@ pub(crate) fn install(raw: u64) -> Result<()> {
             "无法安装工作台标题栏交互");
     }
     REGIONS.set(HitRegions::empty(raw));
+    startup_trace::workbench(hwnd);
     Ok(())
 }
 
-pub(crate) fn reveal(raw: u64) {
-    // SAFETY: a fully initialized owned HWND. Call outside a mutable GPUI App
-    // update, so the first WM_PAINT and activation can reach the live root.
+/// A single USER32 show/focus path for the initial reveal and tray recall.
+pub(crate) fn present(raw: u64, first: bool) {
+    startup_trace::show_requested(first);
+    let hwnd = raw as HWND;
+    // SAFETY: a fully initialized owned HWND on its UI thread. Honor
+    // USER32 foreground arbitration; never alter another window or inject Alt.
     unsafe {
-        ShowWindow(raw as HWND, SW_SHOW);
-        UpdateWindow(raw as HWND);
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        } else if IsWindowVisible(hwnd) == 0 {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+        if IsWindowVisible(hwnd) != 0 && IsWindowEnabled(hwnd) != 0 && GetForegroundWindow() != hwnd {
+            let allowed = SetForegroundWindow(hwnd) != 0;
+            startup_trace::mark(if allowed { "foreground-request-accepted" } else { "foreground-request-denied" });
+        }
     }
+    startup_trace::mark(if first { "first-show-returned" } else { "workbench-show-returned" });
+}
+
+pub(crate) fn reveal(raw: u64) {
+    present(raw, true);
+    // Outside a mutable GPUI App update, so paint can use the live root.
+    unsafe { UpdateWindow(raw as HWND); }
 }
 
 fn physical_bounds(bounds: Bounds<Pixels>, scale: f32, part: Part) -> Option<Rect> {
@@ -86,7 +106,8 @@ pub(crate) fn mark(part: Part) -> impl IntoElement {
         let scale = win.scale_factor();
         let size = win.viewport_size();
         let rect = physical_bounds(bounds.intersect(&win.content_mask().bounds), scale, part);
-        let mut geometry = REGIONS.get();
+        let old = REGIONS.get();
+        let mut geometry = old;
         if geometry.raw != raw { return }
         geometry.size = ((f32::from(size.width) * scale).round() as i32,
             (f32::from(size.height) * scale).round() as i32);
@@ -96,6 +117,10 @@ pub(crate) fn mark(part: Part) -> impl IntoElement {
             Part::Refresh => geometry.refresh = rect,
         }
         REGIONS.set(geometry);
+        let ready = geometry.drag.is_some() && geometry.refresh.is_some();
+        if (old.size, old.dpi, old.drag.is_some() && old.refresh.is_some()) != (geometry.size, geometry.dpi, ready) {
+            startup_trace::layout(geometry.size, geometry.dpi, ready);
+        }
     }).absolute().left_0().top_0().size_full()
 }
 
@@ -117,37 +142,67 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize, 
             WM_NCHITTEST => {
                 // USER32 owns the real title bar, frame, and caption buttons.
                 // The published client geometry cannot replace any of them.
-                let hit = DefWindowProcW(hwnd, msg, w, l);
-                if hit != HTCLIENT as isize || IsWindowVisible(hwnd) == 0
-                    || GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION as isize != WS_CAPTION as isize {
-                    return hit;
-                }
+                let raw_hit = DefWindowProcW(hwnd, msg, w, l);
                 let layout = REGIONS.get();
-                if layout.raw != hwnd as u64 || layout.drag.is_none() { return hit; }
-                let mut p = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
-                if ScreenToClient(hwnd, &mut p) != 0
-                    && layout.drag.is_some_and(|r| r.contains(p.x, p.y))
-                    && !layout.refresh.is_some_and(|r| r.contains(p.x, p.y))
-                    && same_client(hwnd, layout) {
-                    return HTCAPTION as isize;
-                }
-                return hit;
+                let reason = if raw_hit != HTCLIENT as isize {
+                    HitReason::System
+                } else if IsWindowVisible(hwnd) == 0 {
+                    HitReason::NotVisible
+                } else if GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CAPTION as isize != WS_CAPTION as isize {
+                    HitReason::NoCaptionStyle
+                } else if layout.raw != hwnd as u64 || layout.drag.is_none() || layout.refresh.is_none() {
+                    HitReason::NoLayout
+                } else {
+                    let mut p = POINT { x: l as i16 as i32, y: (l >> 16) as i16 as i32 };
+                    if ScreenToClient(hwnd, &mut p) == 0 {
+                        HitReason::MappingFailed
+                    } else if layout.refresh.is_some_and(|r| r.contains(p.x, p.y)) {
+                        HitReason::RefreshControl
+                    } else if !layout.drag.is_some_and(|r| r.contains(p.x, p.y)) {
+                        HitReason::OutsideHeader
+                    } else {
+                        let mut client = RECT::default();
+                        if GetClientRect(hwnd, &mut client) == 0
+                            || (client.right, client.bottom) != layout.size {
+                            HitReason::StaleClientSize
+                        } else if GetDpiForWindow(hwnd) != layout.dpi {
+                            HitReason::StaleDpi
+                        } else {
+                            HitReason::Header
+                        }
+                    }
+                };
+                let selected = if reason == HitReason::Header { HTCAPTION as isize } else { raw_hit };
+                startup_trace::hit(Hit { raw: raw_hit as i16, selected: selected as i16,
+                    reason, layout_client: layout.size, layout_dpi: layout.dpi });
+                return selected;
             }
-            WM_NCLBUTTONDOWN if w == HTCAPTION as usize => {
-                // Don't pass a caption press through GPUI's input dispatch.
-                // Keep the real USER32 move loop, original mouse anchor / drag
-                // threshold, and its capture, snap and move/size messages.
-                SendMessageW(hwnd, WM_SYSCOMMAND, (SC_MOVE | HTCAPTION) as usize, l);
-                return 0;
+            WM_MOUSEACTIVATE => {
+                // Do not override the genuine activation or consume a press.
+                let result = DefSubclassProc(hwnd, msg, w, l);
+                startup_trace::mouse_activate(l as u16, result);
+                return result;
             }
-            WM_NCLBUTTONDBLCLK if w == HTCAPTION as usize => {
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if w == HTCAPTION as usize => {
+                startup_trace::note(hwnd, msg, w, l);
+                // Keep the entire normal caption press in USER32. It owns
+                // mouse-click activation and drag capture/command selection.
+                // SC_MOVE is not an equivalent substitute for the press.
                 return DefWindowProcW(hwnd, msg, w, l);
+            }
+            startup_trace::CI_EXPORT if w == 0 && l == 0 => {
+                if startup_trace::ci_write_report() { return 1; }
             }
             WM_NCDESTROY => {
                 if REGIONS.get().raw == hwnd as u64 {
                     REGIONS.set(HitRegions::empty(0));
                 }
                 RemoveWindowSubclass(hwnd, Some(window_proc), id);
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP | WM_NCLBUTTONUP | WM_ACTIVATE | WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE | WM_SHOWWINDOW
+            | WM_DPICHANGED | WM_CANCELMODE | WM_CAPTURECHANGED | WM_SYSCOMMAND
+            | WM_ENTERSIZEMOVE | WM_MOVING | WM_EXITSIZEMOVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
+                startup_trace::note(hwnd, msg, w, l);
             }
             _ => {}
         }
