@@ -438,8 +438,7 @@ impl Trace {
                 print_gui(&mut report, "workbench_queue", s.gui);
                 if let Some(f) = s.foreground_gui { print_gui(&mut report, "foreground_queue", f); }
             }
-            report.push('
-');
+            report.push('\n');
         }
         report
     }
