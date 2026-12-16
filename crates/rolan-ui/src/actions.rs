@@ -102,7 +102,6 @@ pub fn bind_default_keys(cx: &mut App) {
 
 /// PRD §8.4 的键位表，供设置页“呼出与热键”分页展示。
 pub const SHORTCUT_TABLE: &[(&str, &str)] = &[
-    ("呼出 / 隐藏", "Alt+Space"),
     ("隐藏", "Esc"),
     ("搜索", "直接键入"),
     ("搜索结果直达", "Ctrl+1–9"),
@@ -121,7 +120,7 @@ mod tests {
     #[test]
     fn shortcut_table_matches_prd_defaults() {
         let map: std::collections::HashMap<_, _> = SHORTCUT_TABLE.iter().copied().collect();
-        assert_eq!(map.get("呼出 / 隐藏"), Some(&"Alt+Space"));
+        assert!(!map.contains_key("呼出 / 隐藏")); // rendered from the actual registered chord
         assert_eq!(map.get("搜索结果直达"), Some(&"Ctrl+1–9"));
         assert_eq!(map.get("进入排序模式"), Some(&"长按 Alt"));
         assert_eq!(map.get("重命名"), Some(&"F2"));

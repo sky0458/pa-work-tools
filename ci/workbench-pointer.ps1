@@ -49,6 +49,12 @@ public static class PaColdPointer {
         public UIntPtr Extra;
     }
     [StructLayout(LayoutKind.Sequential)] private struct Input { public uint Type; public Mouse Mouse; }
+    // x64 native INPUT union (keyboard payload at offset 8). CI-only.
+    [StructLayout(LayoutKind.Explicit, Size=40)] private struct KeyInput {
+        [FieldOffset(0)] public uint Type;
+        [FieldOffset(8)] public ushort VirtualKey;
+        [FieldOffset(12)] public uint Flags;
+    }
     [StructLayout(LayoutKind.Sequential)] private struct Msg {
         public IntPtr Hwnd;
         public uint Message;
@@ -99,6 +105,8 @@ public static class PaColdPointer {
     [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
     [DllImport("user32.dll", SetLastError=true)]
     private static extern uint SendInput(uint count, Input[] inputs, int bytes);
+    [DllImport("user32.dll", EntryPoint="SendInput", SetLastError=true)]
+    private static extern uint SendKeyboard(uint count, KeyInput[] inputs, int bytes);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern uint RegisterWindowMessage(string name);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     private static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, UIntPtr w, IntPtr l, uint flags, uint millis, out UIntPtr answer);
@@ -323,6 +331,13 @@ public static class PaColdPointer {
             Flags=0xe001}); // ABSOLUTE | VIRTUALDESK | MOVE_NOCOALESCE | MOVE
     }
     public static void Button(bool down) { MouseInput(new Mouse {Flags=down?2u:4u}); }
+    public static bool KeyHeld(int key) { return GetAsyncKeyState(key)<0; }
+    public static void Key(int key,bool down) {
+        if(key!=0xa0 && key!=0xa2 && key!=0xa4 && key!=0x77)
+            throw new InvalidOperationException("not an isolated test chord");
+        if(SendKeyboard(1,new[] {new KeyInput {Type=1,VirtualKey=(ushort)key,Flags=down?0u:2u}},40)!=1)
+            throw new InvalidOperationException("SendInput did not enqueue isolated test key (Win32 "+Marshal.GetLastWin32Error()+")");
+    }
     private static bool sawDown,sawUp;
     private static readonly WindowProc ProbeProc=delegate(IntPtr h,uint m,UIntPtr w,IntPtr l) {
         if (m==0x0201) sawDown=Held();
@@ -419,7 +434,7 @@ function Wait-Owned([Diagnostics.Process]$Child,[string]$Name,[bool]$ByClass,[bo
     } while ($clock.ElapsedMilliseconds -lt 8000)
     throw "Owned window did not become available: $Name"
 }
-function New-Fixture([string]$Name) {
+function New-Fixture([string]$Name,[bool]$Hotkey=$false) {
     $folder = Join-Path $root $Name
     $local = Join-Path $folder 'Local'
     $roam = Join-Path $folder 'Roaming'
@@ -434,6 +449,7 @@ function New-Fixture([string]$Name) {
         controller=@{global_hotkeys=$false;always_show_tabs=$false;floating_opacity_percent=50};
         login_visible=$false; remember_page=$false; last_page=''
     }
+    if ($Hotkey) { $config.keys['launcher']='Ctrl+Alt+Shift+F8' }
     $config | ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath (Join-Path $profile 'settings.json') -Encoding utf8NoBOM
     $db = @{
         schemaVersion=1; platform='windows'; selectedGroup='pointer-fixture'; lastWriteAt=0
@@ -577,6 +593,48 @@ function Test-CaptionControls([uint32]$Id,[IntPtr]$Hwnd,[IntPtr]$Tray) {
     }
 }
 
+function Test-LauncherHotkey([uint32]$Id,[IntPtr]$Home,[IntPtr]$Launcher,[IntPtr]$Peer) {
+    [PaColdPointer]::Desktop()
+    $null=[PaColdPointer]::OwnerThread($Id,$Home)
+    $null=[PaColdPointer]::OwnerThread($Id,$Launcher)
+    $keys=@(0xa2,0xa4,0xa0,0x77) # left Ctrl/Alt/Shift + F8, owned synthetic fixture only
+    if (@(0x11,0x12,0x10,0x77 | Where-Object { [PaColdPointer]::KeyHeld($_) }).Count -ne 0) {
+        throw 'The isolated hotkey is already physically pressed'
+    }
+    [PaColdPointer]::Post($Id,$Home,0x0010)
+    Confirm-Condition {
+        ![PaColdPointer]::IsWindowVisible($Home) -and ![PaColdPointer]::IsWindowVisible($Launcher) -and
+            [PaColdPointer]::GetForegroundWindow() -eq $Peer
+    } 'Launcher hotkey did not start with both PA windows hidden and known peer foreground'
+    try {
+        foreach ($key in $keys) { [PaColdPointer]::Key($key,$true) }
+        Confirm-Condition {
+            [PaColdPointer]::IsWindowVisible($Launcher) -and [PaColdPointer]::GetForegroundWindow() -eq $Launcher
+        } 'First OS-generated WM_HOTKEY did not display the independent launcher from the saved profile'
+        for ($n=0;$n -lt 6;$n++) {
+            if ([PaColdPointer]::GetForegroundWindow() -ne $Launcher) { throw 'Unverified foreground during held hotkey' }
+            [PaColdPointer]::Key(0x77,$true) # same pressed key, no intervening keyup
+            Start-Sleep -Milliseconds 60
+            if (![PaColdPointer]::IsWindowVisible($Launcher) -or [PaColdPointer]::IsWindowVisible($Home)) {
+                throw 'Repeated down of the held key toggled the window or opened Workbench'
+            }
+        }
+        [PaColdPointer]::Key(0x77,$false)
+        Confirm-Condition { ![PaColdPointer]::KeyHeld(0x77) } 'Windows did not observe the first key release'
+        if ([PaColdPointer]::GetForegroundWindow() -ne $Launcher) { throw 'Unverified foreground before second hotkey' }
+        [PaColdPointer]::Key(0x77,$true)
+        Confirm-Condition {
+            ![PaColdPointer]::IsWindowVisible($Launcher) -and ![PaColdPointer]::IsWindowVisible($Home) -and
+                [PaColdPointer]::GetForegroundWindow() -eq $Peer
+        } 'Second OS-generated WM_HOTKEY did not hide just the independent launcher'
+        Note 'HOTKEY PASS: normally started packaged app read its configured Ctrl+Alt+Shift+F8; real USER32 input showed, six held down events did not toggle, release and fresh press hid and restored focus to the owned peer'
+    } finally {
+        foreach ($key in @(0x77,0xa0,0xa4,0xa2)) {
+            if ([PaColdPointer]::KeyHeld($key)) { [PaColdPointer]::Key($key,$false) }
+        }
+    }
+}
+
 function Export-CandidateTrace([uint32]$PidUnderTest,[IntPtr]$Hwnd,[string]$Profile,[string]$Case,
                                [bool]$NativePassed,[int]$MinimumGestures) {
     if ([PaColdPointer]::Request($PidUnderTest,$Hwnd,0x83d0,[IntPtr]::Zero).ToUInt64() -ne 1) {
@@ -607,7 +665,7 @@ function Invoke-Case([string]$Exe,[string]$Variant,[string]$Area,[bool]$Backgrou
     $custom = $Variant -eq 'candidate'
     $case = "$Variant-$Area" + $(if ($Background) {'-inactive'})
     $peer = $null
-    $scratch = New-Fixture $case
+    $scratch = New-Fixture $case ($Area -eq 'hotkey')
     $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
     $psi.UseShellExecute = $false
     $psi.WorkingDirectory = $scratch.folder
@@ -625,6 +683,12 @@ function Invoke-Case([string]$Exe,[string]$Variant,[string]$Area,[bool]$Backgrou
         }
         $id = [uint32]$child.Id
         $hwnd = Wait-Owned $child 'PA Work Tools' $false $true
+        if ($Area -eq 'hotkey') {
+            $launcher = Wait-Owned $child 'Rolan · 快速启动台' $false $false
+            $peer = [PaColdPointer+Peer]::new([PaColdPointer]::Frame($hwnd))
+            Test-LauncherHotkey $id $hwnd $launcher $peer.Hwnd
+            return $true
+        }
         if ($Area -eq 'controls') {
             # Controls have their own cold process. Two preceding real drags
             # can take the right window edge outside a 1024px hosted desktop.
@@ -734,13 +798,14 @@ try {
     $system = Invoke-Case $candidate 'candidate' 'top-caption'
     $page = Invoke-Case $candidate 'candidate' 'page-header'
     $controls = Invoke-Case $candidate 'candidate' 'controls'
+    $keyboard = Invoke-Case $candidate 'candidate' 'hotkey'
     $inactive = $true
     foreach ($area in @('top-caption','page-header','body')) {
         $passed = Invoke-Case $candidate 'candidate' $area $true
         if (!$passed) { $inactive = $false }
     }
-    if (!$system -or !$page -or !$controls -or !$inactive) {
-        throw 'Real-pointer Workbench qualification failed on verified interactive desktop; inspect workbench-input-* evidence.'
+    if (!$system -or !$page -or !$controls -or !$inactive -or !$keyboard) {
+        throw 'Real-input Workbench/launcher qualification failed on verified interactive desktop; inspect workbench-input-* evidence.'
     }
     Note 'PASS: custom frame moved on both mouse routes and after tray reopen; tested initial inactive drag and inactive client activation separately.'
 } finally {

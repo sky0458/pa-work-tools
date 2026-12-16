@@ -58,6 +58,7 @@ impl Regions {
 thread_local! {
     static REGIONS: Cell<Regions> = const { Cell::new(Regions::empty(0)) };
     static SYSTEM_STYLE: Cell<bool> = const { Cell::new(false) };
+    static SHORTCUT_CAPTURE: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn install(raw: u64) -> Result<()> {
@@ -126,6 +127,14 @@ pub(crate) fn high_contrast() -> bool {
     }
 }
 pub(crate) fn style_changed() -> bool { SYSTEM_STYLE.replace(false) }
+
+pub(crate) fn shortcut_capture(capturing: bool) {
+    SHORTCUT_CAPTURE.set(capturing);
+}
+
+fn suppress_capture_menu(msg:u32, cmd:usize, capturing:bool)->bool {
+    capturing && (msg==WM_SYSCHAR || (msg==WM_SYSCOMMAND && cmd & 0xfff0==SC_KEYMENU as usize))
+}
 
 pub(crate) struct Colors {
     pub bar: u32,
@@ -271,6 +280,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize, 
     // native drag/move decisions take a GPUI entity borrow.
     unsafe {
         match msg {
+            // GPUI consumes the recorded keydown in its main message pump.
+            // Also prevent a leftover Alt mnemonic from opening our own
+            // native system menu; do not change outside/global Windows keys.
+            WM_SYSCHAR | WM_SYSCOMMAND if suppress_capture_menu(msg,w,SHORTCUT_CAPTURE.get())=>return 0,
             WM_NCCALCSIZE if maximized_client(hwnd, w, l) => return 0,
             WM_NCHITTEST => return classify(hwnd, msg, w, l),
             WM_MOUSEACTIVATE => {
@@ -294,7 +307,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize, 
                 rolan_platform_windows::wake();
             }
             WM_NCDESTROY => {
-                if REGIONS.get().raw == hwnd as u64 { REGIONS.set(Regions::empty(0)); }
+                if REGIONS.get().raw == hwnd as u64 { REGIONS.set(Regions::empty(0)); SHORTCUT_CAPTURE.set(false); }
                 RemoveWindowSubclass(hwnd, Some(window_proc), id);
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP | WM_NCLBUTTONUP | WM_ACTIVATE | WM_NCACTIVATE

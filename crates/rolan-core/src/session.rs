@@ -143,8 +143,8 @@ impl OnboardingStep {
     pub fn hint(self) -> &'static str {
         match self {
             OnboardingStep::Summon => {
-                "默认呼出键是 Alt+Space。现在就按一下试试；如果被别的程序占用，\
-                 Rolan 会自动降级到 Ctrl+Alt+Space 并提示你。"
+                "默认显示／隐藏热键是 Alt+Space；改过的组合以实际注册为准。\
+                 若被系统或其他应用占用，可以选 Ctrl+Alt+Space 等新组合。"
             }
             OnboardingStep::Import => {
                 "扫描开始菜单与商店应用（AppsFolder）建立索引。索引后直接搜索即可添加，\

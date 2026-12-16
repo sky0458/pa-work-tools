@@ -72,7 +72,7 @@ jobs:
       - name: Launch the shipping desktop from its extracted directory
         shell: pwsh
         run: ./ci/windows.ps1
-      - name: Try real Windows mouse input against normally started packaged Workbench
+      - name: Try real Windows mouse and launcher hotkey input against the normal packaged app
         shell: pwsh
         env:
           PA_POINTER_ACTIONS_TOKEN: ${{ github.token }}

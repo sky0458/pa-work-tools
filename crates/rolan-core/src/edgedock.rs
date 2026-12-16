@@ -54,6 +54,7 @@ pub struct EdgeDockController {
     anchored: Option<Rect>,
     /// 进入 Pending* 的时刻
     pending_since: Option<Instant>,
+    require_edge_reentry: bool,
 }
 
 impl Default for EdgeDockController {
@@ -63,6 +64,7 @@ impl Default for EdgeDockController {
             edge: None,
             anchored: None,
             pending_since: None,
+            require_edge_reentry: false,
         }
     }
 }
@@ -92,6 +94,7 @@ impl EdgeDockController {
         self.anchored = Some(revealed);
         self.phase = DockPhase::Concealed;
         self.pending_since = None;
+        self.require_edge_reentry = false;
         DockAction::Conceal(concealed_rect(edge, monitor, revealed, PEEK_DIP))
     }
 
@@ -100,7 +103,18 @@ impl EdgeDockController {
         let rect=if visible{self.revealed_rect(monitor)?}else{self.concealed_rect(monitor)?};
         self.phase=if visible{DockPhase::Revealed}else{DockPhase::Concealed};
         self.pending_since=None;
+        self.require_edge_reentry=false;
         Some(rect)
+    }
+
+    /// An explicit close while hovering the sensor must not immediately
+    /// auto-reveal on the same hover. A new hover, or an explicit show, wins.
+    pub fn require_edge_reentry(&mut self) {
+        if self.is_concealed() {
+            self.phase=DockPhase::Concealed;
+            self.pending_since=None;
+            self.require_edge_reentry=true;
+        }
     }
 
     /// 解除吸附，恢复完整显示。
@@ -108,6 +122,7 @@ impl EdgeDockController {
         let (edge, anchored) = (self.edge.take()?, self.anchored.take()?);
         self.phase = DockPhase::Undocked;
         self.pending_since = None;
+        self.require_edge_reentry = false;
         Some(DockAction::Reveal(revealed_rect(edge, monitor, anchored)))
     }
 
@@ -179,6 +194,10 @@ impl EdgeDockController {
         let panel = self.revealed_rect(monitor)?;
         let in_sensor = cursor.is_some_and(|(x, y)| sensor.contains(x, y));
         let in_panel = cursor.is_some_and(|(x, y)| panel.contains(x, y));
+        if self.require_edge_reentry {
+            if in_sensor { return None; }
+            self.require_edge_reentry=false;
+        }
 
         match self.phase {
             DockPhase::Concealed => {
@@ -324,6 +343,32 @@ mod tests {
         assert!(matches!(action, DockAction::Reveal(_)));
         assert_eq!(c.phase(), DockPhase::Revealed);
         assert!(!c.is_concealed());
+    }
+
+    #[test]
+    fn explicit_hotkey_hide_needs_a_new_hover_or_an_explicit_show() {
+        let mut c=EdgeDockController::default();
+        let m=monitor();
+        let s=settings();
+        c.dock(ScreenEdge::Right,&m,panel());
+        let sensor=c.sensor_rect(&m,&s).unwrap();
+        let point=Some((sensor.left+1,sensor.top+10));
+        c.set_revealed(true,&m).unwrap();
+        c.set_revealed(false,&m).unwrap();
+        c.require_edge_reentry();
+
+        let now=Instant::now();
+        for elapsed in [0,500,900]{
+            assert!(c.tick(now+Duration::from_millis(elapsed),point,&m,&s,false).is_none());
+            assert_eq!(c.phase(),DockPhase::Concealed);
+        }
+        c.tick(now+Duration::from_secs(1),None,&m,&s,false);
+        c.tick(now+Duration::from_millis(1050),point,&m,&s,false);
+        assert!(matches!(c.tick(now+Duration::from_millis(1500),point,&m,&s,false),Some(DockAction::Reveal(_))));
+        c.set_revealed(false,&m).unwrap();
+        c.require_edge_reentry();
+        c.set_revealed(true,&m).unwrap();
+        assert_eq!(c.phase(),DockPhase::Revealed);
     }
 
     #[test]

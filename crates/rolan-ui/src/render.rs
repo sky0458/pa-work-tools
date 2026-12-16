@@ -1171,7 +1171,7 @@ impl RolanApp {
                         .flex()
                         .items_center()
                         .gap(space(2.0))
-                        .child(div().text_color(theme.text_secondary()).child("呼出键"))
+                        .child(div().text_color(theme.text_secondary()).child("显示／隐藏热键"))
                         .child(
                             div()
                                 .px(px(8.0))
@@ -1181,12 +1181,7 @@ impl RolanApp {
                                 .child(self.jobs.bound_summon.clone().unwrap_or_else(||"未注册 · 可改用 Ctrl+Alt+Space".into())),
                         ),
                 )
-                .child(self.action_row("选择呼出键 · 保存后按一次试试",cx.listener(|this,_,_,cx|{
-                    this.jobs.choose_summon=true;
-                    this.session.note_launch();
-                    this.hide_panel();
-                    rolan_platform_windows::wake();cx.notify();
-                })))
+                .child(self.action_row("设置显示／隐藏热键",cx.listener(|this,_,_,cx|this.choose_launcher_hotkey(cx))))
                 .child(self.toggle_row(
                     "同时启用贴边吸附（可稍后在设置里改）",
                     settings.summon.edge_dock.enabled,
@@ -1544,7 +1539,8 @@ impl RolanApp {
                 self.settings_card(
                     "呼出与热键",
                     vec![
-                        self.info_row("呼出键","工作台 → 设置 → 快捷键，可清空或恢复").into_any_element(),
+                        self.action_row(format!("显示／隐藏热键 · {}",self.jobs.bound_summon.as_deref().unwrap_or("未注册")),
+                            cx.listener(|this,_,_,cx|this.choose_launcher_hotkey(cx))).into_any_element(),
                         self.shortcut_list().into_any_element(),
                         self.toggle_row(
                             "启动后自动隐藏",

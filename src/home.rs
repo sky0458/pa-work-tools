@@ -37,8 +37,8 @@ fn remote_is_first_unless_the_user_explicitly_remembers_a_known_page() {
 }
 
 fn page_name(key:&str)->&'static str{PAGES.iter().find(|(k,_)|*k==key).map_or("启动台",|p|p.1)}
-const KEYS:[(&str,&str);10]=[
-    ("home","主窗"),("launcher","召唤启动台"),("settings","设置"),("remote","远程会话"),("host","本机桌面"),
+const KEYS:[(&str,&str);9]=[
+    ("home","主窗"),("settings","设置"),("remote","远程会话"),("host","本机桌面"),
     ("previous","上个会话"),("next","下个会话"),("power-toggle","切换保活"),("wheel-pause","暂停 / 恢复滚轮"),("wheel-fix","恢复滚轮")
 ];
 const PARAMETERS:[(&str,&str);8]=[("resolution","模式 · captured / low / high"),("detection_mode","检测 · hybrid / polling"),("poll_ms","轮询 ms"),("offline_poll_ms","离线 ms"),("timeout_ms","超时 ms"),("settle_ms","稳定等待 ms"),("fast_retry_budget_ms","快重试总时长 ms"),("event_probe_timeout_ms","事件探测 ms")];
@@ -279,8 +279,9 @@ impl Home {
     }
 
     pub fn global_hotkey(&mut self,key:&str,win:&mut Window,cx:&mut Ctx<'_>){
+        if self.quit{return;}
         if key=="launcher" {
-            let _=self.panel.update(cx,|p,w,cx|p.summon_from_hotkey(w,cx));
+            let _=self.panel.update(cx,|p,w,cx|p.toggle_from_hotkey(w,cx));
         } else {
             self.command(key,win,cx);
         }
@@ -297,9 +298,7 @@ impl Home {
             "choose-summon"=>{
                 self.form=None;self.selected.clear();
                 self.page="settings";self.show(win,cx);
-                let current=self.prefs.keys.get("launcher").cloned().unwrap_or_default();
-                let form=Form::new("召唤启动台 · 保存后按一下组合键测试",Editor::Hotkey("launcher".into())).field(cx,"如 Ctrl+Alt+Space",current);
-                self.present(form,win,cx);
+                self.edit_launcher_hotkey(win,cx);
             }
             "settings"|"remote"|"home"|"wheel"|"power"|"workbench-launcher"=>{
                 if key!="home"{
@@ -367,6 +366,13 @@ impl Home {
         };
         self.command(action,win,cx);
     }
+    fn edit_launcher_hotkey(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
+        let current=self.prefs.keys.get("launcher").cloned().unwrap_or_default();
+        let form=Form::new("显示／隐藏启动台热键",Editor::Hotkey("launcher".into()))
+            .field(cx,"如 Ctrl+Alt+Space",current);
+        self.present(form,win,cx);
+    }
+
     pub fn ready_to_exit(&self)->bool{self.quit && !self.busy}
     pub fn check_page(&self)->&'static str{self.page}
     pub fn check_capture_begin(&mut self, win:&mut Window,cx:&mut Ctx<'_>){
@@ -379,7 +385,18 @@ impl Home {
         self.recording && self.capture_focus.is_focused(win)
     }
     pub fn check_capture_value(&self,cx:&App)->bool{
-        self.recording && !self.capture_waiting && self.form.as_ref().is_some_and(|form|form.text(0,cx)=="Ctrl+Alt+Shift+F10")
+        self.check_recorded_shortcut(cx,"Ctrl+Alt+Shift+F10")
+    }
+    pub(crate) fn check_recorded_shortcut(&self,cx:&App,expected:&str)->bool{
+        self.recording && !self.capture_waiting && self.form.as_ref().is_some_and(|form|form.text(0,cx)==expected)
+    }
+    pub(crate) fn check_commit_hotkey(&mut self,win:&mut Window,cx:&mut Ctx<'_>)->Result<()>{
+        ensure!(self.form.as_ref().is_some_and(|f|matches!(&f.mode,Editor::Hotkey(id) if id=="launcher")),
+            "qualification requires the real launcher hotkey editor");
+        self.confirm(win,cx)
+    }
+    pub(crate) fn check_shortcut_save_rejected(&self)->bool{
+        !self.busy && self.status.starts_with("未完成") && self.status.contains("占用")
     }
     pub fn check_capture_cancelled(&self)->bool{!self.recording && self.form.is_none()}
 
@@ -398,6 +415,7 @@ impl Home {
             self.feedback(format!("未开始录制：{e}"),cx);return;
         }
         self.recording=true;self.capture_waiting=true;
+        crate::workbench_caption::shortcut_capture(true);
         self.status.clear();
         win.focus(&self.capture_focus,cx);cx.notify();
     }
@@ -405,6 +423,7 @@ impl Home {
     pub fn end_capture(&mut self,cx:&mut Ctx<'_>){
         if !std::mem::take(&mut self.recording){return;}
         self.capture_waiting=false;
+        crate::workbench_caption::shortcut_capture(false);
         let restored=self.desk.end_capture();
         let _=self.panel.update(cx,|p,_,cx|{p.resume_shortcuts();cx.notify();});
         if let Err(e)=restored{self.feedback(e.to_string(),cx);}
@@ -417,7 +436,7 @@ impl Home {
         if event.keystroke.key=="escape"{
             self.end_capture(cx);self.form=None;win.focus(&self.focus,cx);cx.notify();return;
         }
-        if !self.capture_waiting{return;}
+        if !self.capture_waiting || event.is_held{return;}
         let mods=&event.keystroke.modifiers;
         let Some(hk)=rolan_ui::editor::hotkey_from_keystroke(event.keystroke.key.as_str(),mods.control,mods.alt,mods.shift,mods.platform) else{return;};
         let value=hk.display();
@@ -688,6 +707,19 @@ impl Home{
         }
         let tray=section("系统托盘").child(target)
             .child(tag("单击立即显示所选窗口，不会把它关闭。若启动台未启用，则显示工作台。"));
+        let launcher_key=self.prefs.keys.get("launcher").map(String::as_str).filter(|key|!key.is_empty());
+        let active_key=self.panel.read(cx).ok().and_then(|p|p.jobs.bound_summon.as_deref());
+        let launcher_hotkey=section("启动台热键")
+            .child(strip()
+                .child(button(cx,"key-launcher",launcher_key.unwrap_or("未设置 · 点击配置"),true,
+                    |s,w,c|s.edit_launcher_hotkey(w,c)))
+                .child(tag(match (launcher_key,active_key) {
+                    (Some(_),Some(_))=>"已注册",
+                    (Some(_),None) if !self.active("launcher")=>"当前未启用启动台",
+                    (Some(_),None)=>"未注册 · 请检查组合键占用",
+                    _=>"全局绑定已关闭",
+                })))
+            .child(tag("按一次显示独立启动台，再按一次隐藏。可录入、手动填写或清空；不打开工作台。"));
         let mut startup=section("模块和登录项")
             .child(tag(format!("当前用户登录项 · {}　 启用模块不等于开机自启。全局只注册一个宿主。",if self.os_login{"已注册"}else{"未注册"})));
         for id in MODULES{
@@ -744,7 +776,7 @@ impl Home{
                     Ok("启动拖动诊断已导出。没有标题、连接、配置或凭据；不自动上传。".into())
                 });
             })).child(button(cx,"quit","退出工作台",false,|s,w,c|{s.tray(TrayCommand::Quit,w,c);wake();})));
-        vec![tray.into_any_element(),startup.into_any_element(),look.into_any_element(),keys.into_any_element(),migration.into_any_element(),about.into_any_element()]
+        vec![tray.into_any_element(),launcher_hotkey.into_any_element(),startup.into_any_element(),look.into_any_element(),keys.into_any_element(),migration.into_any_element(),about.into_any_element()]
     }
     fn remote_view(&self,cx:&Ctx<'_>)->Vec<AnyElement>{
         let back=|from|strip().child(button(cx,"rdp-back","‹ 返回",false,move|s,_,_|s.remote_page=from));

@@ -17,6 +17,9 @@ use crate::{desk::Desk,home::{Home,Panel},rolan_badge::Badge};
 type Workbench=WindowHandle<Home>;
 const SHORT:Duration=Duration::from_millis(20);
 const NATIVE_DEADLINE:Duration=Duration::from_secs(2);
+pub(crate) const INITIAL_HOTKEY:&str="Ctrl+Alt+Shift+F9";
+const REBOUND_HOTKEY:&str="Ctrl+Alt+Shift+F8";
+const OCCUPIED_HOTKEY:&str="Ctrl+Alt+Shift+F7";
 
 pub struct Reopen {
     paths:DataPaths, drop_group:Id, removed:[Id;2], kept:[Id;2], source:PathBuf, position:(i32,i32),
@@ -293,7 +296,9 @@ impl Drop for LaunchedPeer{
         }
     }
 }
-async fn summon_once(main:Workbench,panel:Panel,cx:&mut AsyncApp,desk:&Desk,binding:&HotkeyBinding,raw:u64)->Result<()>{
+async fn press_registered(
+    main:Workbench,panel:Panel,cx:&mut AsyncApp,desk:&Desk,binding:&HotkeyBinding,raw:u64,show:bool
+)->Result<()>{
     desk.hotkeys.lock().unwrap().post_registered_for_check(binding)?;
     until(cx,"the registered summon notification did not reach the Workbench router",|cx|{
         let commands=desk.events();
@@ -302,10 +307,15 @@ async fn summon_once(main:Workbench,panel:Panel,cx:&mut AsyncApp,desk:&Desk,bind
         main.update(cx,|h,w,cx| h.global_hotkey(&commands[0],w,cx))?;
         Ok(true)
     }).await?;
-    until(cx,"a single hotkey did not foreground the independent launcher",|cx|Ok(
-        open_and_focused(raw) && panel.update(cx,|p,w,_|
-            p.session.is_visible() && w.is_window_active() && !p.is_peeking())?
-    )).await?;
+    if show{
+        until(cx,"one registered shortcut did not foreground the independent launcher",|cx|Ok(
+            open_and_focused(raw) && panel.update(cx,|p,w,_|
+                p.session.is_visible() && w.is_window_active() && !p.is_peeking())?
+        )).await?;
+    }else{
+        ensure!(!visible(raw) && !panel.update(cx,|p,_,_|p.session.is_visible())?,
+            "one registered shortcut did not immediately hide the visible launcher");
+    }
     ensure!(desk.events().is_empty(),"one registered message produced an extra shortcut");
     Ok(())
 }
@@ -336,12 +346,10 @@ fn finish_launched_item(panel:Panel,cx:&mut AsyncApp)->Result<bool>{
 pub async fn check_recall_and_caption(main:Workbench,panel:Panel,cx:&mut AsyncApp,desk:&Desk,focus_peer:u64)->Result<[String;2]>{
     let path=PathBuf::from(std::env::var_os("PA_ROLAN_QUALIFICATION_PEER").context("missing separately built qualification app")?);
     ensure!(path.is_absolute() && path.is_file() && path.file_name().is_some_and(|n|n=="pa-native-probe.exe"),"invalid qualification peer path");
-    let synthetic=crate::shortcuts::parse("Ctrl+Alt+Shift+F11")?;
-    let binding=HotkeyBinding::Item(Id::from_raw(synthetic.display()));
-    desk.hotkeys.lock().unwrap().register(binding.clone(),synthetic)?;
-    let registration=(synthetic.modifiers<<16)|synthetic.vk_code;
-    ensure!(desk.locked().bound.insert(registration,(synthetic,"launcher".into())).is_none(),
-        "check must not replace another registered key");
+    let key=crate::shortcuts::parse(INITIAL_HOTKEY)?;
+    let binding=HotkeyBinding::Item(Id::from_raw(key.display()));
+    ensure!(desk.hotkeys.lock().unwrap().active_bindings()==[(binding.clone(),key)],
+        "startup did not actually register the isolated profile's saved launcher key");
 
     let home=main.update(cx,|h,w,_|(rolan_ui::window::native_handle(w).unwrap(),h.check_page()))?;
     ensure!(!visible(home.0),"expected the Workbench to remain in the tray");
@@ -352,7 +360,7 @@ pub async fn check_recall_and_caption(main:Workbench,panel:Panel,cx:&mut AsyncAp
     focus(focus_peer)?;
     // The first show is by the very same notification router that the user
     // exercises. No warm-up hide or non-user reveal before the caption test.
-    summon_once(main,panel,cx,desk,&binding,raw).await?;
+    press_registered(main,panel,cx,desk,&binding,raw,true).await?;
     let drag=cold_caption(panel,cx,raw,&probe).await?;
     // If a later cross-process assertion fails, preserve the already verified
     // native caption result in the CI-only panic report; final success still
@@ -407,7 +415,9 @@ pub async fn check_recall_and_caption(main:Workbench,panel:Panel,cx:&mut AsyncAp
         if late{
             ensure!(visible(raw) && !foreground(raw) && panel.update(cx,|p,_,_|p.jobs.busy && p.session.is_visible())?,
                 "did not reproduce the unfocused-but-logically-open panel during launch");
-            summon_once(main,panel,cx,desk,&binding,raw).await?;
+            press_registered(main,panel,cx,desk,&binding,raw,false).await?;
+            ensure!(foreground(child.hwnd as u64),"hiding the background launcher stole the foreground");
+            press_registered(main,panel,cx,desk,&binding,raw,true).await?;
         }
         until(cx,"launch completion was not consumed",|cx|finish_launched_item(panel,cx)).await?;
         ensure!(panel.update(cx,|p,_,_|p.store.find_item(&id).is_some_and(|i|i.usage.launch_count==run))?,
@@ -417,7 +427,12 @@ pub async fn check_recall_and_caption(main:Workbench,panel:Panel,cx:&mut AsyncAp
         }else{
             ensure!(foreground(child.hwnd as u64) && visible(raw)==pinned && panel.update(cx,|p,_,_|p.session.is_visible()==pinned)?,
                 "completed launch broke default hide or pinned retention");
-            summon_once(main,panel,cx,desk,&binding,raw).await?;
+            if pinned{
+                press_registered(main,panel,cx,desk,&binding,raw,false).await?;
+                ensure!(foreground(child.hwnd as u64) && panel.update(cx,|p,_,_|p.is_pinned())?,
+                    "explicit hide changed the pin preference or stole the foreground");
+            }
+            press_registered(main,panel,cx,desk,&binding,raw,true).await?;
         }
         ensure!(topmost(raw)==pinned && !visible(home.0) && !foreground(home.0),
             "shortcut changed pin/Z policy or activated the main Workbench");
@@ -427,12 +442,12 @@ pub async fn check_recall_and_caption(main:Workbench,panel:Panel,cx:&mut AsyncAp
         ensure!(target==Some(child.hwnd as u64),"new interaction retained stale focus restoration target");
         drop(child);
         focus(focus_peer)?;
-        if run<3 {summon_once(main,panel,cx,desk,&binding,raw).await?;}
+        if run<3 {press_registered(main,panel,cx,desk,&binding,raw,true).await?;}
     }
 
     // Ctrl retention is a temporary Z override, not a permanent pin and not
     // an excuse for the first shortcut to hide/keep the wrong window.
-    summon_once(main,panel,cx,desk,&binding,raw).await?;
+    press_registered(main,panel,cx,desk,&binding,raw,true).await?;
     panel.update(cx,|p,_,_|p.update_settings(|s|{
         s.summon.pinned=false;
         s.summon.hide_on_blur=false;
@@ -449,8 +464,24 @@ pub async fn check_recall_and_caption(main:Workbench,panel:Panel,cx:&mut AsyncAp
     })?;
     ensure!(visible(raw) && !foreground(raw) && topmost(raw) &&
         panel.update(cx,|p,_,_|p.waiting_for_ctrl_release())?,"expected actual unsummoned Ctrl-held window");
-    summon_once(main,panel,cx,desk,&binding,raw).await?;
-    ensure!(!topmost(raw) && panel.update(cx,|p,_,_|!p.waiting_for_ctrl_release())?,"recall stranded temporary Ctrl topmost");
+    press_registered(main,panel,cx,desk,&binding,raw,false).await?;
+    ensure!(!topmost(raw) && foreground(focus_peer) && panel.update(cx,|p,_,_|!p.waiting_for_ctrl_release())?,
+        "hotkey hide stranded temporary Ctrl topmost or stole peer focus");
+    press_registered(main,panel,cx,desk,&binding,raw,true).await?;
+    let first_items=|p:&rolan_ui::RolanApp|p.store.selected_group().unwrap().items.iter().take(2).map(|i|i.id.clone()).collect::<Vec<_>>();
+    let before=panel.update(cx,|p,_,_|{
+        p.select_group(&previous);
+        p.apply_reorder_modifiers(&gpui::Modifiers{alt:true,..Default::default()});
+        let metrics=p.grid_metrics();
+        let n=p.store.selected_group().unwrap().items.len();
+        p.session.begin_reorder(0,(20.,20.));
+        p.session.update_reorder((100.,80.),&metrics,n);
+        ensure!(p.session.is_reordering(),"qualification did not start an isolated Alt order gesture");
+        Ok::<_,anyhow::Error>(first_items(p))
+    })??;
+    press_registered(main,panel,cx,desk,&binding,raw,false).await?;
+    ensure!(panel.update(cx,|p,_,_|!p.session.is_reordering() && first_items(p)==before)?,
+        "explicit hide of an Alt order gesture committed or corrupted the grid");
     panel.update(cx,|p,_,cx|{
         p.select_group(&previous);
         p.store.remove_group(&group);
@@ -461,10 +492,99 @@ pub async fn check_recall_and_caption(main:Workbench,panel:Panel,cx:&mut AsyncAp
     })?;
     watch.unchanged()?;
     ensure!(main.update(cx,|h,_,_|h.check_page()==home.1 && !h.shown)?,"the global shortcut changed the main page");
-    desk.locked().bound.remove(&registration);
-    desk.hotkeys.lock().unwrap().unregister(&binding);
     Ok([drag,
-        "Rolan single registered shortcut: real tile launches a separate disposable Win32 app; one WM_HOTKEY restores focused input after default hide, before a late reply, while pinned, and after Ctrl hold; Workbench untouched".into()])
+        "Rolan single registered shortcut: real tile launches a disposable Win32 app; successive WM_HOTKEY messages hide/show before a late reply, while pinned, during Ctrl hold and unfinished Alt reorder; Workbench untouched".into()])
+}
+
+fn hotkey_id(key:rolan_core::model::Hotkey)->HotkeyBinding {
+    HotkeyBinding::Item(Id::from_raw(key.display()))
+}
+
+fn send_key_to_editor(main:Workbench,cx:&mut AsyncApp,key:&str)->Result<()> {
+    let key=gpui::Keystroke::parse(key).map_err(|e|anyhow::anyhow!("{e:?}"))?;
+    let window:gpui::AnyWindowHandle=main.into();
+    window.update(cx,|_,w,app|{w.dispatch_keystroke(key,app);})?;
+    Ok(())
+}
+
+async fn capture_in_editor(main:Workbench,cx:&mut AsyncApp,desk:&Desk,home:u64,chord:&str,expected:&str)->Result<()>{
+    main.update(cx,|h,w,cx|h.command("choose-summon",w,cx))?;
+    until(cx,"real Workbench hotkey editor did not get focus",|_|Ok(open_and_focused(home))).await?;
+    ensure!(main.update(cx,|h,w,cx|h.check_capture_record(w,cx))?,
+        "launcher editor did not capture after confirmed Windows release");
+    ensure!(desk.hotkeys.lock().unwrap().active_bindings().is_empty(),
+        "host binding remained live during shortcut capture");
+    send_key_to_editor(main,cx,chord)?;
+    ensure!(main.update(cx,|h,_,cx|h.check_recorded_shortcut(cx,expected))? && desk.events().is_empty(),
+        "launcher chord did not reach the editor or it also ran an application hotkey");
+    Ok(())
+}
+
+pub async fn check_hotkey_settings(main:Workbench,panel:Panel,cx:&mut AsyncApp,desk:&Desk,home:u64,peer:u64)->Result<String>{
+    use rolan_platform_windows::hotkey::WindowsHotkeyManager;
+    let old=crate::shortcuts::parse(INITIAL_HOTKEY)?;
+    let new=crate::shortcuts::parse(REBOUND_HOTKEY)?;
+    let held=crate::shortcuts::parse(OCCUPIED_HOTKEY)?;
+    let old_id=hotkey_id(old);
+    let new_id=hotkey_id(new);
+    let fixture=HotkeyBinding::Item(Id::from_raw("isolated-hotkey-competitor"));
+    let mut other=WindowsHotkeyManager::new();
+
+    capture_in_editor(main,cx,desk,home,"alt-space","Alt+Space").await?;
+    // With our own global binding suspended, USER32's Alt mnemonic is
+    // still local to this owned Workbench. Its native menu must not open.
+    let thread=unsafe{GetWindowThreadProcessId(owned(home)?,std::ptr::null_mut())};
+    ensure!(unsafe{PostMessageW(owned(home)?,WM_SYSCOMMAND,SC_KEYMENU as usize,0x20)}!=0,
+        "could not queue the owned Workbench system-menu mnemonic");
+    wait(cx,Duration::from_millis(50)).await;
+    let mut gui=GUITHREADINFO{cbSize:std::mem::size_of::<GUITHREADINFO>() as u32,..Default::default()};
+    ensure!(unsafe{GetGUIThreadInfo(thread,&mut gui)}!=0 && gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE)==0,
+        "Workbench recording opened a native system menu");
+    send_key_to_editor(main,cx,"escape")?;
+    ensure!(main.update(cx,|h,_,_|h.check_capture_cancelled())? &&
+        desk.hotkeys.lock().unwrap().active_bindings()==[(old_id.clone(),old)],
+        "cancel did not restore exactly the old native binding");
+
+    capture_in_editor(main,cx,desk,home,"ctrl-alt-shift-f8",REBOUND_HOTKEY).await?;
+    main.update(cx,|h,w,cx|h.check_commit_hotkey(w,cx))??;
+    until(cx,"new key did not commit and release the old key",|cx|Ok(
+        main.update(cx,|h,_,_|h.prefs.keys.get("launcher").is_some_and(|k|k==REBOUND_HOTKEY))? &&
+        desk.hotkeys.lock().unwrap().active_bindings()==[(new_id.clone(),new)]
+    )).await?;
+    ensure!(crate::store::Settings::load(&desk.root)?.keys.get("launcher").is_some_and(|k|k==REBOUND_HOTKEY),
+        "saved launcher chord did not reload from settings");
+    other.register(fixture.clone(),old)?;
+    ensure!(desk.hotkeys.lock().unwrap().post_registered_for_check(&old_id).is_err(),
+        "old native shortcut still routes to the application");
+    other.register(fixture,held)?; // swap the separate owned HWND to the conflicting chord
+
+    capture_in_editor(main,cx,desk,home,"ctrl-alt-shift-f7",OCCUPIED_HOTKEY).await?;
+    main.update(cx,|h,w,cx|h.check_commit_hotkey(w,cx))??;
+    until(cx,"occupied shortcut did not produce the real save error",|cx|
+        main.update(cx,|h,_,_|h.check_shortcut_save_rejected())).await?;
+    ensure!(desk.hotkeys.lock().unwrap().active_bindings()==[(new_id.clone(),new)] &&
+        crate::store::Settings::load(&desk.root)?.keys.get("launcher").is_some_and(|k|k==REBOUND_HOTKEY),
+        "OS registration conflict replaced the live or saved launcher chord");
+
+    close_main(main,cx,home)?;
+    focus(peer)?;
+    let raw=panel.update(cx,|p,_,_|p.native_window.unwrap())?;
+    let watch=WorkbenchWatch::start(home)?;
+    press_registered(main,panel,cx,desk,&new_id,raw,true).await?;
+    press_registered(main,panel,cx,desk,&new_id,raw,false).await?;
+    watch.unchanged()?;
+
+    // Restart the real registration host from the very file the editor
+    // committed, while releasing only the disposable app's original HWND.
+    desk.begin_capture()?;
+    let reopened=Desk::start(desk.root.clone(),false);
+    reopened.activate(false);
+    let restored=reopened.hotkeys.lock().unwrap().active_bindings()==[(new_id.clone(),new)];
+    drop(reopened);
+    desk.end_capture()?;
+    ensure!(restored && desk.hotkeys.lock().unwrap().active_bindings()==[(new_id,new)],
+        "fresh host did not register exactly the saved replacement chord");
+    Ok("Rolan hotkey configuration: real editor captures Alt+Space without its native window menu, restores on Escape, saves/rebinds immediately, frees the old chord and retains the current one on genuine RegisterHotKey conflict; a fresh host registers the saved replacement, which toggles the real launcher HWND".into())
 }
 
 async fn idle_toast(panel:Panel,cx:&mut AsyncApp,prefix:&str)->Result<()>{

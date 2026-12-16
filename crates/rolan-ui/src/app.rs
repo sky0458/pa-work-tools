@@ -603,11 +603,35 @@ impl RolanApp {
         self.recall(true, win, cx);
     }
 
-    /// A global shortcut is a request to show and focus, not a tray toggle.
-    /// A pinned, Ctrl-held or still launching window may already be visible
-    /// while another application owns the keyboard.
+    /// The separate search binding still requests focus; it is not the
+    /// configurable show/hide chord owned by the Workbench.
     pub fn summon_from_hotkey(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         self.recall(false, win, cx);
+    }
+
+    pub fn toggle_from_hotkey(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        if !self.jobs.enabled { return; }
+        if self.session.is_visible() && !self.is_peeking() {
+            // This is explicit, so normal pin, Ctrl, busy and layout guards
+            // against automatic hide do not apply. End only the active drag
+            // via the normal hide path; committed layout and pin are kept.
+            if self.services.foreground.current().is_some_and(|focused| Some(focused)!=self.native_window) {
+                self.session.note_launch(); // do not steal focus back from a different foreground window
+            }
+            self.hide_panel();
+            self.dock.require_edge_reentry();
+            cx.notify();
+        } else {
+            self.recall(false, win, cx);
+        }
+    }
+
+    pub(crate) fn choose_launcher_hotkey(&mut self, cx:&mut Context<Self>) {
+        self.jobs.choose_summon=true;
+        self.session.note_launch();
+        self.hide_panel();
+        rolan_platform_windows::wake();
+        cx.notify();
     }
 
     fn recall(&mut self, quick: bool, win: &mut Window, cx: &mut Context<Self>) {
@@ -700,7 +724,7 @@ impl RolanApp {
         restore
     }
 
-    /// 呼出 / 隐藏切换（托盘左键；全局热键总是显式呼出）。
+    /// Legacy toggle for the tray keyboard activation and Quick Launch menu.
     pub fn toggle_panel(&mut self, foreground: Option<u64>) {
         if self.session.is_visible() && !self.is_peeking() {
             self.hide_panel();

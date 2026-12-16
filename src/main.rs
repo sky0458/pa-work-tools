@@ -45,6 +45,7 @@ fn main()->anyhow::Result<()>{
             }
         }));
     }
+    let package_ci=smoke && std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true");
     let _guard=if smoke{WindowsSingleInstance.acquire_for_check()}else{WindowsSingleInstance.acquire()};
     if !_guard.is_primary(){
         anyhow::ensure!(!smoke,"A running instance prevented the isolated package check");
@@ -74,8 +75,16 @@ fn main()->anyhow::Result<()>{
     }
     let (store,_,warnings)=AppStore::load(repository);
     let wake=rolan_platform_windows::listen();
+    if package_ci{
+        // Start the real host from a written, private fixture with precisely
+        // one uncommon chord. Do not reserve the machine's usual shortcuts.
+        let mut prefs=store::Settings::default();
+        prefs.keys.clear();
+        prefs.keys.insert("launcher".into(),qualify_rolan::INITIAL_HOTKEY.into());
+        prefs.save(&root)?;
+    }
     let desk=Arc::new(Desk::start(root,login));
-    if !smoke{desk.activate(false);}
+    if !smoke || package_ci{desk.activate(false);}
     let services=rolan_platform_windows::services(&paths);
     let completed=Arc::new(AtomicBool::new(false));
     let passed=completed.clone();
@@ -219,7 +228,7 @@ fn main()->anyhow::Result<()>{
                 let mut controller=floating::Deck::new(cx).await.expect("native controller");
                 let observed=controller.smoke(cx).expect("physical popup contract");
                 report.push('\n');report.push_str(&observed.join("\n"));
-                let inspect=std::env::var_os("GITHUB_ACTIONS").is_some();
+                let inspect=package_ci;
                 for page in ["settings","remote","wheel","power","workbench-launcher"]{
                     main.update(cx,|h,w,cx|{
                         h.command(page,w,cx);
@@ -234,8 +243,11 @@ fn main()->anyhow::Result<()>{
                 report.push_str(&format!("\ntray_dispatch={tray} shell_icon_ack=true workbench_native_hidden=true"));
                 if inspect {
                     let a=qualify_rolan::check_recall_and_caption(main,panel,cx,&desk,peer).await
-                        .expect("cold Rolan header and one-key recall");
+                        .expect("cold Rolan header and registered show/hide");
                     report.push('\n');report.push_str(&a.join("\n"));
+                    let b=qualify_rolan::check_hotkey_settings(main,panel,cx,&desk,hwnd,peer).await
+                        .expect("live launcher hotkey configuration and capture fences");
+                    report.push_str(&format!("\n{b}"));
                 }
                 let tray_report=qualify_tray::exercise(main,panel,cx,hwnd).await.expect("native notification-area menu contract");
                 report.push_str(&format!("\n{tray_report}"));
@@ -371,7 +383,11 @@ fn main()->anyhow::Result<()>{
                     }
                     for event in p.services.hotkeys.poll_events(){
                         match event.binding {
-                            HotkeyBinding::Summon|HotkeyBinding::Search=>{
+                            HotkeyBinding::Summon=>{
+                                p.toggle_from_hotkey(w,cx);
+                                continue;
+                            }
+                            HotkeyBinding::Search=>{
                                 p.summon_from_hotkey(w,cx);
                                 continue;
                             }
