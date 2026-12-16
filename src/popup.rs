@@ -71,9 +71,17 @@ unsafe extern "system" fn popup_proc(hwnd:HWND,msg:u32,w:usize,l:isize,id:usize,
                         return HTCAPTION as isize;
                     }
                 }
-                // The caption and edges belong to the native modal move/size
-                // loop. Do not reroute them as GPUI tile/toolbar mouse presses.
-                WM_NCLBUTTONDOWN if matches!(w as u32,HTCAPTION|HTLEFT|HTRIGHT|HTTOP|HTTOPLEFT|HTTOPRIGHT|HTBOTTOM|HTBOTTOMLEFT|HTBOTTOMRIGHT)=>{
+                WM_NCLBUTTONDOWN if w==HTCAPTION as usize=>{
+                    // This borderless popup has no system caption style. Start
+                    // the native mouse move explicitly with the original
+                    // screen point, without redirecting a press to GPUI or
+                    // making the user's cursor jump to a keyboard Move anchor.
+                    SendMessageW(hwnd,WM_SYSCOMMAND,(SC_MOVE|HTCAPTION) as usize,l);
+                    return 0;
+                }
+                // Retain native edge sizing instead of forwarding it as a
+                // GPUI tile or button press.
+                WM_NCLBUTTONDOWN if matches!(w as u32,HTLEFT|HTRIGHT|HTTOP|HTTOPLEFT|HTTOPRIGHT|HTBOTTOM|HTBOTTOMLEFT|HTBOTTOMRIGHT)=>{
                     return DefWindowProcW(hwnd,msg,w,l);
                 }
                 _=>{}
@@ -203,8 +211,46 @@ pub fn check_workbench(raw:u64)->Result<String>{
     }
 }
 
-/// Verify real native caption/controls, then drive only this temporary
-/// HWND's system move loop. No global keyboard or pointer injection.
+const CHECK_MOVE:usize=0x5041_434d;
+const CAPTION_COMMAND:usize=1;
+const MOVE_ENTERS:usize=2;
+const MOVE_EXITS:usize=4;
+
+unsafe extern "system" fn check_move_proc(hwnd:HWND,msg:u32,w:usize,l:isize,id:usize,seen:usize)->isize{
+    // SAFETY: attached only to our disposable owned HWND; observe but do
+    // not intercept any part of the native move or clicks.
+    unsafe{
+        let flag=match msg{
+            WM_SYSCOMMAND if w==(SC_MOVE|HTCAPTION) as usize=>CAPTION_COMMAND,
+            WM_ENTERSIZEMOVE=>MOVE_ENTERS,
+            WM_EXITSIZEMOVE=>MOVE_EXITS,
+            _=>0,
+        };
+        if flag!=0{SetWindowSubclass(hwnd,Some(check_move_proc),id,seen|flag);}
+        if msg==WM_NCDESTROY{RemoveWindowSubclass(hwnd,Some(check_move_proc),id);}
+        DefSubclassProc(hwnd,msg,w,l)
+    }
+}
+struct MoveTrace(HWND);
+impl Drop for MoveTrace {
+    fn drop(&mut self){unsafe{RemoveWindowSubclass(self.0,Some(check_move_proc),CHECK_MOVE);}}
+}
+impl MoveTrace {
+    fn install(hwnd:HWND)->Result<Self>{
+        ensure!(unsafe{SetWindowSubclass(hwnd,Some(check_move_proc),CHECK_MOVE,0)}!=0,
+            "cannot observe owned native move messages");
+        Ok(Self(hwnd))
+    }
+    fn flags(&self)->usize{
+        let mut flags=0;
+        unsafe{GetWindowSubclass(self.0,Some(check_move_proc),CHECK_MOVE,&mut flags);}
+        flags
+    }
+}
+
+/// Verify real native caption/controls and the exact command submitted by a
+/// caption press. Hosted CI has no physical left-button state, so verify
+/// movement with USER32's keyboard Move on the same first-visible HWND.
 pub fn check_launcher_caption(raw:u64, blank:(i32,i32), controls:&[(i32,i32)])->Result<String>{
     use windows_sys::Win32::{Graphics::Gdi::ClientToScreen,
         UI::Input::KeyboardAndMouse::{VK_RIGHT,VK_RETURN}};
@@ -227,6 +273,21 @@ pub fn check_launcher_caption(raw:u64, blank:(i32,i32), controls:&[(i32,i32)])->
         let at=screen(blank)?;
         ensure!(SendMessageW(hwnd,WM_NCHITTEST,0,at)==HTCAPTION as isize,
             "launcher header whitespace is not a native caption");
+        let trace=MoveTrace::install(hwnd)?;
+        let release=std::thread::spawn(move||{
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            PostMessageW(raw as HWND,WM_CANCELMODE,0,0);
+        });
+        SendMessageW(hwnd,WM_NCLBUTTONDOWN,HTCAPTION as usize,at);
+        let _=release.join();
+        ensure!(trace.flags()&CAPTION_COMMAND!=0,"header press never reached the real native caption Move command");
+        let mut msg=MSG::default();
+        // If the first modal loop returned without a physical button,
+        // consume only the watchdog message for this disposable HWND.
+        while PeekMessageW(&mut msg,hwnd,WM_CANCELMODE,WM_CANCELMODE,PM_REMOVE)!=0{}
+        drop(trace);
+
+        let trace=MoveTrace::install(hwnd)?;
         let drive=std::thread::spawn(move||{
             let hwnd=raw as HWND;
             std::thread::sleep(std::time::Duration::from_millis(70));
@@ -236,14 +297,16 @@ pub fn check_launcher_caption(raw:u64, blank:(i32,i32), controls:&[(i32,i32)])->
             std::thread::sleep(std::time::Duration::from_millis(100));
             PostMessageW(hwnd,WM_CANCELMODE,0,0);
         });
-        SendMessageW(hwnd,WM_NCLBUTTONDOWN,HTCAPTION as usize,at);
+        SendMessageW(hwnd,WM_SYSCOMMAND,SC_MOVE as usize,0);
         let _=drive.join();
-        ensure!(GetWindowRect(hwnd,&mut after)!=0 && (after.left!=before.left || after.top!=before.top),
-            "native caption press did not move launcher");
+        ensure!((trace.flags()&(MOVE_ENTERS|MOVE_EXITS))==(MOVE_ENTERS|MOVE_EXITS) &&
+            GetWindowRect(hwnd,&mut after)!=0 && (after.left!=before.left || after.top!=before.top),
+            "native keyboard Move did not move the first launcher (trace={:#x}, style={:#x})",
+            trace.flags(),GetWindowLongPtrW(hwnd,GWL_STYLE));
         ensure!((after.right-after.left,after.bottom-after.top)==
             (before.right-before.left,before.bottom-before.top),"moving the caption resized the launcher");
     }
-    Ok(format!("Rolan cold caption: blank header accepts native movement before first hide; delta=({},{}); {} client controls",
+    Ok(format!("Rolan cold caption: blank press sent native caption Move; real first HWND moved via system keyboard Move; delta=({},{}); {} client controls",
         after.left-before.left,after.top-before.top,controls.len()))
 }
 

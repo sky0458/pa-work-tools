@@ -73,7 +73,8 @@ jobs:
         shell: pwsh
         run: ./ci/windows.ps1
       - name: Measure real release-process memory on the same Windows runner
-        if: ${{ !cancelled() && steps.windows-build.outcome == 'success' }}
+        # Do not spend five more minutes on a binary that failed its desktop smoke.
+        if: ${{ success() && steps.windows-build.outcome == 'success' }}
         shell: pwsh
         env:
           PA_MEMORY_ACTIONS_TOKEN: ${{ github.token }}
