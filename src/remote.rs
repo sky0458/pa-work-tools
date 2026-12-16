@@ -498,6 +498,13 @@ impl Vault {
         let (resolved, secret) = self.launch_data(profile, use_vault, expected)?;
         native::launch(root, &resolved, secret)
     }
+
+    pub fn launch_manually(&self, root: &Path, profile: &Profile) -> Result<()> {
+        // Explicit one-time choice, distinct from missing/stale account
+        // fallback. Never read or write a Vault credential on this route.
+        let profile = &self.connections[self.matching(profile)?].profile;
+        native::launch(root, profile, None)
+    }
 }
 
 #[cfg(windows)]
@@ -986,6 +993,39 @@ mod tests {
         v.bind(&saved, None).unwrap();
         v.remove_account(&replacement).unwrap();
         assert!(v.snapshot().bound.is_empty());
+    }
+
+    #[test]
+    fn direct_saved_accounts_need_no_group_and_password_is_rotated_in_place_for_both_connections() {
+        let mut vault = Vault::default();
+        for (name, user) in [("office", "demo-user"), ("test", "alternate")] {
+            vault.save_default_account(name.into(), user.into(), encode_password("fixture-1").unwrap()).unwrap();
+        }
+        let snapshot = vault.snapshot();
+        assert_eq!(snapshot.books.len(), 1);
+        assert!(snapshot.books[0].standard());
+        assert_eq!(snapshot.accounts.len(), 2);
+        let selected = &snapshot.accounts[0];
+        for host in ["one.invalid", "two.invalid"] {
+            let mut p = sample();
+            p.host = host.into();
+            vault.edit_selected(None, p, Some(selected), true).unwrap();
+        }
+        let profiles = vault.snapshot().profiles;
+        assert_eq!(vault.snapshot().references(selected.binding), 2);
+        vault.save_account(&snapshot.books[0], Some(selected), "office".into(), selected.username.clone(),
+            Some(encode_password("fixture-2").unwrap())).unwrap();
+        let after = vault.snapshot();
+        assert_eq!(after.profiles, profiles);
+        assert_eq!(after.accounts[0].binding, selected.binding);
+        for p in &profiles.connections {
+            let (login, protected) = vault.launch_data(p, true, Some(&after.accounts[0])).unwrap();
+            assert_eq!(login.username, "demo-user");
+            assert_eq!(crypto::unprotect(protected.unwrap()).unwrap(), b"fixture-2");
+            assert!(rdp(p, false).unwrap().contains("prompt for credentials:i:1"));
+        }
+        assert!(vault.remove_account(&after.accounts[0]).is_err());
+        assert!(!serde_json::to_string(&vault).unwrap().contains("fixture-2"));
     }
 
     #[test]

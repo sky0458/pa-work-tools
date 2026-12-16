@@ -8,6 +8,7 @@ publish.workspace = true
 description = "Rolan 平台无关核心：数据模型、持久化、拼音搜索、拖拽排序几何"
 
 [dependencies]
+unicode-segmentation = "=1.14.0"
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

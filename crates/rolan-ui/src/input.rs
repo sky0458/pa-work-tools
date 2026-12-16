@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use gpui::{
-    Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window, px,
+    Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window,
 };
 
 use crate::app::RolanApp;
@@ -41,7 +41,7 @@ impl EntityInputHandler for RolanApp {
         let selection = input.byte_range_to_utf16(input.selection());
         Some(UTF16Selection {
             range: selection,
-            reversed: false,
+            reversed: !input.selection().is_empty() && self.search_gesture.cursor(input) == input.selection().start,
         })
     }
 
@@ -68,6 +68,7 @@ impl EntityInputHandler for RolanApp {
     ) {
         let bytes = range_utf16.map(|r| self.session.input().utf16_range_to_bytes(r));
         self.session.input_mut().replace(bytes, text);
+        self.search_gesture.reset();
         self.refresh_search();
         cx.notify();
     }
@@ -84,7 +85,8 @@ impl EntityInputHandler for RolanApp {
         self.session
             .input_mut()
             .replace_and_mark(bytes, new_text, new_selected_range_utf16);
-        // 组字期间也实时刷新结果，这样"输入拼音看候选"和"看搜索结果"是同步的
+        // 组字期间实时刷新结果，但仍由输入法拥有 marked range。
+        self.search_gesture.reset();
         self.refresh_search();
         cx.notify();
     }
@@ -92,51 +94,35 @@ impl EntityInputHandler for RolanApp {
     fn bounds_for_range(
         &mut self,
         range_utf16: Range<usize>,
-        element_bounds: Bounds<Pixels>,
+        _element_bounds: Bounds<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        // 输入法候选窗要贴着插入符。这里用等宽近似估算，够用且不需要测量文本。
         let input = self.session.input();
-        let start = input.byte_to_utf16(input.selection().start).min(range_utf16.start);
-        let advance = f32::from(caret_advance());
-        Some(Bounds {
-            origin: Point {
-                x: element_bounds.origin.x + px(start as f32 * advance),
-                y: element_bounds.origin.y,
-            },
-            size: gpui::size(px(advance.max(1.0)), element_bounds.size.height),
-        })
+        self.search_line.borrow().as_ref()?.bounds_for_range(input, input.utf16_range_to_bytes(range_utf16))
     }
 
     fn character_index_for_point(
         &mut self,
-        _point: Point<Pixels>,
+        point: Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        // 搜索框是单行且不支持鼠标选字，直接返回光标位置
         let input = self.session.input();
-        Some(input.byte_to_utf16(input.cursor()))
+        self.search_line.borrow().as_ref()?.byte_at(input, point).map(|i| input.byte_to_utf16(i))
     }
 }
 
-/// 插入符位置估算用的单字符步进（DIP）。
-///
-/// 13px 字号下等宽近似值；只用于候选窗定位，偏差几像素不影响可用性。
-pub fn caret_advance() -> Pixels {
-    px(7.5)
+impl RolanApp {
+    pub(crate) fn search_pointer_index(&self, position: Point<Pixels>) -> Option<usize> {
+        self.search_line.borrow().as_ref()?.byte_at(self.session.input(), position)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rolan_core::textinput::SearchInput;
-
-    #[test]
-    fn caret_advance_is_positive() {
-        assert!(f32::from(caret_advance()) > 0.0);
-    }
 
     #[test]
     fn utf16_bridge_matches_core_model() {

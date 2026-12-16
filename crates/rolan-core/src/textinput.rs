@@ -9,6 +9,7 @@
 //! UI 层的 `EntityInputHandler` 只做转发。
 
 use std::ops::Range;
+use unicode_segmentation::GraphemeCursor;
 
 /// 单行文本输入模型。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -113,6 +114,28 @@ impl SearchInput {
 
     // ---------------- 编辑 ----------------
 
+    /// Unicode editing boundaries. IME offsets remain UTF-16 code-unit
+    /// based; only user caret stops and discrete deletion use graphemes.
+    pub fn previous_grapheme(&self, at: usize) -> usize {
+        let mut c = GraphemeCursor::new(self.clamp_to_boundary(at), self.text.len(), true);
+        c.prev_boundary(&self.text, 0).ok().flatten().unwrap_or(0)
+    }
+
+    pub fn next_grapheme(&self, at: usize) -> usize {
+        let mut c = GraphemeCursor::new(self.clamp_to_boundary(at), self.text.len(), true);
+        c.next_boundary(&self.text, 0).ok().flatten().unwrap_or(self.text.len())
+    }
+
+    pub fn grapheme_bracket(&self, at: usize) -> (usize, usize) {
+        let start = self.clamp_to_boundary(at);
+        let mut c = GraphemeCursor::new(start, self.text.len(), true);
+        if c.is_boundary(&self.text, 0).unwrap_or(false) {
+            (start, start)
+        } else {
+            (self.previous_grapheme(start), self.next_grapheme(start))
+        }
+    }
+
     /// 取一段文本（字节区间）。
     pub fn slice(&self, range: Range<usize>) -> &str {
         let range = self.sanitize(range);
@@ -204,12 +227,9 @@ impl SearchInput {
         if cursor == 0 {
             return false;
         }
-        let previous = self.text[..cursor]
-            .char_indices()
-            .next_back()
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-        self.replace(Some(previous..cursor), "");
+        let (left, right) = self.grapheme_bracket(cursor);
+        let erase = if left == right { self.previous_grapheme(cursor)..cursor } else { left..right };
+        self.replace(Some(erase), "");
         true
     }
 
@@ -223,12 +243,9 @@ impl SearchInput {
         if cursor >= self.text.len() {
             return false;
         }
-        let next = self.text[cursor..]
-            .char_indices()
-            .nth(1)
-            .map(|(i, _)| cursor + i)
-            .unwrap_or(self.text.len());
-        self.replace(Some(cursor..next), "");
+        let (left, right) = self.grapheme_bracket(cursor);
+        let erase = if left == right { cursor..self.next_grapheme(cursor) } else { left..right };
+        self.replace(Some(erase), "");
         true
     }
 
@@ -242,22 +259,14 @@ impl SearchInput {
     /// 光标左移一个字符。
     pub fn move_left(&mut self) {
         let cursor = self.selection.start;
-        let previous = self.text[..cursor]
-            .char_indices()
-            .next_back()
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+        let previous = if self.selection.is_empty() { self.previous_grapheme(cursor) } else { cursor };
         self.selection = previous..previous;
     }
 
     /// 光标右移一个字符。
     pub fn move_right(&mut self) {
         let cursor = self.selection.end;
-        let next = self.text[cursor..]
-            .char_indices()
-            .nth(1)
-            .map(|(i, _)| cursor + i)
-            .unwrap_or(self.text.len());
+        let next = if self.selection.is_empty() { self.next_grapheme(cursor) } else { cursor };
         self.selection = next..next;
     }
 
@@ -279,6 +288,23 @@ impl SearchInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grapheme_navigation_and_deletion_leave_combining_and_emoji_intact() {
+        let middle = "á🧑‍💻";
+        let split = "á".len();
+        let mut i = SearchInput::new(format!("x{middle}中"));
+        assert_eq!(i.grapheme_bracket(2), (1, 1 + split));
+        i.move_left();
+        assert_eq!(i.cursor(), 1 + middle.len());
+        assert!(i.backspace());
+        assert_eq!(i.text(), "xá中");
+        i.move_left();
+        assert_eq!(i.cursor(), 1);
+        assert!(i.delete_forward());
+        assert_eq!(i.text(), "x中");
+        assert_eq!(i.byte_to_utf16(i.cursor()), 1);
+    }
 
     #[test]
     fn new_places_cursor_at_end() {

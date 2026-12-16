@@ -14,6 +14,10 @@ $baseSha = '04ec1c02657648a793a574532d31d6ff12513c4f46da2138da46b7aa6f08fa8f'
 $baseZipSha = 'e4761c9cb0d05517e7f69bd90aebc92bea473e4099546212d11a306d989271bc'
 $baseExpires = [DateTimeOffset]::Parse('2026-12-30T03:09:36Z')
 $baseArtifact = '16957841896'
+$siteSha = 'c834bbdeb08238a562114da96a3db24a942f58874df425003d56089c32e1f0ae'
+$siteZip = '1023cb311044cbcb663946d6a8ebc7813dbbc6cbd0380ea236a01ed15e44a524'
+$siteExpires = [DateTimeOffset]::Parse('2026-12-30T04:50:10Z')
+$siteArtifact = '16964400825'
 $root = (New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ("pa-pointer-" + [Guid]::NewGuid().ToString('N')))).FullName
 
 Add-Type -TypeDefinition @'
@@ -106,6 +110,8 @@ public static class PaColdPointer {
         uint exStyle, string cls, string name, uint style, int x, int y, int w, int h,
         IntPtr parent, IntPtr menu, IntPtr instance, IntPtr data);
     [DllImport("user32.dll")] private static extern bool DestroyWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetMessage(out Msg msg, IntPtr hwnd, uint min, uint max);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     private static extern IntPtr DefWindowProc(IntPtr hwnd, uint msg, UIntPtr w, IntPtr l);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
@@ -172,13 +178,89 @@ public static class PaColdPointer {
         if(!PostMessage(hwnd,msg,UIntPtr.Zero,IntPtr.Zero))
             throw new InvalidOperationException("cannot post to isolated GUI");
     }
-    public static Point Start(IntPtr hwnd, bool client) {
+    public static Point Start(IntPtr hwnd, string areaName, bool custom) {
         Point o=new Point(0,0);
         Rect area, frame=Frame(hwnd);
         if (!GetClientRect(hwnd,out area) || !ClientToScreen(hwnd,ref o) || GetDpiForWindow(hwnd)==0)
             throw new InvalidOperationException("client geometry is missing");
-        if(client) return new Point(o.X+area.Width*58/100,o.Y+32*(int)GetDpiForWindow(hwnd)/96);
+        int dpi=(int)GetDpiForWindow(hwnd);
+        switch (areaName) {
+            case "page-header": return new Point(o.X+area.Width*58/100,o.Y+(custom?72:32)*dpi/96);
+            case "body": return new Point(o.X+area.Width*64/100,o.Y+area.Height*72/100);
+            case "menu": return new Point(o.X+20*dpi/96,o.Y+24*dpi/96);
+            case "minimize": return new Point(o.X+area.Width-108*dpi/96,o.Y+24*dpi/96);
+            case "maximize": return new Point(o.X+area.Width-64*dpi/96,o.Y+24*dpi/96);
+        }
+        if (custom) return new Point(o.X+area.Width/2,o.Y+24*dpi/96);
         return new Point(frame.Left+frame.Width/2,frame.Top+(o.Y-frame.Top)*2/3);
+    }
+
+    public sealed class Peer : IDisposable {
+        public IntPtr Hwnd;
+        private readonly Thread worker;
+        private readonly ManualResetEventSlim ready=new ManualResetEventSlim();
+        public Peer(Rect avoid) {
+            int l=GetSystemMetrics(76), t=GetSystemMetrics(77), r=l+GetSystemMetrics(78), b=t+GetSystemMetrics(79);
+            var spots=new [] {
+                new Point(avoid.Left+34,avoid.Bottom+8),
+                new Point(avoid.Right+2,avoid.Top+34),
+                new Point(avoid.Left-28,avoid.Top+34),
+                new Point(avoid.Left+34,avoid.Top-12)
+            };
+            Point chosen=new Point();
+            bool found=false;
+            foreach (var s in spots) {
+                if(s.X>=l && s.X+24<r && s.Y>=t && s.Y+10<b &&
+                    (s.X>=avoid.Right || s.X+24<=avoid.Left || s.Y>=avoid.Bottom || s.Y+10<=avoid.Top)) {
+                    chosen=s; found=true; break;
+                }
+            }
+            if(!found) throw new InvalidOperationException("no non-overlapping space for the foreground fixture");
+            var at=chosen;
+            worker=new Thread(delegate() { Run(at); });
+            worker.IsBackground=true; worker.Start();
+            if(!ready.Wait(1600) || Hwnd==IntPtr.Zero) {
+                Dispose(); throw new InvalidOperationException("foreground fixture could not create its own HWND");
+            }
+            var saved=Cursor();
+            var target=new Point(chosen.X+10,chosen.Y+4);
+            bool down=false;
+            try {
+                if(WindowFromPoint(target)!=Hwnd) throw new InvalidOperationException("foreground fixture point obstructed");
+                Move(target);
+                Thread.Sleep(30);
+                if(WindowFromPoint(Cursor())!=Hwnd || Held()) throw new InvalidOperationException("unsafe peer input state");
+                down=true; Button(true); Thread.Sleep(60); Button(false); down=false;
+                var clock=Stopwatch.StartNew();
+                while (GetForegroundWindow()!=Hwnd && clock.ElapsedMilliseconds<650) Thread.Sleep(12);
+                if(GetForegroundWindow()!=Hwnd) throw new InvalidOperationException("paired window did not acquire foreground");
+            } catch {
+                Dispose(); throw;
+            } finally {
+                if(down) Button(false);
+                Move(saved);
+            }
+        }
+        private void Run(Point at) {
+            SetThreadDpiAwarenessContext(new IntPtr(-4));
+            var instance=GetModuleHandle(null);
+            string name="PaPairedForeground-"+Guid.NewGuid().ToString("N");
+            var cls=new WndClass { Name=name, Instance=instance, Proc=ProbeProc };
+            if(RegisterClass(ref cls)==0) { ready.Set(); return; }
+            try {
+                Hwnd=CreateWindowEx(0x00000088,name,"",0x90000000,at.X,at.Y,24,10,
+                    IntPtr.Zero,IntPtr.Zero,instance,IntPtr.Zero);
+                ready.Set();
+                Msg msg;
+                while(Hwnd!=IntPtr.Zero && IsWindow(Hwnd) && GetMessage(out msg,Hwnd,0,0)>0)
+                    DispatchMessage(ref msg);
+                if(Hwnd!=IntPtr.Zero && IsWindow(Hwnd)) DestroyWindow(Hwnd);
+            } finally { UnregisterClass(name,instance); }
+        }
+        public void Dispose() {
+            if(Hwnd!=IntPtr.Zero) PostMessage(Hwnd,0x0010,UIntPtr.Zero,IntPtr.Zero);
+            if(worker!=null) worker.Join(1200);
+        }
     }
     public static int Hint(uint pid, IntPtr hwnd, Point p) {
         return unchecked((int)Request(pid,hwnd,0x0084, // WM_NCHITTEST
@@ -189,6 +271,18 @@ public static class PaColdPointer {
         Point p;
         if(!GetCursorPos(out p)) throw new InvalidOperationException("cursor position unavailable");
         return p;
+    }
+    public static void Click(uint pid, IntPtr hwnd, string area, int expected) {
+        OwnerThread(pid,hwnd);
+        Point p=Start(hwnd,area,true);
+        if(WindowFromPoint(p)!=hwnd || Held() || Hint(pid,hwnd,p)!=expected)
+            throw new InvalidOperationException("unsafe caption control position or active button");
+        Move(p);
+        Thread.Sleep(22);
+        if(WindowFromPoint(Cursor())!=hwnd) throw new InvalidOperationException("caption input point missed owned window");
+        bool held=false;
+        try { held=true; Button(true); Thread.Sleep(40); Button(false); held=false; }
+        finally { if(held) Button(false); }
     }
     private static void MouseInput(Mouse move) {
         int length=Marshal.SizeOf<Input>();
@@ -268,7 +362,7 @@ function Read-PackageExe([string]$Directory) {
     }
     return $exe
 }
-function Read-Baseline {
+function Read-Baseline([string]$baseSha,[string]$baseZipSha,[DateTimeOffset]$baseExpires,[string]$baseArtifact) {
     if ([DateTimeOffset]::UtcNow -ge $baseExpires) {
         Note "BASELINE NOT-TESTED: pinned artifact expired; revision=$baseSha"
         return
@@ -280,12 +374,12 @@ function Read-Baseline {
     if ($meta.expired -or $meta.workflow_run.head_sha -cne $baseSha -or $meta.digest -cne "sha256:$baseZipSha") {
         throw 'Pinned #33 artifact metadata failed verification.'
     }
-    $zip = Join-Path $root 'baseline.zip'
+    $zip = Join-Path $root "$baseArtifact.zip"
     Invoke-WebRequest -Uri "$url/zip" -Headers $headers -OutFile $zip -TimeoutSec 45
     if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $baseZipSha) {
         throw 'Pinned #33 ZIP bytes failed verification.'
     }
-    $dest = Join-Path $root 'baseline'
+    $dest = Join-Path $root $baseArtifact
     Expand-Archive -LiteralPath $zip -DestinationPath $dest
     return (Read-PackageExe $dest)
 }
@@ -325,10 +419,11 @@ function New-Fixture([string]$Name) {
     return @{folder=$folder;local=$local;roam=$roam;profile=$profile}
 }
 
-function Invoke-Drag([uint32]$PidUnderTest,[IntPtr]$Hwnd,[bool]$PageHeader,[string]$Case) {
+function Invoke-Gesture([uint32]$PidUnderTest,[IntPtr]$Hwnd,[string]$Area,[bool]$Custom,[string]$Case,[IntPtr]$Peer) {
     [PaColdPointer]::Desktop()
     $ownerThread = [PaColdPointer]::OwnerThread($PidUnderTest,$Hwnd)
-    $p = [PaColdPointer]::Start($Hwnd,$PageHeader)
+    $p = [PaColdPointer]::Start($Hwnd,$Area,$Custom)
+    $drag = $Area -ne 'body'
     $before = [PaColdPointer]::Frame($Hwnd)
     $initial = [PaColdPointer]::Queue($ownerThread)
     if (![PaColdPointer]::IsWindowEnabled($Hwnd) -or [PaColdPointer]::IsIconic($Hwnd) -or
@@ -353,7 +448,9 @@ function Invoke-Drag([uint32]$PidUnderTest,[IntPtr]$Hwnd,[bool]$PageHeader,[stri
             [PaColdPointer]::WindowFromPoint($at) -ne $Hwnd) { throw 'Injected cursor did not reach the verified Workbench point.' }
         $hint = [PaColdPointer]::Hint($PidUnderTest,$Hwnd,$at)
         if ($hint -notin 1,2) { throw "Unsafe test area hit code: $hint" }  # only passive client or caption
-        $activeBefore = [PaColdPointer]::GetForegroundWindow() -eq $Hwnd
+        $beforeFg = [PaColdPointer]::GetForegroundWindow()
+        $activeBefore = $beforeFg -eq $Hwnd
+        if ($Peer -ne [IntPtr]::Zero -and $beforeFg -ne $Peer) { throw 'Required foreground peer lost activation before press' }
         Note "$Case down-destination hit=$hint dpi=$([PaColdPointer]::GetDpiForWindow($Hwnd)) foreground-before=$activeBefore flags-before=$($initial.Flags) capture-before=$($initial.Capture -eq $Hwnd) rect-before=$before"
         $down = $true
         [PaColdPointer]::Button($true)
@@ -361,7 +458,8 @@ function Invoke-Drag([uint32]$PidUnderTest,[IntPtr]$Hwnd,[bool]$PageHeader,[stri
         # Do not wait for a move loop here: the OS may require crossing drag threshold.
         Start-Sleep -Milliseconds 65
         $held = [PaColdPointer]::Held()
-        for ($step=1; $step -le 8; $step++) {
+        $activeDown = [PaColdPointer]::GetForegroundWindow() -eq $Hwnd
+        for ($step=1; $drag -and $step -le 8; $step++) {
             $end = [PaColdPointer+Point]::new($p.X+$step*8,$p.Y+$step*3)
             [PaColdPointer]::Move($end)
             Start-Sleep -Milliseconds 22
@@ -384,9 +482,13 @@ function Invoke-Drag([uint32]$PidUnderTest,[IntPtr]$Hwnd,[bool]$PageHeader,[stri
         $dx = $after.Left-$before.Left
         $dy = $after.Top-$before.Top
         $released = ![PaColdPointer]::Held() -and $last.MoveSize -eq [IntPtr]::Zero -and $last.Capture -eq [IntPtr]::Zero
-        $pass = $hint -eq 2 -and $held -and $inMove -and $released -and $dx -ge 24 -and $dy -ge 8 -and
+        $activeAfter = [PaColdPointer]::GetForegroundWindow() -eq $Hwnd
+        $focusAfter = $last.Focus -eq $Hwnd
+        $pass = $activeAfter -and ($last.Active -eq $Hwnd) -and $focusAfter -and $held -and $released -and
             $after.Width -eq $before.Width -and $after.Height -eq $before.Height
-        Note "$Case same-HWND move=$inMove capture=$captured flags-during=$flagsDuring flags-after=$($last.Flags) button-held=$held released=$released during=$during after=$after delta=($dx,$dy) result=$pass"
+        if ($drag) { $pass = $pass -and $hint -eq 2 -and $inMove -and $dx -ge 24 -and $dy -ge 8 }
+        else { $pass = $pass -and $hint -eq 1 -and !$inMove -and $dx -eq 0 -and $dy -eq 0 }
+        Note "$Case same-HWND move=$inMove capture=$captured flags-during=$flagsDuring flags-after=$($last.Flags) button-held=$held released=$released delta=($dx,$dy) foreground-down=$activeDown foreground-after=$activeAfter active-after=$($last.Active -eq $Hwnd) focus-after=$focusAfter result=$pass"
         return $pass
     } finally {
         try {
@@ -401,6 +503,49 @@ function Invoke-Drag([uint32]$PidUnderTest,[IntPtr]$Hwnd,[bool]$PageHeader,[stri
         }
     }
 }
+function Confirm-Condition([scriptblock]$Ready,[string]$Failure) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if (& $Ready) { return }
+        Start-Sleep -Milliseconds 16
+    } while ($clock.ElapsedMilliseconds -lt 1200)
+    throw $Failure
+}
+function Test-CaptionControls([uint32]$Id,[IntPtr]$Hwnd,[IntPtr]$Tray) {
+    $saved=[PaColdPointer]::Cursor()
+    $owner=[PaColdPointer]::OwnerThread($Id,$Hwnd)
+    $wake=[PaColdPointer]::RegisterWindowMessage('PaWorkTools.Gpui.Wake')
+    try {
+        $clickTime = [int][PaColdPointer]::GetDoubleClickTime()
+        if ($clickTime -gt 5000 -or $clickTime -lt 110) { throw 'Unexpected double-click configuration' }
+        # Avoid making a third press with the earlier restored drag.
+        Start-Sleep -Milliseconds ($clickTime+25)
+        [PaColdPointer]::Click($Id,$Hwnd,'top-caption',2)
+        [PaColdPointer]::Click($Id,$Hwnd,'top-caption',2)
+        Confirm-Condition { [PaColdPointer]::IsZoomed($Hwnd) } 'Native double-click did not maximize the custom title'
+        [PaColdPointer]::Click($Id,$Hwnd,'maximize',1)
+        Confirm-Condition { ![PaColdPointer]::IsZoomed($Hwnd) } 'GPUI maximize button did not restore'
+        Start-Sleep -Milliseconds ($clickTime+25)
+        [PaColdPointer]::Click($Id,$Hwnd,'maximize',1)
+        Confirm-Condition { [PaColdPointer]::IsZoomed($Hwnd) } 'GPUI maximize button failed'
+        Start-Sleep -Milliseconds ($clickTime+25)
+        [PaColdPointer]::Click($Id,$Hwnd,'maximize',1)
+        Confirm-Condition { ![PaColdPointer]::IsZoomed($Hwnd) } 'GPUI restore button failed'
+        [PaColdPointer]::Click($Id,$Hwnd,'menu',1)
+        Confirm-Condition { ([PaColdPointer]::Queue($owner).Flags -band 4) -ne 0 } 'Window menu did not enter USER32 menu mode'
+        [PaColdPointer]::Post($Id,$Hwnd,0x001F)
+        Confirm-Condition { ([PaColdPointer]::Queue($owner).Flags -band 4) -eq 0 } 'System menu did not dismiss'
+        [PaColdPointer]::Click($Id,$Hwnd,'minimize',1)
+        Confirm-Condition { [PaColdPointer]::IsIconic($Hwnd) } 'Custom minimize button failed'
+        [PaColdPointer]::Post($Id,$Tray,$wake)
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($Hwnd) -and ![PaColdPointer]::IsIconic($Hwnd) } 'Tray did not restore minimized Workbench'
+        Note 'CUSTOM CHROME PASS: real double-click and GPUI maximize/restore, USER32 system menu, minimize/tray restore'
+    } finally {
+        if ([PaColdPointer]::Held()) { [PaColdPointer]::Button($false) }
+        [PaColdPointer]::Move($saved)
+    }
+}
+
 function Export-CandidateTrace([uint32]$PidUnderTest,[IntPtr]$Hwnd,[string]$Profile,[string]$Case,
                                [bool]$NativePassed,[int]$MinimumGestures) {
     if ([PaColdPointer]::Request($PidUnderTest,$Hwnd,0x83d0,[IntPtr]::Zero).ToUInt64() -ne 1) {
@@ -427,9 +572,10 @@ function Export-CandidateTrace([uint32]$PidUnderTest,[IntPtr]$Hwnd,[string]$Prof
     $c = $gesture.IndexOf('event=exit-size-move')
     return ($origin -and $a -ge 0 -and $b -gt $a -and $c -gt $b)
 }
-function Invoke-Case([string]$Exe,[string]$Variant,[bool]$PageHeader) {
-    $area = if ($PageHeader) {'page-header'} else {'system-caption'}
-    $case = "$Variant-$area"
+function Invoke-Case([string]$Exe,[string]$Variant,[string]$Area,[bool]$Background=$false) {
+    $custom = $Variant -eq 'candidate'
+    $case = "$Variant-$Area" + $(if ($Background) {'-inactive'})
+    $peer = $null
     $scratch = New-Fixture $case
     $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
     $psi.UseShellExecute = $false
@@ -448,18 +594,30 @@ function Invoke-Case([string]$Exe,[string]$Variant,[bool]$PageHeader) {
         }
         $id = [uint32]$child.Id
         $hwnd = Wait-Owned $child 'PA Work Tools' $false $true
-        # No foreground priming, focus calls, keyboard commands, or hiding before this.
+        # No interaction with the tested Workbench until the first gesture.
+        # The inactive arm intentionally gives input to a separate, non-overlaying
+        # fixture *after* the initial reveal, without calling a focus API on PA.
+        if ($Background) { $peer = [PaColdPointer+Peer]::new([PaColdPointer]::Frame($hwnd)) }
+        $peerWindow = if ($peer) {$peer.Hwnd} else {[IntPtr]::Zero}
         try {
-            $first = Invoke-Drag $id $hwnd $PageHeader "$case-cold"
+            $first = Invoke-Gesture $id $hwnd $Area $custom "$case-cold" $peerWindow
         } catch {
             Note "$case-cold FAIL: $($_.Exception.Message)"
         } finally {
-            if ($Variant -eq 'candidate') {
-                $tracePassed = Export-CandidateTrace $id $hwnd $scratch.profile "$area-cold" $first 1
-                $first = $first -and $tracePassed
+            if ($custom -or $Variant -eq 'site35') {
+                if ($Area -ne 'body') {
+                    $tracePassed = Export-CandidateTrace $id $hwnd $scratch.profile "$case-cold" $first 1
+                } else {
+                    $null = Export-CandidateTrace $id $hwnd $scratch.profile "$case-cold" $false 0
+                    $text = Get-Content -LiteralPath (Join-Path $repo "workbench-input-$case-cold.txt") -Raw
+                    $tracePassed = $text.Contains('event=client-left-down hit=1') -and !$text.Contains('event=enter-size-move')
+                }
+                if ($custom) { $first = $first -and $tracePassed }
                 Note "$case-cold trace-confirmed=$tracePassed"
             }
+            if ($peer) { $peer.Dispose(); $peer=$null }
         }
+        if ($Background) { return $first }
 
         $tray = Wait-Owned $child 'RolanTrayWindow' $true $false
         [PaColdPointer]::Post($id,$hwnd,0x0010) # normal Workbench WM_CLOSE / hide to tray
@@ -480,21 +638,25 @@ function Invoke-Case([string]$Exe,[string]$Variant,[bool]$PageHeader) {
         [PaColdPointer]::Post($id,$tray,$wake) # real tray dispatch, never broadcast to other windows
         if ((Wait-Owned $child 'PA Work Tools' $false $true) -ne $hwnd) { throw 'Tray wake did not reveal the same HWND.' }
         try {
-            $again = Invoke-Drag $id $hwnd $PageHeader "$case-reopen"
+            $again = Invoke-Gesture $id $hwnd $Area $custom "$case-reopen" ([IntPtr]::Zero)
         } catch {
             Note "$case-reopen FAIL: $($_.Exception.Message)"
         } finally {
             if ($Variant -eq 'candidate') {
-                $tracePassed = Export-CandidateTrace $id $hwnd $scratch.profile "$area-reopen" $again 2
+                $tracePassed = Export-CandidateTrace $id $hwnd $scratch.profile "$case-reopen" $again 2
                 $again = $again -and $tracePassed
                 Note "$case-reopen trace-confirmed=$tracePassed"
             }
+        }
+        if ($custom -and $Area -eq 'top-caption') {
+            Test-CaptionControls $id $hwnd $tray
         }
         $finished = $true
     } catch {
         Note "$case FAIL: $($_.Exception.Message)"
     } finally {
         try {
+            if ($peer) { $peer.Dispose() }
             if (!$child.HasExited) {
                 $child.Kill()
                 if (!$child.WaitForExit(3000)) { throw 'Known test child did not exit' }
@@ -517,18 +679,30 @@ try {
         Note "NOT-TESTED: no verified interactive pointer pathway on this disposable runner ($($_.Exception.Message))."
         return
     }
-    $baseline = Read-Baseline
+    $baseline = Read-Baseline $baseSha $baseZipSha $baseExpires $baseArtifact
     if ($baseline) {
         Note "BASELINE #33: verified archive and exe; revision=$baseSha"
-        $null = Invoke-Case $baseline 'baseline' $false
-        $null = Invoke-Case $baseline 'baseline' $true
+        $null = Invoke-Case $baseline 'baseline' 'top-caption'
+        $null = Invoke-Case $baseline 'baseline' 'page-header'
     }
-    $system = Invoke-Case $candidate 'candidate' $false
-    $page = Invoke-Case $candidate 'candidate' $true
-    if (!$system -or !$page) {
+    $site = Read-Baseline $siteSha $siteZip $siteExpires $siteArtifact
+    if ($site) {
+        Note "SITE BASELINE #35: verified archive and exe; revision=$siteSha"
+        foreach ($area in @('top-caption','page-header','body')) {
+            $null = Invoke-Case $site 'site35' $area $true
+        }
+    }
+    $system = Invoke-Case $candidate 'candidate' 'top-caption'
+    $page = Invoke-Case $candidate 'candidate' 'page-header'
+    $inactive = $true
+    foreach ($area in @('top-caption','page-header','body')) {
+        $passed = Invoke-Case $candidate 'candidate' $area $true
+        if (!$passed) { $inactive = $false }
+    }
+    if (!$system -or !$page -or !$inactive) {
         throw 'Real-pointer Workbench qualification failed on verified interactive desktop; inspect workbench-input-* evidence.'
     }
-    Note 'PASS: candidate moved on both first press routes and after a real tray reopen; hardware and Windows 10 1809 remain separate.'
+    Note 'PASS: custom frame moved on both mouse routes and after tray reopen; tested initial inactive drag and inactive client activation separately.'
 } finally {
     if ($dpi -ne [IntPtr]::Zero) { [void][PaColdPointer]::SetThreadDpiAwarenessContext($dpi) }
     $lines | Set-Content -LiteralPath $summary -Encoding utf8NoBOM

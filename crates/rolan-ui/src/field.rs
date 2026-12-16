@@ -1,81 +1,152 @@
-//! Windows IME text field built on the same UTF-16 model as launcher search.
+//! Single-line inputs used by the Workbench and Rolan editor forms.
 use std::ops::Range;
 
 use gpui::{
-    Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window, px,
+    canvas, div, prelude::*, px, rgb, Bounds, ClipboardItem, Context, DispatchPhase,
+    ElementInputHandler, EntityInputHandler, FocusHandle, KeyDownEvent, MouseButton,
+    MouseMoveEvent, Pixels, Point, UTF16Selection, Window,
 };
-
-use gpui::{prelude::*,canvas,div,ElementInputHandler,MouseButton,ClipboardItem,KeyDownEvent,FocusHandle,rgb};
 use rolan_core::textinput::SearchInput;
-pub struct Field {pub input:SearchInput,focus:FocusHandle,mark:Option<usize>,label:String}
+
+use crate::textline::{Line, LineSlot, SelectionDrag};
+
+pub struct Field {
+    pub input: SearchInput,
+    focus: FocusHandle,
+    gesture: SelectionDrag,
+    line: LineSlot,
+    label: String,
+}
+
 impl Field {
-    pub fn new(label:impl Into<String>,text:impl Into<String>,cx:&mut Context<Self>)->Self{
-        Self{label:label.into(),input:SearchInput::new(text),focus:cx.focus_handle(),mark:None}
+    pub fn new(label: impl Into<String>, text: impl Into<String>, cx: &mut Context<Self>) -> Self {
+        Self {
+            label: label.into(),
+            input: SearchInput::new(text),
+            focus: cx.focus_handle(),
+            gesture: SelectionDrag::default(),
+            line: LineSlot::default(),
+        }
     }
-    pub fn text(&self)->String{self.input.text().to_string()}
-    pub fn focused(&self,win:&Window)->bool{self.focus.is_focused(win)}
-    pub fn focus(&self,win:&mut Window,cx:&mut gpui::App){win.focus(&self.focus,cx);}
-    fn key(&mut self,e:&KeyDownEvent,_:&mut Window,cx:&mut Context<Self>){
-        let k=e.keystroke.key.as_str();
-        let ctrl=e.keystroke.modifiers.control;
-        if self.input.is_composing(){return;}
-        match (ctrl,k){
-            (true,"a")=>self.input.select_all(),
-            (true,"c"|"x")=>{
-                if !self.input.selection().is_empty(){
+    pub fn text(&self) -> String { self.input.text().to_owned() }
+    pub fn focused(&self, win: &Window) -> bool { self.focus.is_focused(win) }
+    pub fn focus(&self, win: &mut Window, cx: &mut gpui::App) { win.focus(&self.focus, cx); }
+
+    fn key(&mut self, e: &KeyDownEvent, _win: &mut Window, cx: &mut Context<Self>) {
+        let key = e.keystroke.key.as_str();
+        let ctrl = e.keystroke.modifiers.control;
+        if self.input.is_composing() { return; }
+        match (ctrl, key) {
+            (true, "a") => self.input.select_all(),
+            (true, "c" | "x") => {
+                if !self.input.selection().is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(self.input.slice(self.input.selection()).to_owned()));
-                    if k=="x" {self.input.replace(None,"");}
+                    if key == "x" { self.input.replace(None, ""); }
                 }
             }
-            (true,"v")=>if let Some(text)=cx.read_from_clipboard().and_then(|i|i.text()) {
-                self.input.replace(None,&text.replace(['\n','\r']," "));
+            (true, "v") => if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+                self.input.replace(None, &text.replace(['\n', '\r'], " "));
             },
-            (false,"backspace")=>{self.input.backspace();}
-            (false,"delete")=>{self.input.delete_forward();}
-            (false,"left"|"right"|"home"|"end")=>{
-                let range=self.input.selection();
-                let anchor=self.mark.unwrap_or(range.end);
-                let cursor=if self.mark==Some(range.end){range.start}else{range.end};
-                let text=self.input.text();
-                let next=match k {
-                    "home"=>0,"end"=>text.len(),
-                    "left"=>text[..cursor].char_indices().last().map(|x|x.0).unwrap_or(0),
-                    _=>text[cursor..].char_indices().nth(1).map(|x|cursor+x.0).unwrap_or(text.len())
+            (false, "backspace") => { self.input.backspace(); }
+            (false, "delete") => { self.input.delete_forward(); }
+            (false, "left" | "right" | "home" | "end") => {
+                let extend = e.keystroke.modifiers.shift;
+                let cursor = self.gesture.cursor(&self.input);
+                let range = self.input.selection();
+                let next = match key {
+                    "home" => 0,
+                    "end" => self.input.text().len(),
+                    "left" if !extend && !range.is_empty() => range.start,
+                    "right" if !extend && !range.is_empty() => range.end,
+                    "left" => self.input.previous_grapheme(cursor),
+                    _ => self.input.next_grapheme(cursor),
                 };
-                self.mark=e.keystroke.modifiers.shift.then_some(anchor);
-                let a=self.mark.unwrap_or(next);
-                self.input.set_selection(a.min(next)..a.max(next));
-                cx.stop_propagation();cx.notify();return;
+                self.gesture.release();
+                self.gesture.move_to(&mut self.input, next, extend);
+                cx.stop_propagation();
+                cx.notify();
+                return;
             }
-            _=>return,
+            _ => return,
         }
-        self.mark=None;cx.stop_propagation();cx.notify();
+        self.gesture.reset();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(crate) fn pointer_index(&self, point: Point<Pixels>) -> Option<usize> {
+        self.line.borrow().as_ref()?.byte_at(&self.input, point)
+    }
+
+    // Qualification uses the actual painted line, never hard-coded character widths.
+    #[doc(hidden)]
+    pub fn qualification_point(&self, byte: usize) -> Option<Point<Pixels>> {
+        let line = self.line.borrow();
+        let bounds = line.as_ref()?.bounds_for_range(&self.input, byte..byte)?;
+        Some(gpui::point(bounds.origin.x, bounds.origin.y + bounds.size.height / 2.))
     }
 }
 impl Render for Field {
-    fn render(&mut self,win:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
-        let focus=self.focus.clone();
-        let entity=cx.entity();
-        let active=self.focus.is_focused(win);
-        let s=self.input.selection();
-        let text=self.input.text();
-        let (before,selected,after)=(&text[..s.start],&text[s.clone()],&text[s.end..]);
-        div().id("field").track_focus(&self.focus).relative().w_full().h(px(36.)).flex_none().flex().items_center()
-        .rounded(px(7.)).px_3().overflow_hidden().bg(rgb(0xf0f4f9)).text_color(rgb(0x14263c)).text_sm()
-        .border_1().border_color(rgb(if active{0x236ad6}else{0xdfe6ef}))
-        .cursor(gpui::CursorStyle::IBeam)
-        .on_mouse_down(MouseButton::Left,cx.listener(|this,evt:&gpui::MouseDownEvent,win,cx|{
-            this.focus(win,cx);
-            if evt.click_count>1{this.input.select_all();}else{this.input.move_to_end();}
-            cx.notify();
-        }))
-        .on_key_down(cx.listener(Self::key))
-        .when(!active&&text.is_empty(),|d|d.child(div().text_color(rgb(0x63768e)).child(self.label.clone())))
-        .child(before.to_owned())
-        .when(!s.is_empty(),|d|d.child(div().bg(rgb(0xbcdcff)).child(selected.to_owned())))
-        .when(active,|d|d.child(div().w(px(1.5)).h(px(16.)).bg(rgb(0x065bd4))))
-        .child(after.to_owned())
-        .child(canvas(|_,_,_|{},move |bounds,_,win,cx|win.handle_input(&focus,ElementInputHandler::new(bounds,entity.clone()),cx)).absolute().size_full())
+    fn render(&mut self, win: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.focused(win);
+        if !active { self.gesture.release(); }
+        let focus = self.focus.clone();
+        let entity = cx.entity();
+        let model = entity.clone();
+        let previous = self.line.clone();
+        let rendered = previous.clone();
+        div().id("field").track_focus(&self.focus).relative().w_full().h(px(36.)).flex_none()
+            .flex().items_center().rounded(px(7.)).px_3().overflow_hidden()
+            .bg(rgb(0xf0f4f9)).text_color(rgb(0x14263c)).text_sm()
+            .border_1().border_color(rgb(if active { 0x236ad6 } else { 0xdfe6ef }))
+            .cursor(gpui::CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, evt: &gpui::MouseDownEvent, win, cx| {
+                this.focus(win, cx);
+                if !this.input.is_composing() {
+                    if let Some(index) = this.pointer_index(evt.position) {
+                        this.gesture.press(&mut this.input, index, evt.modifiers.shift, evt.click_count);
+                    }
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.gesture.release()))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.gesture.release()))
+            .on_key_down(cx.listener(Self::key))
+            .child(
+                canvas(
+                    move |bounds, win, cx| {
+                        let f = model.read(cx);
+                        Line::shape(bounds, &f.input, &f.label, rgb(0x63768e).into(),
+                            f.gesture.cursor(&f.input), &previous, px(20.), win)
+                    },
+                    move |bounds, line, win, cx| {
+                        let f = entity.read(cx);
+                        let selected = if active { f.input.selection() } else { 0..0 };
+                        let marked = f.input.marked();
+                        let cursor = (active && selected.is_empty()).then(|| f.gesture.cursor(&f.input));
+                        let dragging = active && f.gesture.pressed();
+                        line.draw(selected, marked, cursor, rgb(0xbcdcff).into(), rgb(0x065bd4).into(), win, cx);
+                        win.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                        *rendered.borrow_mut() = Some(line);
+                        if dragging {
+                            let weak = entity.downgrade();
+                            win.on_mouse_event(move |evt: &MouseMoveEvent, phase, win, app| {
+                                if phase != DispatchPhase::Capture { return; }
+                                let _ = weak.update(app, |f, cx| {
+                                    if !f.focused(win) || evt.pressed_button != Some(MouseButton::Left) {
+                                        f.gesture.release();
+                                        return;
+                                    }
+                                    if let Some(index) = f.pointer_index(evt.position) {
+                                        if f.gesture.drag(&mut f.input, index) { cx.notify(); }
+                                    }
+                                });
+                            });
+                        }
+                    },
+                ).flex_1().min_w_0().h_full()
+            )
     }
 }
 
@@ -107,7 +178,7 @@ impl EntityInputHandler for Field {
         let selection = input.byte_range_to_utf16(input.selection());
         Some(UTF16Selection {
             range: selection,
-            reversed: false,
+            reversed: !input.selection().is_empty() && self.gesture.cursor(input) == input.selection().start,
         })
     }
 
@@ -134,7 +205,7 @@ impl EntityInputHandler for Field {
     ) {
         let bytes = range_utf16.map(|r| self.input.utf16_range_to_bytes(r));
         self.input.replace(bytes, text);
-        self.mark=None;
+        self.gesture.reset();
         cx.notify();
     }
 
@@ -150,45 +221,26 @@ impl EntityInputHandler for Field {
         self.input
             .replace_and_mark(bytes, new_text, new_selected_range_utf16);
         // 组字期间也实时刷新结果，这样"输入拼音看候选"和"看搜索结果"是同步的
-        self.mark=None;
+        self.gesture.reset();
         cx.notify();
     }
 
     fn bounds_for_range(
         &mut self,
         range_utf16: Range<usize>,
-        element_bounds: Bounds<Pixels>,
+        _element_bounds: Bounds<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        // 输入法候选窗要贴着插入符。这里用等宽近似估算，够用且不需要测量文本。
-        let input = &self.input;
-        let start = input.byte_to_utf16(input.selection().start).min(range_utf16.start);
-        let advance = f32::from(caret_advance());
-        Some(Bounds {
-            origin: Point {
-                x: element_bounds.origin.x + px(start as f32 * advance),
-                y: element_bounds.origin.y,
-            },
-            size: gpui::size(px(advance.max(1.0)), element_bounds.size.height),
-        })
+        self.line.borrow().as_ref()?.bounds_for_range(&self.input, self.input.utf16_range_to_bytes(range_utf16))
     }
 
     fn character_index_for_point(
         &mut self,
-        _point: Point<Pixels>,
+        point: Point<Pixels>,
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        // 搜索框是单行且不支持鼠标选字，直接返回光标位置
-        let input = &self.input;
-        Some(input.byte_to_utf16(input.cursor()))
+        self.pointer_index(point).map(|i| self.input.byte_to_utf16(i))
     }
-}
-
-/// 插入符位置估算用的单字符步进（DIP）。
-///
-/// 13px 字号下等宽近似值；只用于候选窗定位，偏差几像素不影响可用性。
-pub fn caret_advance() -> Pixels {
-    px(7.5)
 }

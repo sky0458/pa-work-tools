@@ -133,7 +133,7 @@ fn main()->anyhow::Result<()>{
             let show_home=!login || desk.locked().prefs.login_visible || !tray;
             let main=cx.open_window(WindowOptions{
                 window_bounds:Some(WindowBounds::Windowed(initial)),window_min_size:Some(size(px(800.),px(545.))),
-                titlebar:Some(gpui::TitlebarOptions{title:Some("PA Work Tools".into()),appears_transparent:false,..Default::default()}),
+                titlebar:Some(gpui::TitlebarOptions{title:Some("PA Work Tools".into()),appears_transparent:true,..Default::default()}),
                 kind:gpui::WindowKind::Normal,is_movable:true,
                 window_background:WindowBackgroundAppearance::Transparent,show:false,focus:false,
                 ..Default::default()
@@ -173,6 +173,7 @@ fn main()->anyhow::Result<()>{
                         home.feedback("工作台页头拖动不可用，请拖动 Windows 标题栏",cx);
                     }
                     home.bind_capture_lifecycle(win,cx);
+                    cx.observe_window_activation(win,|_,_,cx|cx.notify()).detach();
                     home
                 })
             }).await.expect("GPUI workbench");
@@ -197,7 +198,7 @@ fn main()->anyhow::Result<()>{
                 workbench_caption::check_refresh_click(hwnd).expect("workbench refresh client hit");
                 assert_eq!(main.update(cx,|h,_,_|h.check_refresh_epoch()).unwrap(),epoch.wrapping_add(1),
                     "measured first-visible Refresh click did not reach the GPUI handler");
-                report.push_str("\nWorkbench first-visible caption: prepaint and system/page header hit zones, system button hits and GPUI Refresh action intact; keyboard Move is a structural check, not a mouse test");
+                report.push_str("\nWorkbench first-visible caption: prepaint, custom caption/page hit zones, system commands and GPUI controls intact; keyboard Move is a separate structural check");
                 assert_eq!(main.update(cx,|h,_,_|h.check_page()).unwrap(),"remote");
                 main.update(cx,|h,w,cx|h.check_capture_begin(w,cx)).unwrap();
                 cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
@@ -213,6 +214,8 @@ fn main()->anyhow::Result<()>{
                 }).unwrap();
                 assert!(main.update(cx,|h,_,_|h.check_capture_cancelled()).unwrap(),"Escape did not restore capture state");
                 report.push_str("\nworkbench GPUI capture of previous shortcut and Escape-cancel validated");
+                check_field_input(main,cx,hwnd).await.expect("shared Field native client input");
+                report.push_str("\nWorkbench Field: owned HWND client clicks on shaped grapheme coordinates; middle insertion and deletion verified");
                 let mut controller=floating::Deck::new(cx).await.expect("native controller");
                 let observed=controller.smoke(cx).expect("physical popup contract");
                 report.push('\n');report.push_str(&observed.join("\n"));
@@ -412,7 +415,7 @@ fn main()->anyhow::Result<()>{
                         }
                     }
                     let refresh=std::mem::take(&mut h.display_changed);
-                    if h.pending_refresh{h.reconfigure(w,cx);}
+                    if h.pending_refresh || workbench_caption::style_changed(){h.reconfigure(w,cx);}
                     if HOME_REFRESH.swap(false,Ordering::Relaxed){h.refresh_status(cx);}
                     (h.active("remote")&&h.prefs.floating,h.prefs.controller.clone(),refresh)
                 })else{break};
@@ -467,6 +470,47 @@ fn main()->anyhow::Result<()>{
     if smoke {anyhow::ensure!(completed.load(Ordering::Acquire),"Native desktop smoke did not finish");}
     drop(_guard);
     if restart.load(Ordering::Acquire){std::process::Command::new(std::env::current_exe()?).spawn()?;}
+    Ok(())
+}
+
+async fn check_field_input(main:gpui::WindowHandle<home::Home>,cx:&mut gpui::AsyncApp,raw:u64)->anyhow::Result<()> {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::{WindowsAndMessaging::*, Input::KeyboardAndMouse::VK_DELETE};
+    for (initial, index, edit, expected) in [
+        ("abcd",2,Some('X'),"abXcd"),
+        ("m中á🧑‍💻z","m中á".len(),None,"m中áz"),
+    ]{
+        main.update(cx,|h,w,cx|h.check_text_begin(initial,w,cx))?;
+        let deadline=Instant::now()+Duration::from_secs(2);
+        let (x,y)=loop{
+            if let Some(pos)=main.update(cx,|h,w,cx|{
+                let (point,text,_)=h.check_text_state(index,cx)?;
+                if text!=initial{return None;}
+                let scale=w.scale_factor();
+                Some(((f32::from(point.x)*scale).round() as i32,
+                    (f32::from(point.y)*scale).round() as i32))
+            })?{break pos;}
+            anyhow::ensure!(Instant::now()<deadline,"Field did not publish its actual painted shape");
+            cx.background_executor().timer(Duration::from_millis(12)).await;
+        };
+        workbench_caption::check_client_click(raw,(x,y))?;
+        cx.background_executor().timer(Duration::from_millis(45)).await;
+        anyhow::ensure!(main.update(cx,|h,_,cx|h.check_text_state(index,cx).is_some_and(|(_,_,cursor)|cursor==index))?,
+            "click did not set the middle grapheme caret");
+        // SAFETY: this is the self-owned disposable Workbench only. Route
+        // native Windows editing messages through GPUI and the live entity.
+        unsafe {
+            if let Some(c)=edit { SendMessageW(raw as _,WM_CHAR,c as usize,1); }
+            else {
+                SendMessageW(raw as _,WM_KEYDOWN,VK_DELETE as usize,1);
+                SendMessageW(raw as _,WM_KEYUP,VK_DELETE as usize,1);
+            }
+        }
+        cx.background_executor().timer(Duration::from_millis(45)).await;
+        anyhow::ensure!(main.update(cx,|h,_,cx|h.check_text_state(index,cx).is_some_and(|(_,text,_)|text==expected))?,
+            "native editing did not use the clicked position");
+        main.update(cx,|h,w,cx|h.check_text_end(w,cx))?;
+    }
     Ok(())
 }
 

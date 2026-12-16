@@ -313,6 +313,7 @@ impl Render for RolanApp {
                     this.focus_panel(_window,cx);
                 } else if this.session.mode() == PanelMode::Search {
                     this.session.clear_query();
+                    this.search_gesture.reset();
                 } else {
                     this.hide_panel();
                 }
@@ -373,12 +374,24 @@ impl Render for RolanApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::actions::SelectAll, _window, cx| {
-                let count = this.cell_count();
-                this.session.select_all(count);
+                if this.screen == Screen::Panel && this.session.mode() == PanelMode::Search {
+                    if !this.session.input().is_composing() {
+                        this.search_gesture.reset();
+                        this.session.input_mut().select_all();
+                    }
+                } else {
+                    let count = this.cell_count();
+                    this.session.select_all(count);
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::actions::DeleteSelection, _window, cx| {
-                this.delete_selection();
+                if this.screen == Screen::Panel && this.session.mode() == PanelMode::Search {
+                    if !this.session.input().is_composing() {
+                        this.search_gesture.reset();
+                        if this.session.input_mut().delete_forward() { this.refresh_search(); }
+                    }
+                } else { this.delete_selection(); }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::actions::CopyPath, _window, cx| {
@@ -697,82 +710,65 @@ impl RolanApp {
     /// `ElementInputHandler` canvas 必须在胶囊内，中文输入法才能正常组字。
     fn render_search_capsule(&mut self, caption: Option<u64>, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
-        let query = self.session.query().to_string();
-        let is_command = matches!(
-            self.session.query_mode(),
-            rolan_core::search::QueryMode::Command(_)
-        );
-        let placeholder = s::search_placeholder();
-        let composing = self.session.input().is_composing();
+        let is_command = matches!(self.session.query_mode(), rolan_core::search::QueryMode::Command(_));
         let entity = cx.entity();
+        let model = entity.clone();
         let focus = self.focus_handle_ref().clone();
+        let previous = self.search_line.clone();
+        let painted = previous.clone();
 
-        div()
-            .id("rolan-search-capsule")
-            .relative()
-            .child(caption_area(caption, false))
-            .children(self.measure(CheckControl::Search))
-            .flex()
-            .items_center()
-            .gap(space(1.0))
-            .px(px(8.0))
-            .py(px(5.0))
-            .w(px(190.0))
-            .min_w(px(110.0))
-            .max_w(px(240.0))
-            .rounded(px(999.0))
-            .bg(theme.search_bg())
-            .border_1()
-            .border_color(if is_command {
-                theme.accent()
-            } else {
-                theme.separator()
-            })
+        div().id("rolan-search-capsule").relative()
+            .child(caption_area(caption, false)).children(self.measure(CheckControl::Search))
+            .flex().items_center().gap(space(1.0)).px(px(8.0)).py(px(5.0))
+            .w(px(190.0)).min_w(px(110.0)).max_w(px(240.0)).rounded(px(999.0))
+            .bg(theme.search_bg()).border_1()
+            .border_color(if is_command { theme.accent() } else { theme.separator() })
+            .text_size(px(12.5)).cursor(gpui::CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, e: &MouseDownEvent, win, cx| {
+                this.focus_panel(win, cx);
+                if !this.session.input().is_composing() {
+                    if let Some(index) = this.search_pointer_index(e.position) {
+                        this.search_gesture.press(this.session.input_mut(), index, e.modifiers.shift, e.click_count);
+                    }
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.search_gesture.release()))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.search_gesture.release()))
+            .child(svg().path(icons::icon_path(if is_command { "terminal" } else { "search" }))
+                .w(px(12.)).h(px(12.)).flex_none().text_color(theme.text_secondary()))
             .child(
-                svg()
-                    .path(icons::icon_path(if is_command { "terminal" } else { "search" }))
-                    .w(px(12.0))
-                    .h(px(12.0))
-                    .text_color(theme.text_secondary()),
-            )
-            .child(if query.is_empty() {
-                div()
-                    .flex_1()
-                    .text_size(px(12.5))
-                    .text_color(theme.text_disabled())
-                    .child(placeholder)
-                    .into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap(space(0.5))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .when(composing, |el| {
-                                el.border_b_1().border_color(theme.accent())
-                            })
-                            .child(query),
-                    )
-                    .child(div().w(px(1.5)).h(px(14.0)).bg(theme.accent()))
-                    .into_any_element()
-            })
-            .child(
-                canvas(
-                    |_bounds, _window, _cx| {},
-                    move |bounds, _, window, cx| {
-                        window.handle_input(
-                            &focus,
-                            ElementInputHandler::new(bounds, entity.clone()),
-                            cx,
-                        );
-                    },
-                )
-                .absolute()
-                .size_full(),
+                canvas(move |bounds, win, cx| {
+                    let p = model.read(cx);
+                    let input = p.session.input();
+                    crate::textline::Line::shape(bounds, input, s::search_placeholder(),
+                        theme.text_disabled(), p.search_gesture.cursor(input), &previous, px(16.), win)
+                }, move |bounds, line, win, cx| {
+                    let p = entity.read(cx);
+                    let input = p.session.input();
+                    let selecting = p.search_gesture.pressed() && focus.is_focused(win);
+                    let cursor = (!input.is_empty() && input.selection().is_empty() && focus.is_focused(win))
+                        .then(|| p.search_gesture.cursor(input));
+                    line.draw(input.selection(), input.marked(), cursor, theme.cell_hover(), theme.accent(), win, cx);
+                    win.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                    *painted.borrow_mut() = Some(line);
+                    if selecting {
+                        let weak = entity.downgrade();
+                        win.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, win, app| {
+                            if phase != gpui::DispatchPhase::Capture { return; }
+                            let _ = weak.update(app, |p, cx| {
+                                if !p.focus_handle_ref().is_focused(win) || e.pressed_button != Some(MouseButton::Left) {
+                                    p.search_gesture.release();
+                                    return;
+                                }
+                                if let Some(index) = p.search_pointer_index(e.position) {
+                                    if p.search_gesture.drag(p.session.input_mut(), index) { cx.notify(); }
+                                }
+                            });
+                        });
+                    }
+                }).flex_1().min_w_0().h(px(18.))
             )
     }
 

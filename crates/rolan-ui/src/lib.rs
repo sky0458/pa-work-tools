@@ -30,3 +30,5 @@ pub use http::FaviconHttpClient;
 pub use icons::RolanAssets;
 pub use theme::UiTheme;
 pub use window::{panel_window_options, prepare_window};
+
+mod textline;

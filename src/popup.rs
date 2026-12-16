@@ -188,41 +188,30 @@ pub fn check_controller(raw:isize)->Result<()>{
 /// then observe displacement from the actual USER32 keyboard Move loop.
 /// The runner has no physical button, so these are owned HWND messages only.
 pub fn check_workbench(raw:u64)->Result<String>{
-    use crate::workbench_caption::{client_to_screen, packed, qualification_points};
-    use windows_sys::Win32::{Foundation::POINT,Graphics::Gdi::ClientToScreen,
-        System::Threading::GetCurrentProcessId,UI::Input::KeyboardAndMouse::{VK_RIGHT,VK_RETURN}};
+    use crate::workbench_caption::{client_to_screen, qualification_points};
+    use windows_sys::Win32::{System::Threading::GetCurrentProcessId,
+        UI::Input::KeyboardAndMouse::{VK_RIGHT,VK_RETURN}};
     let h=raw as HWND;
     let mut r=RECT::default();
-    let mut at=POINT::default();
     let mut owner=0;
-    // SAFETY: called only for the freshly opened, isolated --check-package main window.
-    unsafe{
+    // SAFETY: verify only the first, freshly shown packaged caption frame.
+    unsafe {
         GetWindowThreadProcessId(h,&mut owner);
         ensure!(owner==GetCurrentProcessId() && IsWindowVisible(h)!=0 && IsIconic(h)==0,
             "首开工作台 HWND 不可见");
         ensure!(GetWindowLongPtrW(h,GWL_STYLE)&WS_CAPTION as isize==WS_CAPTION as isize &&
-            GetWindowRect(h,&mut r)!=0 && ClientToScreen(h,&mut at)!=0,"首开工作台无原生标题栏");
-        let title_y=r.top+(at.y-r.top)*2/3;
-        let system=packed((r.left+(r.right-r.left)/2,title_y));
-        ensure!(SendMessageW(h,WM_NCHITTEST,0,system)==HTCAPTION as isize,
-            "首开工作台系统标题栏不能拖动");
-        let mut buttons=[false;3];
-        for x in (r.left..r.right).rev().step_by(2) {
-            match SendMessageW(h,WM_NCHITTEST,0,packed((x,title_y))) as u32 {
-                HTMINBUTTON=>buttons[0]=true,
-                HTMAXBUTTON=>buttons[1]=true,
-                HTCLOSE=>buttons[2]=true,
-                _=>{}
-            }
-            if buttons.iter().all(|v|*v){break;}
+            GetWindowRect(h,&mut r)!=0,"自绘工作台须保留标准系统窗口样式");
+        let [title,page,menu,min,max,close,refresh]=qualification_points(raw)?;
+        for point in [title,page] {
+            ensure!(SendMessageW(h,WM_NCHITTEST,0,client_to_screen(raw,point)?)==HTCAPTION as isize,
+                "首开工作台绘制留白不是系统标题命中");
         }
-        ensure!(buttons==[true,true,true],"原生最小化、最大化、关闭按钮的命中不完整: {buttons:?}");
-        let [header,refresh]=qualification_points(raw)?;
-        let header=client_to_screen(raw,header)?;
-        ensure!(SendMessageW(h,WM_NCHITTEST,0,header)==HTCAPTION as isize,
-            "已绘制的工作台页头没有原生命中");
-        ensure!(SendMessageW(h,WM_NCHITTEST,0,client_to_screen(raw,refresh)?)==HTCLIENT as isize,
-            "刷新按钮未保留客户区命中");
+        for point in [menu,min,max,close,refresh] {
+            ensure!(SendMessageW(h,WM_NCHITTEST,0,client_to_screen(raw,point)?)==HTCLIENT as isize,
+                "自绘控制按钮未保留客户区命中");
+        }
+        ensure!(SendMessageW(h,WM_NCHITTEST,0,client_to_screen(raw,(title.0,1))?)==HTTOP as isize,
+            "自绘框顶部未保留 USER32 缩放命中");
         // No simulated NC press here. The hosted input driver exercises the
         // real mouse route in a separate, normally started packaged process.
         ensure!(GetWindowRect(h,&mut r)!=0,"无法读取首挂工作台位置");

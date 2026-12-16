@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 const MAX_BOOKS: usize = 64;
 const MAX_ACCOUNTS: usize = 512;
+const DEFAULT_BOOK: Uuid = Uuid::from_u128(0xf0ba_a32f_f374_4a77_8f30_28cd80c05dd1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,7 +68,23 @@ fn allowed(profile: &Profile, account: &Account) -> Result<()> {
     Ok(())
 }
 
+impl Book {
+    pub fn standard(&self) -> bool { self.id == DEFAULT_BOOK }
+}
+
 impl Catalog {
+    fn default_book(&self) -> Book {
+        if let Some(book) = self.books.iter().find(|b| b.standard()) { return book.clone(); }
+        let base = "保存的账号";
+        let mut name = base.to_owned();
+        let mut suffix = 2;
+        while self.books.iter().any(|b| key(&b.name) == key(&name)) {
+            name = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        Book { id: DEFAULT_BOOK, name }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.books.is_empty() && self.entries.is_empty()
     }
@@ -219,15 +236,35 @@ impl Vault {
         self.connections.iter().filter(|e| e.profile.binding == Some(binding)).count()
     }
 
-    pub fn check_account_edit(&self, book: &Book, old: Option<&Account>, name: &str, username: &str) -> Result<()> {
-        self.catalog.check_book(book)?;
+    pub fn check_account_destination(&self, book: Option<&Book>, old: Option<&Account>, name: &str, username: &str) -> Result<()> {
+        if let Some(book) = book {
+            self.catalog.check_book(book)?;
+            self.check_account_fields(book.id, old, name, username)
+        } else {
+            ensure!(old.is_none(), "编辑已有账号必须保留原分组");
+            let default = self.catalog.default_book();
+            ensure!(self.catalog.books.len() < MAX_BOOKS || self.catalog.books.contains(&default),
+                "保存账号的默认区不可创建，请在已有高级分组添加");
+            self.check_account_fields(default.id, old, name, username)
+        }
+    }
+
+    pub fn save_default_account(&mut self, name: String, username: String, protected: Vec<u8>) -> Result<()> {
+        self.check_account_destination(None, None, &name, &username)?;
+        ensure!((1..=MAX_PROTECTED_PASSWORD).contains(&protected.len()), "无法保存此凭据");
+        let book = self.catalog.default_book();
+        if !self.catalog.books.contains(&book) { self.catalog.books.push(book.clone()); }
+        self.save_account(&book, None, name, username, Some(protected))
+    }
+
+    fn check_account_fields(&self, vault: Uuid, old: Option<&Account>, name: &str, username: &str) -> Result<()> {
         validate_account(name, username)?;
-        ensure!(!self.catalog.entries.iter().any(|s| s.account.binding.vault == book.id
+        ensure!(!self.catalog.entries.iter().any(|s| s.account.binding.vault == vault
             && Some(&s.account) != old && key(&s.account.name) == key(name)),
             "此 Vault 已有同名凭据");
         if let Some(old) = old {
             self.catalog.check_account(old)?;
-            ensure!(old.binding.vault == book.id, "不能跨 Vault 改写凭据");
+            ensure!(old.binding.vault == vault, "不能跨分组改写账号");
             let count = self.in_use(old.binding);
             ensure!(old.username == username || count == 0,
                 "已有 {count} 个连接使用此账号。请先新增凭据并改绑或解绑，再修改用户名。");
@@ -239,7 +276,7 @@ impl Vault {
 
     pub fn save_account(&mut self, book: &Book, old: Option<&Account>, name: String,
                         username: String, protected: Option<Vec<u8>>) -> Result<()> {
-        self.check_account_edit(book, old, &name, &username)?;
+        self.check_account_destination(Some(book), old, &name, &username)?;
         ensure!(protected.is_some() || old.is_some_and(|a| a.username == username),
             "新增凭据或修改用户名时，必须在 Windows 窗口重新输入密码");
         if let Some(blob) = protected.as_ref() {

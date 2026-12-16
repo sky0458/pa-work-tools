@@ -180,6 +180,8 @@ pub struct RolanApp {
     // GPUI may synthesize Click after Up or after Alt has already been
     // released. The press, not the current modifier, owns that click.
     reorder_press: bool,
+    pub(crate) search_line: crate::textline::LineSlot,
+    pub(crate) search_gesture: crate::textline::SelectionDrag,
     blur_hold: crate::blur_hold::BlurHold,
     /// 面板窗口的原生句柄（Windows 为 HWND），由组合根在窗口创建后写入
     pub native_window: Option<u64>,
@@ -256,6 +258,8 @@ impl RolanApp {
             installed_apps: Vec::new(),
             reorder_mod_held: false,
             reorder_press: false,
+            search_line: Default::default(),
+            search_gesture: Default::default(),
             blur_hold:crate::blur_hold::BlurHold::Off,
             native_window: None,
             favicon_switch: None,
@@ -672,6 +676,7 @@ impl RolanApp {
     ///
     /// 本次显示期间启动过项目就不归还（让新进程拿焦点）。
     pub fn hide_panel(&mut self) -> Option<u64> {
+        self.search_gesture.reset();
         self.end_layout_gesture();
         self.clear_blur_hold();
         self.end_item_capture();
@@ -1021,6 +1026,8 @@ impl RolanApp {
 
     /// 退格。
     pub fn backspace(&mut self) {
+        if self.session.input().is_composing() { return; }
+        self.search_gesture.reset();
         if self.session.backspace() {
             self.refresh_search();
         }
@@ -1834,6 +1841,8 @@ impl RolanApp {
     /// ←→：搜索态下移动插入符，浏览态下移动网格游标。
     pub fn move_horizontally(&mut self, delta: isize) {
         if self.session.mode() == PanelMode::Search && !self.session.query().is_empty() {
+            if self.session.input().is_composing() { return; }
+            self.search_gesture.reset();
             if delta < 0 {
                 self.session.input_mut().move_left();
             } else {

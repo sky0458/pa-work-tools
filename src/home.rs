@@ -76,9 +76,10 @@ pub struct Home {
     pub display_changed:bool,pub tray_ready:bool,
     page:&'static str,focus:FocusHandle,capture_focus:FocusHandle,recording:bool,capture_waiting:bool,
     status:String,rev:u64,os_login:bool,busy:bool,
-    glass:bool,monitor:Value,vault:Snapshot,remote_page:RemotePage,refresh_epoch:u64,form:Option<Form>,selected:BTreeSet<Id>,
+    glass:bool,contrast:bool,monitor:Value,vault:Snapshot,remote_page:RemotePage,refresh_epoch:u64,form:Option<Form>,selected:BTreeSet<Id>,
     sources:migration::Sources,dirty_position:Option<(i32,i32)>,
     grid_probe:Option<GridProbe>,
+    account_groups:bool,
 }
 fn native(win:&Window)->windows_sys::Win32::Foundation::HWND{rolan_ui::window::native_handle(win).unwrap_or_default() as _}
 impl Home {
@@ -87,7 +88,7 @@ impl Home {
         let page=initial_page(&prefs);
         let alpha=prefs.controller.floating_opacity_percent;
         Self{desk,panel,prefs,login,shown:false,pending_refresh:true,quit:false,restart,page,focus:cx.focus_handle(),capture_focus:cx.focus_handle(),recording:false,capture_waiting:false,status,rev,os_login:login_enabled(),
-            busy:false,glass:false,monitor:Value::Null,vault:Snapshot::default(),remote_page:RemotePage::Saved,refresh_epoch:0,form:None,selected:BTreeSet::new(),sources,alpha,dirty_position:None,display_changed:false,tray_ready:false,grid_probe:None}
+            busy:false,glass:false,contrast:crate::workbench_caption::high_contrast(),monitor:Value::Null,vault:Snapshot::default(),remote_page:RemotePage::Saved,refresh_epoch:0,form:None,selected:BTreeSet::new(),sources,alpha,dirty_position:None,display_changed:false,tray_ready:false,grid_probe:None,account_groups:false}
     }
     pub fn active(&self,key:&str)->bool{self.prefs.active(key,self.login)}
     /// GPUI may use CW_USEDEFAULT for a window initially created hidden.
@@ -139,7 +140,8 @@ impl Home {
     pub fn reconfigure(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
         self.pending_refresh=false;
         let enabled=self.active("launcher");
-        let requested=self.prefs.glass && transparency_allowed();
+        self.contrast=crate::workbench_caption::high_contrast();
+        let requested=self.prefs.glass && !self.contrast && transparency_allowed();
         let handle=native(win) as u64;
         let summon=self.prefs.keys.get("launcher").and_then(|s|shortcuts::parse(s).ok());
         let registered=self.desk.locked().bound.values().find(|(_,action)|action=="launcher").map(|(key,_)|key.display());
@@ -628,10 +630,14 @@ impl Home{
                 .child(tag(message))))
                 .child(tag("只暂停本应用的快捷键。如果系统或其他程序先收走按键，可改一组或手动输入。留空解除。"));
         }
-        for (label,field) in &form.fields{d=d.child(strip().child(div().w(px(205.)).child(tag(label))).child(div().flex_1().child(field.clone())));}
+        for (i,(label,field)) in form.fields.iter().enumerate(){
+            d=d.child(strip().child(div().w(px(205.)).child(tag(label))).child(div().flex_1().child(field.clone())));
+            if i==2 && matches!(&form.mode, Editor::Profile(_)){
+                d=d.child(self.picker_view(form,cx));
+            }
+        }
         if matches!(&form.mode, Editor::Profile(_)) {
-            d=d.child(tag("连接名用于列表和本工具启动的远程窗口，例如：开发环境 (主机:端口)。默认端口不显示。"))
-                .child(self.picker_view(form,cx));
+            d=d.child(tag("连接名用于列表和会话窗口。默认端口不显示。"));
         }
         let mut flags=strip();
         for (i,(name,on)) in form.flags.iter().enumerate(){
@@ -707,10 +713,11 @@ impl Home{
             RemotePage::Saved => {
                 let mut list=section("保存的连接").child(strip()
                     .child(button(cx,"new-connection","＋ 新增连接",true,|s,w,c|s.profile_form(None,w,c)))
+                    .child(button(cx,"manage-logins","管理保存的账号",false,|s,_,_|s.remote_page=RemotePage::Vault))
                     .child(button(cx,"remote-settings","远程设置",false,|s,_,_|s.remote_page=RemotePage::Settings)));
                 if self.vault.profiles.connections.is_empty(){list=list.child(tag("尚无连接。可新增，或在「远程设置 → Vault 管理」导入旧版加密库。"));}
                 for (i,p) in self.vault.profiles.connections.iter().enumerate(){
-                    let edit=p.clone();let delete=p.clone();let connect=p.clone();
+                    let edit=p.clone();let delete=p.clone();let connect=p.clone();let manual=p.clone();
                     let saved=self.vault.bound.contains(&p.connection_id);
                     let account=self.vault.account(p);
                     let usable=!p.options.review_required && account.is_ok();
@@ -724,13 +731,18 @@ impl Home{
                         _=>String::new()
                     };
                     let expected=account.ok().flatten().cloned();
+                    let launch_label=if expected.is_some(){"用保存的账号登录"}else if saved{"用旧版绑定登录"}else{"连接"};
                     let details=format!("{}{}{}",p.display_endpoint(),login,
                         if p.options.review_required{" · 待核对旧选项"}else{""});
                     list=list.child(strip().child(div().flex_1().min_w_0().overflow_hidden().child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(p.name.clone())).child(tag(details)))
-                        .when(usable,|row|row.child(button(cx,format!("launch-{i}"),if saved{"用 Vault 连接"}else{"连接"},true,move|s,_,c|{
+                        .when(usable,|row|row.child(button(cx,format!("launch-{i}"),launch_label,true,move|s,_,c|{
                             let p=connect.clone();
                             let expected=expected.clone();
                             s.run(c,move|d|{d.connect(&p,saved,expected.as_ref())?;Ok("已交给 Microsoft 远程桌面".into())});
+                        })))
+                        .when(saved && !p.options.review_required, |row| row.child(button(cx,format!("manual-{i}"),"本次手动登录",false,move|s,_,c|{
+                            let p=manual.clone();
+                            s.run(c,move|d|{d.connect_manually(&p)?;Ok("已打开 Windows 登录，不使用保存账号".into())});
                         })))
                         .child(button(cx,format!("edit-{i}"),"编辑",false,move|s,w,c|s.profile_form(Some(edit.clone()),w,c)))
                         .child(button(cx,format!("delete-{i}"),"移除",false,move|s,w,c|{
@@ -768,9 +780,9 @@ impl Home{
                     .child(tag(format!("已应用 {}% · 只影响圆球与会话列表，不改变右键菜单。",prefs.floating_opacity_percent)))
             }
             RemotePage::Vault => {
-                let mut vault=section("Vault 管理").child(back(self.remote_page.back()))
+                let mut vault=section("账号与连接 Vault").child(back(self.remote_page.back()))
                     .child(self.catalog_view(cx))
-                    .child(tag("由当前 Windows 用户保护。导出只含连接和选项，不含密码。选择「用 Vault 连接」时，Windows 会更新该目标的当前登录会话凭据；不读取或删除系统现有条目。"))
+                    .child(tag("由当前 Windows 用户保护。导出只含连接和选项，不含密码。选择用保存的账号登录时，Windows 会更新该目标的当前登录会话凭据；不读取或删除系统现有条目。"))
                     .child(strip()
                         .child(button(cx,"import-profiles","导入加密库",true,|s,_,c|s.import("profiles",c)))
                         .child(button(cx,"export-profiles","导出连接（不含密码）",false,|s,w,c|s.present(Form::new("导出为同一 Windows 用户可解密的 Vault。不会导出密码或覆盖已有文件。",Editor::ExportProfiles),w,c))));
@@ -783,7 +795,7 @@ impl Home{
                         Err(e)=>e.to_string(),
                         _ if is_bound=>"单连接凭据已绑定".to_owned(),
                         _ if p.accepts_password()=>"未绑定".to_owned(),
-                        _=>"请在编辑连接中选择自定义 Vault，或填写用户名并检查认证方式".to_owned(),
+                        _=>"可在编辑连接时选择保存的账号，或由 Windows 提示登录".to_owned(),
                     };
                     vault=vault.child(strip().child(div().flex_1().child(p.session_title()).child(tag(status)))
                         .when(p.binding.is_none() && p.accepts_password(),|row|row.child(button(cx,format!("vault-bind-{i}"),if is_bound{"重新绑定"}else{"绑定凭据"},false,move|s,w,c|{
@@ -1111,8 +1123,39 @@ pub async fn check_workbench_grid(main:WindowHandle<Home>,cx:&mut gpui::AsyncApp
     Ok(format!("Workbench launcher grid: {count} synthetic items, {} shared columns; three painted tiles match Rolan order, positions and size",metrics.columns))
 }
 
+impl Home {
+    fn caption(&self, win: &Window) -> gpui::Div {
+        use crate::workbench_caption::{self as caption, Part};
+        let colors = caption::colors(win.is_window_active(), self.contrast);
+        let max = caption::maximized(win);
+        let control = |id: &'static str, text: &'static str, label: &'static str, part: Part| {
+            let hover = if matches!(part, Part::Close) { colors.close_hover } else { colors.hover };
+            let hover_text = colors.hover_text;
+            div().id(id).role(gpui::Role::Button).aria_label(label).tab_index(0)
+                .relative().flex_none().w(px(43.)).h_full().flex().items_center().justify_center()
+                .border_1().border_color(rgb(if self.contrast { colors.border } else { colors.button }))
+                .bg(rgb(colors.button)).text_color(rgb(colors.button_text)).text_size(px(16.))
+                .hover(move |s| s.bg(rgb(hover)).text_color(rgb(hover_text)))
+                .focus_visible(move |s| s.border_color(rgb(hover_text)).bg(rgb(hover)))
+                .cursor_pointer().child(text).child(caption::mark(part))
+                .on_click(move |_, w, _| caption::command(w, part))
+        };
+        div().w_full().h(px(caption::HEIGHT)).flex_none().pt(px(10.)).flex().tab_group()
+            .bg(rgb(colors.bar)).border_b_1().border_color(rgb(colors.border))
+            .child(control("window-menu", "☰", "窗口系统菜单", Part::Menu))
+            .child(div().flex_1().min_w_0().h_full().px_3().relative().flex().items_center()
+                .overflow_hidden().text_color(rgb(colors.label)).text_sm()
+                .font_weight(gpui::FontWeight::SEMIBOLD).child("PA Work Tools")
+                .child(caption::mark(Part::Title)))
+            .child(control("window-minimize", "−", "最小化", Part::Minimize))
+            .child(control("window-maximize", if max { "❐" } else { "□" },
+                if max { "还原" } else { "最大化" }, Part::Maximize))
+            .child(control("window-close", "×", "关闭工作台", Part::Close))
+    }
+}
+
 impl Render for Home {
-    fn render(&mut self,_:&mut Window,cx:&mut Ctx<'_>)->impl IntoElement {
+    fn render(&mut self,win:&mut Window,cx:&mut Ctx<'_>)->impl IntoElement {
         let mut rail=div().w(px(178.)).flex_none().h_full().p_4().flex().flex_col().gap_2()
             .bg(if self.glass{rgba(0xe1eeffb3)}else{rgba(0xecf2fbff)})
             .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).text_color(rgb(0x164277)).pt_2().pb_5().child("PA Work Tools"));
@@ -1149,10 +1192,14 @@ impl Render for Home {
             content.insert(0,strip().child(tag("登录启动只加载勾选的模块")).child(button(cx,"activate","进入完整工作台",false,|s,_,c|s.run(c,|d|{d.activate(true);Ok("已进入完整工作台".into())}))).into_any_element());
         }
         let message=if self.busy{"正在处理…"}else{&self.status};
-        div().size_full().flex().track_focus(&self.focus).text_color(rgb(0x183452)).text_size(px(15.))
+        div().size_full().flex().flex_col().track_focus(&self.focus).text_color(rgb(0x183452)).text_size(px(15.))
             .capture_key_down(cx.listener(Self::capture_key))
             .on_key_down(cx.listener(|s,e:&gpui::KeyDownEvent,w,c|{
                 if e.keystroke.key=="escape" && !s.busy{if s.form.take().is_some(){s.end_capture(c);w.focus(&s.focus,c);c.notify();}else{s.hide(w,c);}}
+                if e.keystroke.key=="tab" && s.form.is_none(){
+                    if e.keystroke.modifiers.shift { w.focus_prev(c); } else { w.focus_next(c); }
+                    c.stop_propagation();
+                }
                 if e.keystroke.key=="tab" && s.form.is_some(){
                     if let Some(form)=&s.form{
                         if !form.fields.is_empty(){
@@ -1164,6 +1211,8 @@ impl Render for Home {
                     }
                 }
             }))
+            .child(self.caption(win))
+            .child(div().w_full().min_h_0().flex_1().flex()
             .child(rail)
             .child(div().flex_1().h_full().min_w_0().flex().flex_col().bg(rgb(0xf5f8fc))
                 .child(div().w_full().flex().items_center().gap_3().px_5().py_4()
@@ -1172,15 +1221,29 @@ impl Render for Home {
                     // are siblings, not overlays on a draggable container.
                     .child(div().flex_1().min_w_0().self_stretch().relative().flex().items_center()
                         .overflow_hidden().child(tag(message))
-                        .child(crate::workbench_caption::mark(crate::workbench_caption::Part::Drag)))
+                        .child(crate::workbench_caption::mark(crate::workbench_caption::Part::Page)))
                     .child(div().flex_none().relative()
                         .child(button(cx,"refresh","刷新",false,|s,_,c|s.refresh(c)))
                         .child(crate::workbench_caption::mark(crate::workbench_caption::Part::Refresh))))
                 .child(div().id(gpui::SharedString::from(format!("page-{}-{}",self.page,self.form.is_some()))).flex_1().min_h_0().overflow_y_scroll()
-                    .child(div().flex().flex_col().gap_3().px_5().pb_5().children(content))))
+                    .child(div().flex().flex_col().gap_3().px_5().pb_5().children(content)))))
     }
 }
 
 impl Home {
     pub(crate) fn check_refresh_epoch(&self)->u64{ self.refresh_epoch }
+
+    pub(crate) fn check_text_begin(&mut self, value: &str, win: &mut Window, cx: &mut Ctx<'_>) {
+        self.present(Form::new("Isolated field input", Editor::Hotkey("home".into()))
+            .field(cx, "Synthetic text", value), win, cx);
+    }
+    pub(crate) fn check_text_state(&self, byte: usize, cx: &App) -> Option<(gpui::Point<gpui::Pixels>, String, usize)> {
+        let field = self.form.as_ref()?.fields.first()?.1.read(cx);
+        Some((field.qualification_point(byte)?, field.text(), field.input.cursor()))
+    }
+    pub(crate) fn check_text_end(&mut self, win: &mut Window, cx: &mut Ctx<'_>) {
+        self.form = None;
+        win.focus(&self.focus, cx);
+        cx.notify();
+    }
 }
