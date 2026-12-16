@@ -53,6 +53,18 @@ unsafe extern "system" fn popup_proc(hwnd:HWND,msg:u32,w:usize,l:isize,id:usize,
             RemoveWindowSubclass(hwnd,Some(popup_proc),id);
         }else if role==Role::Launcher as usize{
             match msg {
+                // No menu bar on this borderless launcher. A bare Alt
+                // release should not start a modal system menu loop.
+                WM_SYSCOMMAND if w & 0xfff0 == SC_KEYMENU as usize && l == 0 => {
+                    rolan_ui::window::interrupt_reorder(hwnd as u64);
+                    return 0;
+                }
+                WM_SYSKEYUP | WM_KEYUP if w == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MENU as usize => {
+                    rolan_ui::window::interrupt_reorder(hwnd as u64);
+                }
+                WM_CANCELMODE | WM_CAPTURECHANGED | WM_KILLFOCUS => {
+                    rolan_ui::window::interrupt_reorder(hwnd as u64);
+                }
                 // WS_THICKFRAME is required by USER32 for native sizing.
                 // Preserve the borderless client geometry and draw it in GPUI.
                 WM_NCCALCSIZE=>return 0,
@@ -172,10 +184,11 @@ pub fn check_controller(raw:isize)->Result<()>{
     Ok(())
 }
 
-/// A first-visible workbench must accept native caption movement before any
-/// hide/restore. Use the system keyboard Move command and messages directed
-/// exclusively to our temporary HWND; never inject shared keyboard input.
+/// Qualify both first-visible caption press paths and unchanged system hits,
+/// then observe displacement from the actual USER32 keyboard Move loop.
+/// The runner has no physical button, so these are owned HWND messages only.
 pub fn check_workbench(raw:u64)->Result<String>{
+    use crate::workbench_caption::{client_to_screen, packed, qualification_points};
     use windows_sys::Win32::{Foundation::POINT,Graphics::Gdi::ClientToScreen,
         System::Threading::GetCurrentProcessId,UI::Input::KeyboardAndMouse::{VK_RIGHT,VK_RETURN}};
     let h=raw as HWND;
@@ -189,9 +202,31 @@ pub fn check_workbench(raw:u64)->Result<String>{
             "首开工作台 HWND 不可见");
         ensure!(GetWindowLongPtrW(h,GWL_STYLE)&WS_CAPTION as isize==WS_CAPTION as isize &&
             GetWindowRect(h,&mut r)!=0 && ClientToScreen(h,&mut at)!=0,"首开工作台无原生标题栏");
-        let p=(r.left+(r.right-r.left)/2,r.top+(at.y-r.top)*2/3);
-        let coord=(p.0 as u16 as u32 | (p.1 as u16 as u32)<<16) as isize;
-        ensure!(SendMessageW(h,WM_NCHITTEST,0,coord)==HTCAPTION as isize,"首开工作台标题命中不允许拖动");
+        let title_y=r.top+(at.y-r.top)*2/3;
+        let system=packed((r.left+(r.right-r.left)/2,title_y));
+        ensure!(SendMessageW(h,WM_NCHITTEST,0,system)==HTCAPTION as isize,
+            "首开工作台系统标题栏不能拖动");
+        let mut buttons=[false;3];
+        for x in (r.left..r.right).rev().step_by(2) {
+            match SendMessageW(h,WM_NCHITTEST,0,packed((x,title_y))) as u32 {
+                HTMINBUTTON=>buttons[0]=true,
+                HTMAXBUTTON=>buttons[1]=true,
+                HTCLOSE=>buttons[2]=true,
+                _=>{}
+            }
+            if buttons.iter().all(|v|*v){break;}
+        }
+        ensure!(buttons==[true,true,true],"原生最小化、最大化、关闭按钮的命中不完整: {buttons:?}");
+        let [header,refresh]=qualification_points(raw)?;
+        let header=client_to_screen(raw,header)?;
+        ensure!(SendMessageW(h,WM_NCHITTEST,0,header)==HTCAPTION as isize,
+            "已绘制的工作台页头没有原生命中");
+        ensure!(SendMessageW(h,WM_NCHITTEST,0,client_to_screen(raw,refresh)?)==HTCLIENT as isize,
+            "刷新按钮未保留客户区命中");
+        check_caption_press(raw,system,"workbench system title bar")?;
+        check_caption_press(raw,header,"workbench page header")?;
+        ensure!(GetWindowRect(h,&mut r)!=0,"无法读取首挂工作台位置");
+        let trace=MoveTrace::install(h)?;
         let send=std::thread::spawn(move||{
             let hwnd=raw as HWND;
             std::thread::sleep(std::time::Duration::from_millis(80));
@@ -204,9 +239,13 @@ pub fn check_workbench(raw:u64)->Result<String>{
         });
         SendMessageW(h,WM_SYSCOMMAND,SC_MOVE as usize,0);
         let _=send.join();
+        discard_move_watchdog(h);
         let mut moved=RECT::default();
-        ensure!(GetWindowRect(h,&mut moved)!=0 && (moved.left!=r.left || moved.top!=r.top),
+        ensure!(trace.flags()&(MOVE_ENTERS|MOVE_EXITS)==(MOVE_ENTERS|MOVE_EXITS)
+            && GetWindowRect(h,&mut moved)!=0 && (moved.left!=r.left || moved.top!=r.top),
             "首挂 Win32 Move 未改变实际窗口位置");
+        ensure!((moved.right-moved.left,moved.bottom-moved.top)==(r.right-r.left,r.bottom-r.top),
+            "移动工作台时意外调整了窗口大小");
         Ok(format!("workbench cold HWND caption/native move passed; delta=({},{}); no prior hide/restore",moved.left-r.left,moved.top-r.top))
     }
 }
@@ -246,6 +285,31 @@ impl MoveTrace {
         unsafe{GetWindowSubclass(self.0,Some(check_move_proc),CHECK_MOVE,&mut flags);}
         flags
     }
+}
+
+fn discard_move_watchdog(hwnd:HWND){
+    let mut msg=MSG::default();
+    // SAFETY: remove only the qualification watchdog for this owned HWND,
+    // if the system move returned before the watchdog was posted.
+    unsafe{while PeekMessageW(&mut msg,hwnd,WM_CANCELMODE,WM_CANCELMODE,PM_REMOVE)!=0{}}
+}
+
+fn check_caption_press(raw:u64,screen:isize,area:&str)->Result<()> {
+    let hwnd=raw as HWND;
+    let trace=MoveTrace::install(hwnd)?;
+    let watchdog=std::thread::spawn(move||{
+        std::thread::sleep(std::time::Duration::from_millis(70));
+        // SAFETY: disposable test HWND only. Bounds the modal call when the
+        // runner has no real mouse button with which to release its capture.
+        unsafe{PostMessageW(raw as HWND,WM_CANCELMODE,0,0);}
+    });
+    // SAFETY: the same-thread qualification owns this live HWND.
+    unsafe{SendMessageW(hwnd,WM_NCLBUTTONDOWN,HTCAPTION as usize,screen);}
+    let _=watchdog.join();
+    discard_move_watchdog(hwnd);
+    ensure!(trace.flags()&CAPTION_COMMAND!=0,
+        "{area} press never reached native SC_MOVE with a caption anchor");
+    Ok(())
 }
 
 /// Verify real native caption/controls and the exact command submitted by a

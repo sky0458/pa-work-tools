@@ -6,7 +6,7 @@
 | --- | --- |
 | `rolan-rs` | © sky0458，经授权纳入 Windows 版 1a45a00 及其在地后续编辑的通用 Rust 源码，保留原 workspace 的 Apache-2.0 声明。只取核心、平台接口、Windows 服务和 GPUI 层的 Rust 模块及测试；调整命名空间、事件唤醒、数据写入和安全边界，未导入历史、缓存、运行数据、预编译程序、图标包或用户配置。 |
 | `keepalive-rs`、`keepalive-rs-windows` | 仅参考定时需求，独立实现为 `src/power.rs`。不沿用旧配置、模拟键鼠逻辑或单独驻留程序。 |
-| [mstsc-mgr](https://github.com/sky0458/mstsc-mgr/tree/77d4fa0cfb194b605cb42ce2c65a34371b810c47) | MIT，© 2026 sky0458。`src/crypto.rs` 是 DPAPI 适配器；`src/remote.rs` 中窗口枚举改编自 `src/platform.rs`。原许可全文见 [MSTSC-MIT.txt](MSTSC-MIT.txt)。不复制旧凭据刷新、自动输入、远程服务参数或 UI。 |
+| [mstsc-mgr](https://github.com/sky0458/mstsc-mgr/tree/77d4fa0cfb194b605cb42ce2c65a34371b810c47) | MIT，© 2026 sky0458。`src/crypto.rs` 是 DPAPI 适配器；`src/remote.rs` 中窗口枚举改编自 `src/platform.rs`。连接名、旧库兼容及会话标题参考 [v0.3.0](https://github.com/sky0458/mstsc-mgr/tree/08bf12922627dc66fe2bd73a024e707be7a9b9ce) src/domain.rs 与 src/session_titles.rs，窗口跟踪改为本次子进程和原窗口寿命绑定。原许可全文见 [MSTSC-MIT.txt](MSTSC-MIT.txt)。不复制旧凭据刷新、自动输入、远程服务参数或 UI。 |
 | [Logi+](https://github.com/sky0458/logi-/tree/61957a518039d4e03a141d389685d9c04f628ec2) | © sky0458，经项目所有者授权整合。`wheel/src` 按白名单纳入 config、device、device_notification、hid_dispatcher、logging、metrics、monitor、protocol、scheduler、worker 及实例互斥的必要片段；没有导入旧 GUI、旧登录注册、数据与发布物。宿主接管启动与托盘，重新采集回到只读。未将其声明为 MIT 或擅自授予新的开源许可。 |
 
 - 图标由构建脚本几何生成，应用界面改用 [GPUI 0.3](https://github.com/zed-industries/gpui/tree/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9)（Apache-2.0），不依赖网页容器、远程脚本或遥测。仅用户开启后，启动台可向网址所在站点请求图标。

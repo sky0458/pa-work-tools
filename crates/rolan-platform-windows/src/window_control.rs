@@ -15,6 +15,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowPos, ShowWindow,
 };
 
+/// Release only a gesture still captured by our exact launcher, never a
+/// foreign HWND (including a modal dialog or another one of our surfaces).
+pub fn release_launcher_capture(raw: u64) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+    // SAFETY: GetCapture is specific to the calling UI thread.
+    unsafe {
+        if raw != 0 && GetCapture() == WindowsWindowControl::hwnd(raw) {
+            let _ = ReleaseCapture();
+        }
+    }
+}
+
 /// Query only Ctrl's instantaneous state. Callers restrict this read to a
 /// visible panel's blur/edge gesture; no hook, events, or input history.
 pub fn physical_ctrl_down() -> bool {

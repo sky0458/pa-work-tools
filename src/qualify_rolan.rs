@@ -31,6 +31,8 @@ impl Reopen {
         ensure!(items.len()==1 && items[0].usage.launch_count==0,"dropped item not saved or unexpectedly ran");
         ensure!(self.removed.iter().all(|id|saved.find_item(id).is_none()),"removed item resurrected after reopen");
         ensure!(self.kept.iter().all(|id|saved.find_item(id).is_some()),"wrong items were removed");
+        ensure!(saved.groups.iter().any(|g|g.items.len()==2 && g.items[0].id==self.kept[1] && g.items[1].id==self.kept[0]),
+            "Alt order was not durable at shutdown");
         ensure!(std::fs::read(self.source)?==b"NOT A PROGRAM","removal touched the source shortcut");
         ensure!(saved.settings.summon.desktop_entry_position==Some(self.position),"badge drag did not persist");
         ensure!(!saved.settings.summon.pinned,"unpin did not persist");
@@ -572,6 +574,56 @@ async fn check_removal(badge:&mut Badge,panel:Panel,cx:&mut AsyncApp,raw:u64,roo
     Ok((kept,removed,source))
 }
 
+/// Synthetic GPUI events at actual grid pixels. Exercise the real commit and
+/// cancellation handlers, then transfer foreground to another owned window.
+async fn check_reorder(badge:&mut Badge,panel:Panel,cx:&mut AsyncApp,raw:u64,peer:u64,kept:&[Id;2])->Result<()> {
+    use gpui::{MouseButton,MouseDownEvent,MouseMoveEvent,MouseUpEvent,Modifiers};
+    panel.update(cx,|p,_,cx|{p.grid_bounds_slot().set(None);cx.notify();})?;
+    until(cx,"retained grid did not repaint after removal",|cx|
+        panel.update(cx,|p,_,_|p.grid_bounds_slot().get().is_some() && p.session.query().is_empty())).await?;
+    let (start,to)=panel.update(cx,|p,_,_|{
+        let metrics=p.grid_metrics();
+        let r=p.grid_bounds_slot().get()?;
+        let spot=|i| {
+            let (x,y)=metrics.cell_origin(i);
+            point(r.origin.x+px(x+metrics.cell_width*0.8),r.origin.y+px(y+metrics.cell_height*0.5-p.scroll_top))
+        };
+        Some((spot(0),spot(1)))
+    })?.context("actual grid not painted after removal")?;
+    let modifiers=Modifiers{alt:true,..Default::default()};
+    let any:gpui::AnyWindowHandle=panel.into();
+    any.update(cx,|_,w,cx|{
+        w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent{position:start,pressed_button:None,modifiers}),cx);
+        w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent{
+            button:MouseButton::Left,position:start,modifiers,first_mouse:false,click_count:1,
+        }),cx);
+        w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent{position:to,pressed_button:Some(MouseButton::Left),modifiers}),cx);
+        w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent{position:to,button:MouseButton::Left,modifiers,click_count:1}),cx);
+    })?;
+    let settled=|p:&rolan_ui::RolanApp|!p.reorder_mod_held && p.session.reorder.is_none()
+        && p.drag_hover_group.is_none() && p.session.mode()==rolan_core::session::PanelMode::Browse
+        && !p.jobs.busy && p.jobs.pending.is_none();
+    ensure!(panel.update(cx,|p,_,_|settled(p) && p.store.selected_group().is_some_and(|g|
+        g.items.len()==2 && g.items[0].id==kept[1] && g.items[1].id==kept[0]))?,
+        "Alt drop did not commit exactly once or left an active gesture");
+    for (message,key) in [(WM_CANCELMODE,0),(WM_SYSKEYUP,windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MENU as usize)] {
+        panel.update(cx,|p,_,_|{
+            assert!(p.apply_reorder_modifiers(&modifiers));
+            p.session.begin_reorder(0,(20.,20.));
+            p.drag_hover_group=p.store.selected_group_id();
+        })?;
+        send(raw,message,key,0)?;
+        ensure!(panel.update(cx,|p,_,_|{p.settle_interrupted_layout();settled(p)})?,
+            "launcher kept an interrupted Alt gesture");
+    }
+    focus(peer)?;
+    until(cx,"unpin/blur did not hide after Alt reorder",|_|Ok(foreground(peer) && !visible(raw))).await?;
+    badge_click(badge,panel,cx)?;
+    until(cx,"launcher did not reopen cleanly after Alt reorder",|cx|Ok(open_and_focused(raw)
+        && panel.update(cx,|p,_,_|settled(p))?)).await?;
+    Ok(())
+}
+
 async fn check_pin(badge:&mut Badge,panel:Panel,cx:&mut AsyncApp,raw:u64,peer:u64,probe:&PackageControls)->Result<()>{
     panel.update(cx,|p,_,cx|{
         p.update_settings(|s|{
@@ -720,6 +772,7 @@ pub async fn exercise(main:Workbench,panel:Panel,cx:&mut AsyncApp,root:&Path,pee
     let launcher=check_destination(&mut badge,panel,main,cx,peer).await?;
     let drop_group=check_file_drop(panel,cx,root).await?;
     let (kept,removed,source)=check_removal(&mut badge,panel,cx,launcher,root,&probe).await?;
+    check_reorder(&mut badge,panel,cx,launcher,peer,&kept).await?;
     check_pin(&mut badge,panel,cx,launcher,peer,&probe).await?;
 
     // The extra pin/foreground tests must not consume the old Ctrl contract.

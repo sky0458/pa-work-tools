@@ -177,6 +177,9 @@ pub struct RolanApp {
     pub installed_apps: Vec<InstalledApp>,
     /// 排序修饰键是否按住（mac=⌘ / win=Alt，PRD §5.1.3b）
     pub reorder_mod_held: bool,
+    // GPUI may synthesize Click after Up or after Alt has already been
+    // released. The press, not the current modifier, owns that click.
+    reorder_press: bool,
     blur_hold: crate::blur_hold::BlurHold,
     /// 面板窗口的原生句柄（Windows 为 HWND），由组合根在窗口创建后写入
     pub native_window: Option<u64>,
@@ -215,15 +218,15 @@ pub struct RolanApp {
     grid_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// 组签窗口坐标（拖到组签移组）
     tab_bounds: Rc<RefCell<Vec<(Id, Bounds<Pixels>)>>>,
-    grid_columns: usize,
-    /// justified 后的实际单元格宽
-    grid_cell_width: f32,
+    /// Last measured viewport of the shared launcher grid (logical pixels).
+    grid_available_width: Option<f32>,
     /// 最近一次网格视口高度
     pub grid_viewport_h: f32,
     /// 拖拽时悬停的目标分组（组签高亮）
     pub drag_hover_group: Option<Id>,
     /// 图标文件路径备忘录（cache_key → path）
     pub(crate) icon_file_memo: HashMap<String,Option<PathBuf>>,
+    pub(crate) grid_icon_revision: u64,
 }
 
 impl RolanApp {
@@ -252,6 +255,7 @@ impl RolanApp {
             system_is_dark,
             installed_apps: Vec::new(),
             reorder_mod_held: false,
+            reorder_press: false,
             blur_hold:crate::blur_hold::BlurHold::Off,
             native_window: None,
             favicon_switch: None,
@@ -272,11 +276,11 @@ impl RolanApp {
             shortcuts_suspended:false,recording_item:false,hotkey_host:None,
             grid_bounds: Rc::new(Cell::new(None)),
             tab_bounds: Rc::new(RefCell::new(Vec::new())),
-            grid_columns: 6,
-            grid_cell_width: 82.0,
+            grid_available_width: None,
             grid_viewport_h: 400.0,
             drag_hover_group: None,
             icon_file_memo: HashMap::new(),
+            grid_icon_revision: 0,
         };
         // 面板初始为隐藏：窗口先离屏渲染一次（PRD §5.1.7），
         // 由组合根决定是立刻呼出还是保持隐藏（`--autostart`）。
@@ -450,6 +454,9 @@ impl RolanApp {
             return;
         }
         let after = self.store.settings().clone();
+        if after.general.layout_locked && !before.general.layout_locked {
+            self.end_layout_gesture();
+        }
         if after.appearance != before.appearance {
             self.refresh_theme();
         }
@@ -665,6 +672,7 @@ impl RolanApp {
     ///
     /// 本次显示期间启动过项目就不归还（让新进程拿焦点）。
     pub fn hide_panel(&mut self) -> Option<u64> {
+        self.end_layout_gesture();
         self.clear_blur_hold();
         self.end_item_capture();
         self.context_menu = None;
@@ -748,8 +756,6 @@ impl RolanApp {
         }else{self.store.selected_group()?.items.get(index).map(|item|item.id.clone())}
     }
     pub fn cells_range(&mut self,range:std::ops::Range<usize>) -> Vec<CellView> {
-        let allow_favicon = self.store.settings().general.fetch_favicons;
-        let icon_pixels = self.theme.icon_size.pixel_request(2.0);
         match self.session.mode() {
             PanelMode::Search => {
                 let hits: Vec<_> = self.session.hits().get(range).unwrap_or_default().to_vec();
@@ -772,81 +778,83 @@ impl RolanApp {
                     })
                     .collect()
             }
-            _ => {
-                let items: Vec<_> = self
-                    .store
-                    .selected_group()
-                    .map(|g| g.items.get(range).unwrap_or_default().to_vec())
-                    .unwrap_or_default();
-                items
-                    .into_iter()
-                    .map(|item| {
-                        let icon = item
-                            .system_action
-                            .map(SystemAction::icon_name)
-                            .unwrap_or_else(|| icons::fallback_icon_for(item.kind));
-                        let icon_file=if item.needs_review || item.is_broken() || item.target.starts_with(r"\\") || matches!(item.kind,ItemKind::Url|ItemKind::SystemAction|ItemKind::ShellUri) && item.custom_icon.is_none(){None}
-                        else {self.resolve_icon_file(&IconRequest::from_item(&item,icon_pixels))};
-                        let hotkey_label = item.hotkey.map(|hk| hk.display());
-                        CellView {
-                            item_id: item.id.clone(),
-                            name: item.name.clone(),
-                            subtitle: item.subtitle().to_string(),
-                            kind: item.kind,
-                            broken: item.is_broken(),
-                            icon,
-                            icon_file,
-                            hotkey_label,
-                            from_installed: false,
-                            favicons: rolan_platform::icon::favicon_urls_for_target(
-                                allow_favicon,
-                                item.kind,
-                                &item.target,
-                            ),
-                        }
-                    })
-                    .collect()
-            }
+            _ => self.group_cells_range(range),
         }
     }
 
-    /// 当前网格度量（列数随宽度自适应，PRD §5.1.4）。
+    /// The selected saved group in its stored order, regardless of the other
+    /// window's current search. Request icons only for the projected cells.
+    pub fn group_cells_range(&mut self, range: std::ops::Range<usize>) -> Vec<CellView> {
+        if self.restricted() {
+            return Vec::new();
+        }
+        let allow_favicon = self.store.settings().general.fetch_favicons;
+        let icon_pixels = self.theme.icon_size.pixel_request(2.0);
+        let db=self.store.database();
+        let Some(group)=db.selected_group.as_ref().and_then(|id|db.group_index(id))else{return Vec::new();};
+        let end=range.end.min(db.groups[group].items.len());
+        let mut cells=Vec::with_capacity(end.saturating_sub(range.start));
+        for index in range.start..end {
+            let item=&self.store.groups()[group].items[index];
+            let icon=item.system_action.map(SystemAction::icon_name)
+                .unwrap_or_else(||icons::fallback_icon_for(item.kind));
+            let broken=item.is_broken();
+            let request=(!item.needs_review && !broken && !item.target.starts_with(r"\\") &&
+                (!matches!(item.kind,ItemKind::Url|ItemKind::SystemAction|ItemKind::ShellUri) || item.custom_icon.is_some()))
+                .then(||IconRequest::from_item(item,icon_pixels));
+            let mut cell=CellView {
+                subtitle:item.subtitle().to_owned(),
+                favicons:rolan_platform::icon::favicon_urls_for_target(allow_favicon,item.kind,&item.target),
+                item_id:item.id.clone(),
+                name:item.name.clone(),
+                kind:item.kind,
+                broken,
+                icon,
+                icon_file:None,
+                hotkey_label:item.hotkey.map(|hk|hk.display()),
+                from_installed:false,
+            };
+            cell.icon_file=request.as_ref().and_then(|request|self.resolve_icon_file(request));
+            cells.push(cell);
+        }
+        cells
+    }
+
+    /// Current launcher geometry for both surfaces. Before the first viewport
+    /// is measured, use its persisted width minus the two 1-DIP root borders.
+    /// The workbench width must never change the number or position of cells.
     pub fn grid_metrics(&self) -> GridMetrics {
-        let (_, cell_h) = self.theme.cell_size();
-        GridMetrics {
-            cell_width: self.grid_cell_width.max(1.0),
-            cell_height: f32::from(cell_h),
-            gap_x: tokens::GRID_GAP,
-            gap_y: tokens::GRID_GAP,
-            padding_x: tokens::PANEL_PADDING,
-            padding_y: tokens::PANEL_PADDING,
-            columns: self.grid_columns.max(1),
-        }
+        self.grid_metrics_for_width(self.grid_available_width
+            .unwrap_or_else(|| (self.store.settings().panel.width - 2.).max(1.)))
     }
 
-    /// 根据容器宽度更新列数与摊宽后的单元格宽。
-    pub fn update_columns(&mut self, available_width: f32) -> bool {
+    fn grid_metrics_for_width(&self, available_width: f32) -> GridMetrics {
         let (cell_w, cell_h) = self.theme.cell_size();
-        let mut m = GridMetrics::justified(
-            available_width,
-            f32::from(cell_w),
-            f32::from(cell_h),
-            tokens::GRID_GAP,
-            tokens::PANEL_PADDING,
-            tokens::GRID_MAX_STRETCH,
+        let mut metrics = GridMetrics::justified(
+            available_width, f32::from(cell_w), f32::from(cell_h),
+            tokens::GRID_GAP, tokens::PANEL_PADDING, tokens::GRID_MAX_STRETCH,
         );
-        if self.store.settings().appearance.layout==rolan_core::model::LayoutDirection::Vertical{
-            m.columns=1;
-            m.cell_width=(available_width-2.*tokens::PANEL_PADDING).max(1.);
+        if self.store.settings().appearance.layout == rolan_core::model::LayoutDirection::Vertical {
+            metrics.columns = 1;
+            metrics.cell_width = (available_width - 2. * tokens::PANEL_PADDING).max(1.);
         }
-        if m.columns == self.grid_columns
-            && (m.cell_width - self.grid_cell_width).abs() < 0.25
-        {
+        metrics
+    }
+
+    pub fn update_columns(&mut self, available_width: f32) -> bool {
+        if !available_width.is_finite() || available_width <= 0. {
             return false;
         }
-        self.grid_columns = m.columns;
-        self.grid_cell_width = m.cell_width;
-        true
+        let before = self.grid_metrics();
+        let after = self.grid_metrics_for_width(available_width);
+        self.grid_available_width = Some(available_width);
+        before.columns != after.columns || (before.cell_width - after.cell_width).abs() >= 0.25
+    }
+
+    /// Changes only when a new shell icon is ready, so the workbench can
+    /// invalidate once per batch without repainting on unrelated replies.
+    pub fn grid_icon_revision(&self) -> u64 {
+        self.grid_icon_revision
     }
 
     /// 记录网格视口高度（滚动用）。
@@ -903,15 +911,43 @@ impl RolanApp {
 
     /// 从修饰键更新排序模式。返回是否需要重绘。
     pub fn apply_reorder_modifiers(&mut self, mods: &Modifiers) -> bool {
-        if self.store.settings().general.layout_locked{return false;}
         let held = reorder_modifier_held(mods.alt, mods.platform, is_mac_host());
-        if held == self.reorder_mod_held {
-            // 仍同步 session（搜索态可能拒绝进入）
-            let _ = self.session.set_reorder_mode(held);
+        if !held || self.store.settings().general.layout_locked || self.restricted()
+            || self.screen != Screen::Panel || self.session.mode() == PanelMode::Search {
+            return self.end_layout_gesture();
+        }
+        let changed = self.session.set_reorder_mode(true);
+        if !self.reorder_mod_held && self.session.mode() == PanelMode::Reorder {
+            self.reorder_mod_held = true;
+            crate::window::watch_reorder(self.native_window);
+        }
+        changed
+    }
+
+    pub fn settle_interrupted_layout(&mut self) -> bool {
+        crate::window::interrupted(self.native_window) && self.end_layout_gesture()
+    }
+
+    /// A single end path owns every reorder-only bit. Do not touch a Ctrl
+    /// drop hold, a pin, or a search. A successful drop retires the gesture
+    /// even when Alt-up subsequently goes to another application.
+    pub fn end_layout_gesture(&mut self) -> bool {
+        if !self.reorder_mod_held && self.session.reorder.is_none()
+            && self.session.mode() != PanelMode::Reorder && self.drag_hover_group.is_none() {
             return false;
         }
-        self.reorder_mod_held = held;
-        self.session.set_reorder_mode(held)
+        crate::window::watch_reorder(None);
+        self.reorder_mod_held = false;
+        self.drag_hover_group = None;
+        let dragging = self.session.reorder.is_some();
+        self.session.set_reorder_mode(false);
+        self.session.cancel_reorder();
+        if dragging {
+            if let Some(raw) = self.native_window {
+                rolan_platform_windows::window_control::release_launcher_capture(raw);
+            }
+        }
+        true
     }
 
     /// 把窗口坐标换算成网格局部坐标。
@@ -1514,6 +1550,7 @@ impl RolanApp {
                     .show(handle, rolan_platform::ShowMode::NoActivate);
             }
             DockAction::Conceal(rect) => {
+                self.end_layout_gesture();
                 self.clear_blur_hold();
                 self.clear_transient_toast();
                 self.session.note_launch();self.session.hide();
@@ -1551,9 +1588,10 @@ impl RolanApp {
 
     #[doc(hidden)]
     pub fn observe_blur_modifier(&mut self,active:bool,ctrl:bool)->bool{
+        let ended = !active && self.end_layout_gesture();
         if active || !self.eligible_for_automatic_blur(){
             self.clear_blur_hold();
-            return false;
+            return ended;
         }
         if ctrl {
             if !self.blur_hold.active(){
@@ -1564,7 +1602,7 @@ impl RolanApp {
                 }
                 rolan_platform_windows::wake();
             }
-            return false;
+            return ended;
         }
         self.session.note_launch(); // Blur must not reactivate the pre-drop window.
         self.hide_panel();
@@ -1631,10 +1669,8 @@ impl RolanApp {
             event.modifiers.platform,
             is_mac_host(),
         );
-        if reorder_now && !self.store.settings().general.layout_locked {
-            self.reorder_mod_held = true;
-            let _ = self.session.set_reorder_mode(true);
-        }
+        self.apply_reorder_modifiers(&event.modifiers);
+        self.reorder_press = reorder_now && self.session.mode() == PanelMode::Reorder;
         if multi {
             self.session.toggle_select(index);
         } else if event.modifiers.shift {
@@ -1651,7 +1687,7 @@ impl RolanApp {
     }
 
     pub fn on_cell_click(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.session.mode() == PanelMode::Reorder {
+        if self.reorder_press || self.session.mode() == PanelMode::Reorder || !self.session.is_visible() {
             return;
         }
         self.activate_index(index);
@@ -1674,9 +1710,9 @@ impl RolanApp {
                 )
             {
                 if let Some(index) = metrics.hit_test(point, count) {
-                    self.reorder_mod_held = true;
-                    let _ = self.session.set_reorder_mode(true);
+                    self.apply_reorder_modifiers(&event.modifiers);
                     if self.session.mode() == PanelMode::Reorder {
+                        self.reorder_press = true;
                         self.session.begin_reorder(index, point);
                         dirty = true;
                     }
@@ -1743,9 +1779,9 @@ impl RolanApp {
                         if n > 0 {
                             self.info(format!("已移动 {n} 项到目标分组"));
                         }
-                        self.session.cancel_reorder();
-                        self.drag_hover_group = None;
+                        self.end_layout_gesture();
                         self.session.clear_selection();
+                        self.save_if_changed(false);
                         cx.notify();
                         return;
                     }
@@ -1764,8 +1800,8 @@ impl RolanApp {
                     }
                 }
             }
-            self.session.cancel_reorder();
-            self.drag_hover_group = None;
+            self.end_layout_gesture();
+            self.save_if_changed(false);
             dirty = true;
         }
         if self.session.marquee.is_some() {
@@ -1815,9 +1851,10 @@ impl RolanApp {
         event: &ModifiersChangedEvent,
         cx: &mut Context<Self>,
     ) {
-        if self.screen==Screen::Panel && !self.restricted() && self.jobs.pending.is_none() && self.apply_reorder_modifiers(&event.modifiers) {
-            cx.notify();
-        }
+        let changed = if self.jobs.pending.is_some() || self.overlay.is_some() {
+            self.end_layout_gesture()
+        } else { self.apply_reorder_modifiers(&event.modifiers) };
+        if changed { cx.notify(); }
     }
 
     pub fn hotkey_focus_handle(&self) -> FocusHandle { self.hotkey_focus.clone() }

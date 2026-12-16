@@ -185,3 +185,33 @@ pub async fn exercise(main:WindowHandle<Home>,panel:Panel,cx:&mut AsyncApp,home:
     ensure!(unsafe{IsWindowVisible(launcher as HWND)==0},"tray keyboard toggle left the launcher visible");
     Ok("Native notification-area v4: real icon, synchronous callback returns, one native menu, Escape/reopen, Workbench command, TaskbarCreated re-add, pointer/keyboard toggle; legacy protocol separately unit-verified".into())
 }
+
+/// Last step in the shipping binary: the same menu used for Workbench, but
+/// invoke the actual Quit row. Only the host may tear down after a durable ACK.
+pub async fn quit(main:WindowHandle<Home>,panel:Panel,cx:&mut AsyncApp,home:u64)->Result<()>{
+    let icon=panel.update(cx,|p,_,_|p.services.tray.shell_registration())?.context("tray unavailable before Quit")?;
+    let (hwnd,_)=owned(home)?;
+    ensure!(unsafe{IsWindowVisible(hwnd)==0},"Quit needs a hidden Workbench");
+    cycle_context(icon.hwnd,cx).await?;
+    invoke_native_menu_item(icon.hwnd,"退出")?;
+    close_context(icon.hwnd,cx).await?;
+    let mut selected=None;
+    wait(cx,Duration::from_secs(2),"native Quit was not dispatched",|cx|{
+        let batch=commands(panel,cx)?;
+        ensure!(!batch.iter().any(|c|matches!(c,TrayCommand::Workbench|TrayCommand::Toggle|TrayCommand::Restart)),
+            "Quit also restored, toggled or restarted");
+        selected=crate::exit_request(&batch,&[]);
+        Ok(selected.is_some())
+    }).await?;
+    ensure!(selected==Some(TrayCommand::Quit),"native Quit did not map to Quit");
+    let ok=main.update(cx,|h,w,cx|{
+        h.tray(selected.unwrap(),w,cx);
+        // Late messages already present in a queue must not resurrect a view.
+        h.tray(TrayCommand::Workbench,w,cx);
+        h.tray(TrayCommand::Presence(false),w,cx);
+        h.tray(TrayCommand::Restart,w,cx);
+        h.quit && !h.shown && !h.restart.load(std::sync::atomic::Ordering::Acquire)
+    })?;
+    ensure!(ok && unsafe{IsWindowVisible(hwnd)==0},"native Quit restored the Workbench");
+    Ok(())
+}

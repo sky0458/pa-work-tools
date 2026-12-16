@@ -91,6 +91,156 @@ impl Render for TabDrag{
     }
 }
 
+/// The launcher's icon tile, independent of window ownership and gestures.
+pub fn launcher_tile(
+    cell: &CellView,
+    theme: crate::theme::UiTheme,
+    metrics: rolan_core::reorder::GridMetrics,
+    style: CellStyleFlags,
+) -> gpui::Div {
+    let icon_px = f32::from(theme.icon_dip());
+    let name_below = theme.name_position == NamePosition::Below;
+    let show_name = theme.name_position != NamePosition::Hidden;
+    let text_color = if cell.broken {
+        theme.text_disabled()
+    } else {
+        theme.text_primary()
+    };
+
+    let glyph_color = if cell.broken {
+        theme.text_disabled()
+    } else {
+        theme.accent()
+    };
+    let has_real_icon = cell.icon_file.is_some();
+    let glyph: gpui::AnyElement = if let Some(path) = &cell.icon_file {
+        img(path.clone())
+            .w(px(icon_px))
+            .h(px(icon_px))
+            .into_any_element()
+    } else if cell.favicons.is_empty() {
+        svg()
+            .path(icons::icon_path(cell.icon))
+            .w(px(icon_px * 0.55))
+            .h(px(icon_px * 0.55))
+            .text_color(glyph_color)
+            .into_any_element()
+    } else {
+        RolanApp::favicon_chain_element(&cell.favicons, icon_px, glyph_color, cell.icon)
+    };
+    let icon = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(px(icon_px))
+        .h(px(icon_px))
+        .rounded(radius_cell())
+        // 有真实图标时不画灰底板
+        .when(!has_real_icon, |el| el.bg(theme.cell_bg()))
+        .text_color(glyph_color)
+        .child(glyph);
+
+    let label_budget = ((metrics.cell_width - 8.0) / 7.0).floor().max(4.0) as usize;
+    let display_name = middle_truncate(&cell.name, label_budget);
+
+    let mut label_children: Vec<gpui::AnyElement> = Vec::new();
+    if show_name {
+        label_children.push(
+            div()
+                .max_w(px(metrics.cell_width - 8.0))
+                .text_size(px(11.5))
+                .text_color(text_color)
+                .when(name_below, |el| el.text_center())
+                .child(display_name)
+                .into_any_element(),
+        );
+        if !name_below {
+            label_children.push(
+                div()
+                    .max_w(px(metrics.cell_width - 8.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.text_secondary())
+                    .child(middle_truncate(&cell.subtitle, label_budget + 4))
+                    .into_any_element(),
+            );
+        }
+    }
+
+    let inner = if name_below {
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(space(1.0))
+            .child(icon)
+            .children(label_children)
+            .into_any_element()
+    } else {
+        div()
+            .flex()
+            .items_center()
+            .gap(space(2.0))
+            .child(icon)
+            .child(div().flex().flex_col().children(label_children))
+            .into_any_element()
+    };
+
+    div()
+        .w(px(metrics.cell_width))
+        .h(px(metrics.cell_height))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(radius_cell())
+        .cursor_pointer()
+        .opacity(style.opacity())
+        .when(style.show_hover_fill(), |el| el.bg(theme.cell_hover()))
+        .when(style.show_selection_ring(), |el| {
+            el.bg(theme.cell_selected_fill())
+                .border_1()
+                .border_color(theme.accent())
+        })
+        .when(style.show_focus_ring(), |el| {
+            el.border_2().border_color(theme.accent())
+        })
+        .when(style.show_dashed_reorder(), |el| {
+            el.border_1().border_dashed().border_color(theme.separator())
+        })
+        .when(style.dragging, |el| el.shadow_md())
+        .child(inner)
+        // 断链角标右下角
+        .when(cell.broken, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .right(px(4.0))
+                    .bottom(px(4.0))
+                    .child(
+                        svg()
+                            .path(icons::icon_path("broken-link"))
+                            .w(px(12.0))
+                            .h(px(12.0))
+                            .text_color(theme.danger()),
+                    ),
+            )
+        })
+        // 单项热键键帽（右下角；与断链不叠时优先热键）
+        .when_some(cell.hotkey_label.clone(), |el, keys| {
+            el.child(
+                div()
+                    .absolute()
+                    .right(px(3.0))
+                    .bottom(px(3.0))
+                    .px(px(3.0))
+                    .rounded(radius_keycap())
+                    .bg(theme.cell_hover())
+                    .text_size(px(9.0))
+                    .text_color(theme.text_secondary())
+                    .child(keys),
+            )
+        })
+}
+
 impl Render for RolanApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.arm_toast_expiry(cx);
@@ -811,7 +961,7 @@ impl RolanApp {
                     x += drag_offset.0;
                     y += drag_offset.1;
                 }
-                self.render_cell(index, cell, x, y - scroll_top, is_dragged, cx)
+                self.render_cell(index, cell, metrics, (x, y - scroll_top), is_dragged, cx)
             }))
             .children(marquee.map(|(x, y, w, h)| {
                 div()
@@ -833,13 +983,12 @@ impl RolanApp {
         &self,
         index: usize,
         cell: &CellView,
-        x: f32,
-        y: f32,
+        metrics: rolan_core::reorder::GridMetrics,
+        (x, y): (f32,f32),
         is_dragged: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = self.theme;
-        let metrics = self.grid_metrics();
         let selected = self.session.is_selected(index);
         let hovered = self.session.hovered() == Some(index);
         let focused = self.session.mode() == PanelMode::Search && self.session.cursor() == index;
@@ -852,151 +1001,11 @@ impl RolanApp {
             reorder_mode,
             dragging: is_dragged,
         };
-        let icon_px = f32::from(theme.icon_dip());
-        let name_below = theme.name_position == NamePosition::Below;
-        let show_name = theme.name_position != NamePosition::Hidden;
-        let text_color = if cell.broken {
-            theme.text_disabled()
-        } else {
-            theme.text_primary()
-        };
-
-        let glyph_color = if cell.broken {
-            theme.text_disabled()
-        } else {
-            theme.accent()
-        };
-        let has_real_icon = cell.icon_file.is_some();
-        let glyph: gpui::AnyElement = if let Some(path) = &cell.icon_file {
-            img(path.clone())
-                .w(px(icon_px))
-                .h(px(icon_px))
-                .into_any_element()
-        } else if cell.favicons.is_empty() {
-            svg()
-                .path(icons::icon_path(cell.icon))
-                .w(px(icon_px * 0.55))
-                .h(px(icon_px * 0.55))
-                .text_color(glyph_color)
-                .into_any_element()
-        } else {
-            Self::favicon_chain_element(&cell.favicons, icon_px, glyph_color, cell.icon)
-        };
-        let icon = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(icon_px))
-            .h(px(icon_px))
-            .rounded(radius_cell())
-            // 有真实图标时不画灰底板
-            .when(!has_real_icon, |el| el.bg(theme.cell_bg()))
-            .text_color(glyph_color)
-            .child(glyph);
-
-        let label_budget = ((metrics.cell_width - 8.0) / 7.0).floor().max(4.0) as usize;
-        let display_name = middle_truncate(&cell.name, label_budget);
-
-        let mut label_children: Vec<gpui::AnyElement> = Vec::new();
-        if show_name {
-            label_children.push(
-                div()
-                    .max_w(px(metrics.cell_width - 8.0))
-                    .text_size(px(11.5))
-                    .text_color(text_color)
-                    .when(name_below, |el| el.text_center())
-                    .child(display_name)
-                    .into_any_element(),
-            );
-            if !name_below {
-                label_children.push(
-                    div()
-                        .max_w(px(metrics.cell_width - 8.0))
-                        .text_size(px(11.0))
-                        .text_color(theme.text_secondary())
-                        .child(middle_truncate(&cell.subtitle, label_budget + 4))
-                        .into_any_element(),
-                );
-            }
-        }
-
-        let inner = if name_below {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(space(1.0))
-                .child(icon)
-                .children(label_children)
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .items_center()
-                .gap(space(2.0))
-                .child(icon)
-                .child(div().flex().flex_col().children(label_children))
-                .into_any_element()
-        };
-
-        div()
+        launcher_tile(cell, theme, metrics, style)
             .id(("cell", index))
             .absolute()
             .left(px(x))
             .top(px(y))
-            .w(px(metrics.cell_width))
-            .h(px(metrics.cell_height))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(radius_cell())
-            .cursor_pointer()
-            .opacity(style.opacity())
-            .when(style.show_hover_fill(), |el| el.bg(theme.cell_hover()))
-            .when(style.show_selection_ring(), |el| {
-                el.bg(theme.cell_selected_fill())
-                    .border_1()
-                    .border_color(theme.accent())
-            })
-            .when(style.show_focus_ring(), |el| {
-                el.border_2().border_color(theme.accent())
-            })
-            .when(style.show_dashed_reorder(), |el| {
-                el.border_1().border_dashed().border_color(theme.separator())
-            })
-            .when(is_dragged, |el| el.shadow_md())
-            .child(inner)
-            // 断链角标右下角
-            .when(cell.broken, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .right(px(4.0))
-                        .bottom(px(4.0))
-                        .child(
-                            svg()
-                                .path(icons::icon_path("broken-link"))
-                                .w(px(12.0))
-                                .h(px(12.0))
-                                .text_color(theme.danger()),
-                        ),
-                )
-            })
-            // 单项热键键帽（右下角；与断链不叠时优先热键）
-            .when_some(cell.hotkey_label.clone(), |el, keys| {
-                el.child(
-                    div()
-                        .absolute()
-                        .right(px(3.0))
-                        .bottom(px(3.0))
-                        .px(px(3.0))
-                        .rounded(radius_keycap())
-                        .bg(theme.cell_hover())
-                        .text_size(px(9.0))
-                        .text_color(theme.text_secondary())
-                        .child(keys),
-                )
-            })
             // 搜索态的 Ctrl+N 键帽提示
             .when_some(
                 (self.session.mode() == PanelMode::Search)

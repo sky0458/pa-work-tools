@@ -1,15 +1,24 @@
 //! MSTSC owns this controller. No launcher or global appearance setting writes here.
 use serde::{Serialize,Deserialize};
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all="snake_case")]
+pub enum LeftClick {
+    #[default] Workbench,
+    QuickLauncher,
+    Remote,
+}
+
 #[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(default,deny_unknown_fields)]
 pub struct Options {
+    pub left_click:LeftClick,
     pub global_hotkeys:bool,
     pub always_show_tabs:bool,
     pub floating_opacity_percent:u8,
     pub position:Option<(i32,i32)>,
 }
 impl Default for Options {
-    fn default()->Self { Self {global_hotkeys:true,always_show_tabs:false,floating_opacity_percent:50,position:None} }
+    fn default()->Self { Self {left_click:LeftClick::Workbench,global_hotkeys:true,always_show_tabs:false,floating_opacity_percent:50,position:None} }
 }
 impl Options {
     pub fn validate(&self)->anyhow::Result<()>{
@@ -34,7 +43,7 @@ type Point=(i32,i32);
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum HoverArea { Ball, Sessions }
 #[derive(Clone,Debug,Eq,PartialEq)]
-pub enum Action {Pointer(HoverArea,bool),Press,Menu,Top,Home,Host,Close,Quit,Pick(String),Position(Point),Tick(Instant),Rows(Vec<(String,String)>)}
+pub enum Action {Pointer(HoverArea,bool),Press,Menu,Top,Open(LeftClick),Home,Host,Close,Quit,Pick(String),Position(Point),Tick(Instant),Rows(Vec<(String,String)>)}
 static QUEUE:Mutex<Vec<Action>>=Mutex::new(vec![]);
 fn emit(action:Action){QUEUE.lock().unwrap_or_else(|e|e.into_inner()).push(action);wake();}
 pub fn native_presence(area:HoverArea,inside:bool){emit(Action::Pointer(area,inside));}
@@ -318,7 +327,7 @@ impl Deck {
                         self.drag=None;
                         if moved{return self.live_position.map(Action::Position);}
                         self.collapse();
-                        return Some(Action::Home);
+                        return Some(Action::Open(self.prefs.left_click));
                     }
                 }
                 if self.menu_open{
@@ -374,6 +383,36 @@ impl Deck {
         }
         Ok(())
     }
+    /// Drive the real ball only after it has painted, without injecting
+    /// global mouse input or scanning a user's remote sessions.
+    pub async fn check_left(&mut self, cx: &mut AsyncApp, destination: LeftClick) -> Result<LeftClick> {
+        let prefs = Options { left_click: destination, ..Options::default() };
+        self.configure(true, &prefs);
+        self.paint_native(cx, false)?;
+        cx.background_executor().timer(Duration::from_millis(120)).await;
+        let _ = collect();
+        let r = self.ball.current.context("RDP ball not visible")?.0;
+        let center = (r.width()/2 | ((r.height()/2)<<16)) as isize;
+        // SAFETY: this is the disposable controller's own UI-thread HWND.
+        unsafe {
+            let h = self.ball.hwnd as HWND;
+            SendMessageW(h, WM_MOUSEMOVE, 0, center);
+            SendMessageW(h, WM_LBUTTONDOWN, 1, center);
+            SendMessageW(h, WM_LBUTTONUP, 0, center);
+        }
+        for event in collect() { self.react(event); }
+        ensure!(self.drag.is_some(), "RDP left press not delivered");
+        self.paint_native(cx, false)?;
+        let deadline = self.armed.context("no drag timer armed")?;
+        let action = self.react(Action::Tick(deadline));
+        ensure!(action == Some(Action::Open(destination)) && !self.list_open(),
+            "ball release did not route the configured left action: {action:?}");
+        self.configure(false, &Options::default());
+        self.paint_native(cx, false)?;
+        let Some(Action::Open(target)) = action else { unreachable!() };
+        Ok(target)
+    }
+
     /// Exercise the same placement and region code that serves actual users.
     pub fn smoke(&mut self,cx:&mut AsyncApp)->Result<Vec<String>>{
         let mut initial=Options::default();
@@ -460,6 +499,17 @@ mod tests{
     fn screen(left:i32,scale:f32)->MonitorInfo{
         let bounds=Rect::from_size(left,0,1600,900);
         MonitorInfo{key:left.to_string(),monitor_rect:bounds,work_rect:bounds,scale,is_primary:left==0}
+    }
+    #[test] fn legacy_left_click_and_persisted_named_choices_are_independent_of_hover(){
+        let old:Options=serde_json::from_str(r#"{"always_show_tabs":true,"position":[-400,76]}"#).unwrap();
+        assert_eq!(old.left_click,LeftClick::Workbench);
+        for left_click in [LeftClick::Workbench,LeftClick::QuickLauncher,LeftClick::Remote] {
+            let o=Options{left_click,..old.clone()};
+            let v=serde_json::to_vec(&o).unwrap();
+            let round:Options=serde_json::from_slice(&v).unwrap();
+            assert_eq!(round,o);
+        }
+        assert!(serde_json::from_str::<Options>(r#"{"left_click":"quit"}"#).is_err());
     }
     #[test] fn drag_preempts_list_refresh_but_no_duplicate_timer(){
         let now=Instant::now();

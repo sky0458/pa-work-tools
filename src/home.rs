@@ -11,9 +11,30 @@ use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},collections::BTreeSet};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use rolan_platform_windows::{wake,backdrop::transparency_allowed};
 
+#[path = "home_vault.rs"]
+mod vault_ui;
+use vault_ui::{CatalogEdit, Picker};
+
 pub type Panel=WindowHandle<RolanApp>;
 type Ctx<'a>=Context<'a,Home>;
-const PAGES:[(&str,&str);5]=[("launcher","启动台"),("remote","远程会话"),("wheel","罗技设备"),("power","保持唤醒"),("settings","设置")];
+type GridProbe=std::rc::Rc<std::cell::RefCell<[Option<(Id,gpui::Bounds<gpui::Pixels>)>;3]>>;
+const PAGES:[(&str,&str);5]=[("remote","远程会话"),("launcher","启动台"),("wheel","罗技设备"),("power","保持唤醒"),("settings","设置")];
+fn initial_page(prefs: &Settings) -> &'static str {
+    PAGES.iter().find(|v| prefs.remember_page && v.0 == prefs.last_page).map_or(PAGES[0].0, |p|p.0)
+}
+#[test]
+fn remote_is_first_unless_the_user_explicitly_remembers_a_known_page() {
+    let mut prefs = Settings::default();
+    assert_eq!(initial_page(&prefs), "remote");
+    assert_eq!(PAGES[1].0, "launcher");
+    prefs.last_page = "launcher".into();
+    assert_eq!(initial_page(&prefs), "remote");
+    prefs.remember_page = true;
+    assert_eq!(initial_page(&prefs), "launcher");
+    prefs.last_page = "unknown".into();
+    assert_eq!(initial_page(&prefs), "remote");
+}
+
 fn page_name(key:&str)->&'static str{PAGES.iter().find(|(k,_)|*k==key).map_or("启动台",|p|p.1)}
 const KEYS:[(&str,&str);10]=[
     ("home","主窗"),("launcher","召唤启动台"),("settings","设置"),("remote","远程会话"),("host","本机桌面"),
@@ -24,12 +45,13 @@ const SWITCHES:[(&str,&str);5]=[("dry_run","只读演练"),("auto_repair_enabled
 
 #[derive(Clone)]
 enum Editor {
+    Catalog(CatalogEdit),
     Profile(Option<Profile>),RemoveProfile(Profile),ImportProfiles(Vault),ExportProfiles,BindCredential(Profile),UnbindCredential(Profile),
     Power,Tune,Hotkey(String),Group(Option<Id>),Url,Accent,Previous,Migration(migration::Preview),Defaults,
 }
-struct Form {mode:Editor,title:String,fields:Vec<(String,Entity<Field>)>,flags:Vec<(String,bool)>}
+struct Form {mode:Editor,picker:Picker,title:String,fields:Vec<(String,Entity<Field>)>,flags:Vec<(String,bool)>}
 impl Form {
-    fn new(title:&str,mode:Editor)->Self{Self{title:title.into(),mode,fields:vec![],flags:vec![]}}
+    fn new(title:&str,mode:Editor)->Self{Self{title:title.into(),mode,picker:Picker::default(),fields:vec![],flags:vec![]}}
     fn field(mut self,cx:&mut Ctx<'_>,name:&str,value:impl Into<String>)->Self{
         let value=value.into();
         self.fields.push((name.into(),cx.new(|cx|Field::new(name,value,cx))));self
@@ -56,15 +78,16 @@ pub struct Home {
     status:String,rev:u64,os_login:bool,busy:bool,
     glass:bool,monitor:Value,vault:Snapshot,remote_page:RemotePage,refresh_epoch:u64,form:Option<Form>,selected:BTreeSet<Id>,
     sources:migration::Sources,dirty_position:Option<(i32,i32)>,
+    grid_probe:Option<GridProbe>,
 }
 fn native(win:&Window)->windows_sys::Win32::Foundation::HWND{rolan_ui::window::native_handle(win).unwrap_or_default() as _}
 impl Home {
     pub fn new(desk:Arc<Desk>,panel:Panel,restart:Arc<AtomicBool>,sources:migration::Sources,cx:&mut Ctx<'_>)->Self{
         let (prefs,login,rev,status)={let rt=desk.locked();(rt.prefs.clone(),rt.login_only,rt.revision,rt.error.clone().unwrap_or_default())};
-        let page=if prefs.remember_page{PAGES.iter().find(|v|v.0==prefs.last_page).map_or("launcher",|p|p.0)}else{"launcher"};
+        let page=initial_page(&prefs);
         let alpha=prefs.controller.floating_opacity_percent;
         Self{desk,panel,prefs,login,shown:false,pending_refresh:true,quit:false,restart,page,focus:cx.focus_handle(),capture_focus:cx.focus_handle(),recording:false,capture_waiting:false,status,rev,os_login:login_enabled(),
-            busy:false,glass:false,monitor:Value::Null,vault:Snapshot::default(),remote_page:RemotePage::Saved,refresh_epoch:0,form:None,selected:BTreeSet::new(),sources,alpha,dirty_position:None,display_changed:false,tray_ready:false}
+            busy:false,glass:false,monitor:Value::Null,vault:Snapshot::default(),remote_page:RemotePage::Saved,refresh_epoch:0,form:None,selected:BTreeSet::new(),sources,alpha,dirty_position:None,display_changed:false,tray_ready:false,grid_probe:None}
     }
     pub fn active(&self,key:&str)->bool{self.prefs.active(key,self.login)}
     /// GPUI may use CW_USEDEFAULT for a window initially created hidden.
@@ -87,6 +110,7 @@ impl Home {
     }
 
     pub fn show(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
+        if self.quit{return;}
         let hwnd=native(win);
         // Never invoke GPUI's asynchronous activate() on this HWND: its
         // Windows backend reapplies deferred placement and synthesizes Alt.
@@ -156,7 +180,7 @@ impl Home {
     }
     pub fn refresh_status(&mut self,cx:&mut Ctx<'_>){if matches!(self.page,"power"|"wheel"){self.refresh(cx);}}
     fn refresh(&mut self,cx:&mut Ctx<'_>){
-        if !self.shown{return;}
+        if self.quit || !self.shown{return;}
         let page=self.page;
         let desk=self.desk.clone();
         let rev=self.rev;
@@ -170,7 +194,7 @@ impl Home {
                 Ok::<_,anyhow::Error>((mon,profiles,login_enabled()))
             }).await;
             let _=weak.update(cx,|this,cx|{
-                if this.page!=page || this.rev!=rev || this.refresh_epoch!=epoch{return;}
+                if this.quit || this.page!=page || this.rev!=rev || this.refresh_epoch!=epoch{return;}
                 match result {
                     Ok((mon,p,registered))=>{this.monitor=mon;this.os_login=registered;if let Some(p)=p{this.vault=p;}},
                     Err(e)=>this.status=e.to_string()
@@ -180,6 +204,7 @@ impl Home {
         }).detach();
     }
     fn run<F>(&mut self,cx:&mut Ctx<'_>,task:F) where F:FnOnce(&Desk)->Result<String>+Send+'static{
+        if self.quit{return;}
         if self.busy{self.feedback("上一操作尚未完成，请稍后重试",cx);return;}
         self.busy=true;
         let desk=self.desk.clone();
@@ -231,6 +256,22 @@ impl Home {
         });
     }
 
+    pub fn controller_click(&mut self, target:crate::floating::LeftClick, win:&mut Window,cx:&mut Ctx<'_>){
+        use crate::floating::LeftClick;
+        if self.quit {return;}
+        match target {
+            LeftClick::Workbench=>self.show(win,cx),
+            LeftClick::Remote=>self.command("remote",win,cx),
+            LeftClick::QuickLauncher=>{
+                if !self.active("launcher"){
+                    self.feedback("启动台未启用，请在工作台设置中启用",cx);
+                    return;
+                }
+                let _=self.panel.update(cx,|p,w,cx|p.open_quick_launcher(w,cx));
+            }
+        }
+    }
+
     pub fn global_hotkey(&mut self,key:&str,win:&mut Window,cx:&mut Ctx<'_>){
         if key=="launcher" {
             let _=self.panel.update(cx,|p,w,cx|p.summon_from_hotkey(w,cx));
@@ -240,6 +281,7 @@ impl Home {
     }
 
     pub fn command(&mut self,key:&str,win:&mut Window,cx:&mut Ctx<'_>){
+        if self.quit{return;}
         self.end_capture(cx);
         match key {
             "launcher"=>{
@@ -279,6 +321,10 @@ impl Home {
         }
     }
     pub fn tray(&mut self,command:TrayCommand,win:&mut Window,cx:&mut Ctx<'_>){
+        if self.quit {
+            if command==TrayCommand::Quit{self.restart.store(false,Ordering::Release);}
+            return;
+        }
         let action=match command{
             TrayCommand::Presence(ready)=>{
                 self.tray_ready=ready;
@@ -293,14 +339,17 @@ impl Home {
             TrayCommand::Refresh=>{self.pending_refresh=true;self.display_changed=true;return;}
             TrayCommand::OpenDataFolder=>{let _=self.panel.update(cx,|p,_,_|p.open_data_folder());return;}
             TrayCommand::Restart|TrayCommand::Quit=>{
-                if self.busy{self.feedback("正在保存，请稍后再退出",cx);return;}
+                self.quit=true;
                 self.end_capture(cx);
+                self.refresh_epoch=self.refresh_epoch.wrapping_add(1);
                 self.restart.store(command==TrayCommand::Restart,Ordering::Release);
-                self.quit=true;return;
+                wake();
+                return;
             }
         };
         self.command(action,win,cx);
     }
+    pub fn ready_to_exit(&self)->bool{self.quit && !self.busy}
     pub fn check_page(&self)->&'static str{self.page}
     pub fn check_capture_begin(&mut self, win:&mut Window,cx:&mut Ctx<'_>){
         self.page="settings";
@@ -381,6 +430,7 @@ impl Home {
                 }
                 self.edit(cx,|s|{if value.is_empty(){s.keys.remove(&id);}else{s.keys.insert(id,value);}});
             }
+            Editor::Catalog(edit)=>self.confirm_catalog(edit,win,cx)?,
             Editor::Profile(old)=>{
                 let desktop_size = |field, label: &str| -> Result<Option<u16>> {
                     let text=form.text(field,cx);
@@ -393,11 +443,16 @@ impl Home {
                 ensure!(authentication.len() <= 1,"只能选一种认证方式");
                 let previously_blocked=old.as_ref().is_some_and(|p|p.options.review_required);
                 ensure!(!previously_blocked || form.checked(8),"请先确认按当前显示的选项保存，不沿用未受支持的旧参数");
-                let profile=Profile{name:form.text(0,cx),host:form.text(1,cx),port:form.text(2,cx).parse().context("端口须为 1–65535")?,
-                    username:form.text(3,cx),fullscreen:form.checked(0),multimon:form.checked(1),admin:form.checked(2),
+                let profile=Profile{connection_id:old.as_ref().map_or_else(uuid::Uuid::new_v4,|p|p.connection_id),name:form.text(0,cx),host:form.text(1,cx),port:form.text(2,cx).parse().context("端口须为 1–65535")?,
+                    username:form.text(3,cx),binding:None,fullscreen:form.checked(0),multimon:form.checked(1),admin:form.checked(2),
                     options:Options{span:form.checked(3),public:form.checked(4),width:desktop_size(4,"宽度")?,height:desktop_size(5,"高度")?,
                         authentication:authentication.first().copied().unwrap_or_default(),review_required:false}};
-                self.run(cx,move|d|{d.change_vault(|v|v.edit(old.as_ref(),profile))?;Ok("连接已保存到本机 Vault".into())});
+                let selected=form.picker.choice()?;
+                let confirmed=form.picker.confirmed;
+                self.run(cx,move|d|{
+                    d.change_vault(|v|v.edit_selected(old.as_ref(),profile,selected.as_ref(),confirmed))?;
+                    Ok("连接已保存到本机 Vault".into())
+                });
             }
             Editor::RemoveProfile(old)=>{
                 self.run(cx,move|d|{d.change_vault(|v|v.remove(&old))?;Ok("已移除连接及其 Vault 绑定；不会中断已打开的会话".into())});
@@ -489,10 +544,11 @@ impl Home {
         Ok(())
     }
     fn profile_form(&mut self,old:Option<Profile>,win:&mut Window,cx:&mut Ctx<'_>){
-        let p=old.clone().unwrap_or_else(|| Profile{name:String::new(),host:String::new(),port:3389,username:String::new(),
-            fullscreen:false,multimon:false,admin:false,options:Options::default()});
-        let mut f=Form::new(if old.is_some(){"编辑远程连接 · 更改端点、用户或认证策略将解绑凭据"}else{"新增远程连接"},Editor::Profile(old))
-            .field(cx,"名称",p.name).field(cx,"主机或 IP",p.host).field(cx,"端口",p.port.to_string()).field(cx,"登录用户名（可选）",p.username)
+        let p=old.clone().unwrap_or_else(|| Profile{connection_id:uuid::Uuid::new_v4(),name:String::new(),host:String::new(),port:3389,username:String::new(),
+            binding:None,fullscreen:false,multimon:false,admin:false,options:Options::default()});
+        let picker=Picker::new(&p,&self.vault);
+        let mut f=Form::new(if old.is_some(){"编辑远程连接"}else{"新增远程连接"},Editor::Profile(old))
+            .field(cx,"连接名（留空用主机）",p.name).field(cx,"主机或 IP",p.host).field(cx,"端口",p.port.to_string()).field(cx,"登录用户名（可选）",p.username)
             .field(cx,"桌面宽度（可选）",p.options.width.map(|n|n.to_string()).unwrap_or_default())
             .field(cx,"桌面高度（可选）",p.options.height.map(|n|n.to_string()).unwrap_or_default())
             .flag("全屏",p.fullscreen).flag("多屏 /multimon",p.multimon).flag("管理会话 /admin",p.admin)
@@ -500,6 +556,7 @@ impl Home {
             .flag("每次询问 /prompt",p.options.authentication==Authentication::Prompt)
             .flag("受限管理员 /restrictedAdmin",p.options.authentication==Authentication::RestrictedAdmin)
             .flag("远程凭据保护 /remoteGuard",p.options.authentication==Authentication::RemoteGuard);
+        f.picker=picker;
         if p.options.review_required {
             f=f.flag("已核对，仅使用上方明确选项；不沿用未识别的旧参数",false);
         }
@@ -529,7 +586,7 @@ impl Home {
                         let Some(path)=(if what=="vault"{source.vault}else{rfd::FileDialog::new().add_filter("Windows 同账户加密连接",&["dat","dpapi"]).pick_file()})else{return Ok(None);};
                         let vault=Vault::load(&path)?;
                         let summary=vault.snapshot();
-                        (format!("共 {} 条连接；{} 条要核对原选项后才能连接。{} 个凭据可选迁移。默认只导入连接和受支持选项，跳过同名项。",
+                        (format!("共 {} 条连接；{} 条要核对原选项后才能连接。{} 个凭据可选迁移。默认只导入连接和受支持选项，跳过同名项。勾选迁移密码时，将新增连接引用的共享账号导入独立的自定义 Vault。",
                             summary.profiles.connections.len(),vault.review_count(),summary.bound.len()),Editor::ImportProfiles(vault))
                     }
                 };
@@ -537,6 +594,7 @@ impl Home {
             })()}).await;
             let _=weak.update(cx,|this,cx|{
                 this.busy=false;
+                if this.quit {return;}
                 match preview{
                     Ok(Some((Some((title,mode)),_)))=>{
                         let include=matches!(&mode,Editor::ImportProfiles(v) if !v.snapshot().bound.is_empty());
@@ -578,6 +636,10 @@ impl Home{
                 .child(tag("只暂停本应用的快捷键。如果系统或其他程序先收走按键，可改一组或手动输入。留空解除。"));
         }
         for (label,field) in &form.fields{d=d.child(strip().child(div().w(px(205.)).child(tag(label))).child(div().flex_1().child(field.clone())));}
+        if matches!(&form.mode, Editor::Profile(_)) {
+            d=d.child(tag("连接名用于列表和本工具启动的远程窗口，例如：开发环境 (主机:端口)。默认端口不显示。"))
+                .child(self.picker_view(form,cx));
+        }
         let mut flags=strip();
         for (i,(name,on)) in form.flags.iter().enumerate(){
             flags=flags.child(button(cx,format!("flag-{i}"),format!("{} · {}",name,yn(*on)),*on,move|this,_,_|{if let Some(f)=this.form.as_mut(){f.flags[i].1=!f.flags[i].1;}}));
@@ -644,17 +706,30 @@ impl Home{
                 if self.vault.profiles.connections.is_empty(){list=list.child(tag("尚无连接。可新增，或在「远程设置 → Vault 管理」导入旧版加密库。"));}
                 for (i,p) in self.vault.profiles.connections.iter().enumerate(){
                     let edit=p.clone();let delete=p.clone();let connect=p.clone();
-                    let saved=self.vault.bound.contains(&p.name);
-                    let details=format!("{}{}{}",p.endpoint(),if p.username.is_empty(){String::new()}else{format!(" · {}",p.username)},
+                    let saved=self.vault.bound.contains(&p.connection_id);
+                    let account=self.vault.account(p);
+                    let usable=!p.options.review_required && account.is_ok();
+                    let login=match &account{
+                        Ok(Some(a))=>{
+                            let book=self.vault.books.iter().find(|b| b.id==a.binding.vault).map_or("Vault",|b|b.name.as_str());
+                            format!(" · {book} / {} · {}",a.name,a.username)
+                        }
+                        Err(e)=>format!(" · {e}"),
+                        _ if !p.username.is_empty()=>format!(" · {}",p.username),
+                        _=>String::new()
+                    };
+                    let expected=account.ok().flatten().cloned();
+                    let details=format!("{}{}{}",p.display_endpoint(),login,
                         if p.options.review_required{" · 待核对旧选项"}else{""});
-                    list=list.child(strip().child(div().flex_1().overflow_hidden().child(p.name.clone()).child(tag(details)))
-                        .when(!p.options.review_required,|row|row.child(button(cx,format!("launch-{i}"),if saved{"用 Vault 连接"}else{"连接"},true,move|s,_,c|{
+                    list=list.child(strip().child(div().flex_1().min_w_0().overflow_hidden().child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(p.name.clone())).child(tag(details)))
+                        .when(usable,|row|row.child(button(cx,format!("launch-{i}"),if saved{"用 Vault 连接"}else{"连接"},true,move|s,_,c|{
                             let p=connect.clone();
-                            s.run(c,move|d|{d.connect(&p,saved)?;Ok("已交给 Microsoft 远程桌面".into())});
+                            let expected=expected.clone();
+                            s.run(c,move|d|{d.connect(&p,saved,expected.as_ref())?;Ok("已交给 Microsoft 远程桌面".into())});
                         })))
                         .child(button(cx,format!("edit-{i}"),"编辑",false,move|s,w,c|s.profile_form(Some(edit.clone()),w,c)))
                         .child(button(cx,format!("delete-{i}"),"移除",false,move|s,w,c|{
-                            let title=format!("移除“{}”及其 Vault 绑定？不会终止当前会话。",delete.name);
+                            let title=format!("移除“{}”及其 Vault 绑定？不会终止当前会话。",delete.session_title());
                             s.present(Form::new(&title,Editor::RemoveProfile(delete.clone())),w,c);
                         })));
                 }
@@ -667,7 +742,18 @@ impl Home{
                 .child(tag("当前远程桌面和切换入口仅在悬浮控制器中显示。")),
             RemotePage::Controller => {
                 let prefs=&self.prefs.controller;
-                section("悬浮控制器").child(back(self.remote_page.back())).child(strip()
+                use crate::floating::LeftClick;
+                let mut click=strip().child(tag("左击 RDP 浮球"));
+                for (id,label,target) in [
+                    ("click-home","显示工作台",LeftClick::Workbench),
+                    ("click-quick","打开启动台",LeftClick::QuickLauncher),
+                    ("click-remote","远程会话管理",LeftClick::Remote),
+                ] {
+                    click=click.child(button(cx,id,label,prefs.left_click==target,move|s,_,c|
+                        s.edit(c,|p|p.controller.left_click=target)));
+                }
+                section("悬浮控制器").child(back(self.remote_page.back()))
+                    .child(click).child(tag("左击不会影响悬停切换会话、拖动或右键菜单。打开启动台需要启用启动台模块。")).child(strip()
                     .child(setting(cx,"float","显示浮窗",self.prefs.floating,|p|p.floating=!p.floating))
                     .child(setting(cx,"always","常显列表",prefs.always_show_tabs,|p|p.controller.always_show_tabs=!p.controller.always_show_tabs))
                     .child(setting(cx,"remote-keys","远程快捷键",prefs.global_hotkeys,|p|p.controller.global_hotkeys=!p.controller.global_hotkeys)))
@@ -678,6 +764,7 @@ impl Home{
             }
             RemotePage::Vault => {
                 let mut vault=section("Vault 管理").child(back(self.remote_page.back()))
+                    .child(self.catalog_view(cx))
                     .child(tag("由当前 Windows 用户保护。导出只含连接和选项，不含密码。选择「用 Vault 连接」时，Windows 会更新该目标的当前登录会话凭据；不读取或删除系统现有条目。"))
                     .child(strip()
                         .child(button(cx,"import-profiles","导入加密库",true,|s,_,c|s.import("profiles",c)))
@@ -685,10 +772,16 @@ impl Home{
                 if self.sources.vault.is_some(){vault=vault.child(button(cx,"import-known","导入本机旧 MSTSC Vault",false,|s,_,c|s.import("vault",c)));}
                 for (i,p) in self.vault.profiles.connections.iter().enumerate(){
                     let bind=p.clone();let unbind=p.clone();
-                    let is_bound=self.vault.bound.contains(&p.name);
-                    let status=if is_bound{"已绑定"}else if p.accepts_password(){"未绑定"}else{"需先填写用户名，并检查认证方式"};
-                    vault=vault.child(strip().child(div().flex_1().child(p.name.clone()).child(tag(status)))
-                        .when(p.accepts_password(),|row|row.child(button(cx,format!("vault-bind-{i}"),if is_bound{"重新绑定"}else{"绑定凭据"},false,move|s,w,c|{
+                    let is_bound=self.vault.bound.contains(&p.connection_id);
+                    let status=match self.vault.account(p) {
+                        Ok(Some(a))=>format!("共享 · {} · {}",a.name,a.username),
+                        Err(e)=>e.to_string(),
+                        _ if is_bound=>"单连接凭据已绑定".to_owned(),
+                        _ if p.accepts_password()=>"未绑定".to_owned(),
+                        _=>"请在编辑连接中选择自定义 Vault，或填写用户名并检查认证方式".to_owned(),
+                    };
+                    vault=vault.child(strip().child(div().flex_1().child(p.session_title()).child(tag(status)))
+                        .when(p.binding.is_none() && p.accepts_password(),|row|row.child(button(cx,format!("vault-bind-{i}"),if is_bound{"重新绑定"}else{"绑定凭据"},false,move|s,w,c|{
                             s.present(Form::new("在 Windows 凭据窗口输入密码。保存后不会在工作台显示。",Editor::BindCredential(bind.clone())),w,c)
                         })))
                         .when(is_bound,|row|row.child(button(cx,format!("vault-unbind-{i}"),"解除绑定",false,move|s,w,c|{
@@ -756,9 +849,10 @@ impl Home{
         };
         let selected=p.store.selected_group_id();
         let group=p.store.selected_group();
+        let metrics=p.grid_metrics();
+        let theme=p.theme;
         let settings=&p.store.settings().general;
         let locked=settings.layout_locked;
-        let compact=settings.compact;
         let n=group.map_or(0,|g|g.items.len());
         let mut primary=section("快速启动").child(strip()
             .child(button(cx,"summon",format!("召唤面板   {}",p.jobs.bound_summon.as_deref().unwrap_or("未注册")),true,|s,w,c|s.command("launcher",w,c)))
@@ -771,9 +865,6 @@ impl Home{
             .child(button(cx,"preferences","面板设置",false,|s,_,c|s.summon(c,|p,_,_|p.screen=Screen::Settings)))
             .child(button(cx,"layout",if locked{"解除布局锁"}else{"锁定布局"},locked,|s,_,c|{
                 let _=s.panel.update(c,|p,_,cx|{if !p.restricted(){p.update_settings(|settings|settings.general.layout_locked=!settings.general.layout_locked);cx.notify();}});
-            }))
-            .child(button(cx,"compact",if compact{"标准列表"}else{"紧凑列表"},false,|s,_,c|{
-                let _=s.panel.update(c,|p,_,cx|{if !p.restricted(){p.update_settings(|settings|settings.general.compact=!settings.general.compact);cx.notify();}});
             })));
         if !locked{
             primary=primary.child(strip()
@@ -782,18 +873,24 @@ impl Home{
                 .child(button(cx,"apps","选择已安装应用",false,|s,_,c|s.summon(c,|p,_,_|p.open_app_import())))
                 .child(button(cx,"new-group","＋ 分组",false,|s,w,c|{let f=Form::new("新建分组",Editor::Group(None)).field(c,"名称","");s.present(f,w,c);})));
         }
-        let mut groups=strip();
-        for (i,g) in p.store.groups().iter().enumerate(){
+        let mut groups=div().id("workbench-launcher-groups").w_full().min_w_0()
+            .flex().items_center().gap_1().overflow_x_scroll();
+        for g in p.store.groups(){
             let id=g.id.clone();
-            groups=groups.child(button(cx,format!("group-{i}"),g.tab_label(),selected.as_ref()==Some(&g.id),move|s,_,c|{
-                if !s.selected.is_empty() && !locked{
-                    let ids:Vec<_>=s.selected.iter().cloned().collect();
-                    s.manage(c,|p|{p.store.move_items_to_group(&ids,&id);});
-                    s.selected.clear();
-                }else{let _=s.panel.update(c,|p,_,cx|{if !p.restricted(){p.select_group(&id);p.save_if_changed(false);cx.notify();}});}
-            }));
+            let active=selected.as_ref()==Some(&id);
+            groups=groups.child(div().id(gpui::SharedString::from(format!("workbench-group-{id}")))
+                .flex_none().rounded_full().px_3().py_1().cursor_pointer()
+                .when(active,|tab|tab.bg(theme.tab_active_bg()).text_color(theme.tab_active_text()))
+                .when(!active,|tab|tab.text_color(theme.tab_inactive_text()))
+                .hover(move |tab|tab.bg(theme.cell_hover())).child(g.tab_label())
+                .on_click(cx.listener(move|s,_,_,c|{
+                    if s.panel.update(c,|p,_,cx|{
+                        if p.restricted() || !p.select_group(&id){return false;}
+                        p.save_if_changed(false);cx.notify();true
+                    }).unwrap_or(false){s.selected.clear();c.notify();}
+                })));
         }
-        let mut controls=section("分组与项目").child(groups);
+        let mut controls=section("分组与项目").child(groups.bg(theme.panel_bg()).rounded(px(8.)));
         if let Some(g)=group.filter(|_|!locked){
             let id=g.id.clone();let name=g.name.clone();let delete=id.clone();let emoji=id.clone();
             let i=p.store.database().group_index(&id).unwrap_or(0);
@@ -812,10 +909,69 @@ impl Home{
             }
             controls=controls.child(tools);
         }
-        if !self.selected.is_empty(){
-            controls=controls.child(strip().child(tag(format!("已选 {} 项 · 点击目标分组批量移入",self.selected.len())))
-                .child(button(cx,"clear","取消选择",false,|s,_,_|s.selected.clear()))
-                .child(button(cx,"remove","批量移除",false,|s,_,c|{let ids=s.selected.iter().cloned().collect();s.summon(c,|p,_,_|p.jobs.pending=Some(rolan_ui::jobs::Pending::Remove(ids)));s.selected.clear();})));
+        // Resolve selection against the current group, in actual launcher
+        // order. Stale IDs from the other window cannot move or delete items.
+        let chosen:Vec<_>=if self.selected.is_empty(){Vec::new()}else{
+            group.into_iter().flat_map(|g|g.items.iter())
+                .filter(|item|self.selected.contains(&item.id)).collect()
+        };
+        if !chosen.is_empty(){
+            let mut tools=strip();
+            if let [item]=chosen.as_slice(){
+                let open=item.id.clone();let edit=item.id.clone();let pin=item.id.clone();
+                let reason=if item.is_broken(){" · 失效"}else if item.needs_review{" · 待确认"}else{""};
+                tools=tools.child(tag(format!("{} · {}{}",item.name,item.kind.display_name(),reason)))
+                    .child(button(cx,"grid-open","打开",true,move|s,_,c|s.open_grid_item(&open,c)));
+                if !locked{
+                    tools=tools
+                        .child(button(cx,"grid-edit","编辑",false,move|s,_,c|s.summon(c,|p,_,_|p.open_item_editor(&edit))))
+                        .child(button(cx,"grid-pin",if item.pinned{"取消置顶"}else{"置顶到组首"},false,move|s,_,c|s.manage(c,|p|{
+                            let Some(g)=p.store.selected_group_id()else{return;};
+                            let Some(from)=p.store.selected_group().and_then(|g|g.items.iter().position(|i|i.id==pin))else{return;};
+                            p.store.update_item(&pin,|it|it.pinned=!it.pinned);
+                            if let Some(group)=p.store.selected_group(){
+                                let target=if group.items[from].pinned{0}else{
+                                    group.items.iter().rposition(|it|it.pinned).map_or(0,|i|i+1)
+                                };
+                                p.store.move_item_within_group(&g,from,target);
+                            }
+                        })));
+                }
+            }else{
+                tools=tools.child(tag(format!("已选 {} 项",chosen.len())));
+            }
+            tools=tools.child(button(cx,"grid-clear","取消选择",false,|s,_,_|s.selected.clear()));
+            if !locked{
+                let ids:Vec<Id>=chosen.iter().map(|i|i.id.clone()).collect();
+                let remove=ids.clone();
+                let source=selected.clone();
+                tools=tools.child(button(cx,"grid-remove","移除所选",false,move|s,_,c|{
+                    s.summon(c,|p,_,_|{
+                        if p.jobs.pending.is_none() && !p.store.settings().general.layout_locked
+                            && p.store.selected_group_id()==source {
+                            p.jobs.pending=Some(rolan_ui::jobs::Pending::Remove(remove.clone()));
+                        }
+                    });
+                    s.selected.clear();
+                }));
+                if p.store.groups().len()>1{
+                    let mut move_to=div().id("workbench-grid-destinations").w_full().min_w_0()
+                        .flex().items_center().gap_2().overflow_x_scroll();
+                    for dest in p.store.groups().iter().filter(|g|Some(&g.id)!=selected.as_ref()){
+                        let id=dest.id.clone();let ids=ids.clone();let source=selected.clone();
+                        move_to=move_to.child(div().flex_none().child(button(cx,format!("grid-move-{id}"),format!("移到 {}",dest.tab_label()),false,move|s,_,c|{
+                            s.manage(c,|p|{
+                                if p.store.selected_group_id()==source{p.store.move_items_to_group(&ids,&id);}
+                            });
+                            s.selected.clear();
+                        })));
+                    }
+                    controls=controls.child(move_to);
+                }
+            }
+            controls=controls.child(tools);
+        }else if n>0{
+            controls=controls.child(tag("单击选择，Ctrl 多选，双击打开。布局和独立启动台同步。"));
         }
         if n==0 {controls=controls.child(tag("还没有项目。召唤面板后可直接拖入文件、目录或快捷方式。"));}
         if n>200||p.store.database().over_soft_limit(){controls=controls.child(tag("建议每组不超过 200、全部不超过 1,000 项；可继续添加。"));}
@@ -828,40 +984,126 @@ impl Home{
             }
         }
         let mut body=vec![primary.into_any_element(),controls.into_any_element()];
-        if n>0{
-            body.push(uniform_list("library-rows",n,cx.processor(move|s,range:std::ops::Range<usize>,_,cx|{
-                let mut items=Vec::with_capacity(range.len());
-                for i in range{
-                    let Some(item): Option<&rolan_core::model::Item> = s.panel.read(cx).ok().filter(|p|!p.restricted()).and_then(|p|p.store.selected_group()).and_then(|g|g.items.get(i)) else{continue;};
-                    let id=item.id.clone();let key=id.clone();let open=id.clone();let edit=id.clone();let pin=id.clone();
-                    let on=s.selected.contains(&id);
-                    let marked=if item.is_broken(){" · 失效"}else if item.needs_review{" · 待确认"}else{""};
-                    let title=format!("{}{}{}",if item.pinned{"★  "}else{""},item.name,marked);
-                    items.push(div().id(("row",i)).w_full().h(px(if compact{42.}else{54.})).flex().items_center().gap_2().bg(rgb(0xffffff)).px_2()
-                        .when(!locked,|d|d.child(button(cx,format!("select-{i}"),if on{"✓"}else{"□"},on,move|s,_,_|{if !s.selected.remove(&key){s.selected.insert(key.clone());}})))
-                        .child(div().flex_1().overflow_hidden().child(div().truncate().child(title)).when(!compact,|d|d.child(tag(item.kind.display_name()))))
-                        .child(button(cx,format!("open-{i}"),"打开",false,move|s,_,c|{
-                            let _=s.panel.update(c,|p,_,cx|{if !p.restricted(){p.activate_item(&open);if p.jobs.pending.is_some(){p.show_panel(None);}cx.notify();}});
-                        }))
-                        .when(!locked,|d|d
-                            .child(button(cx,format!("pin-{i}"),if item.pinned{"取消置顶"}else{"置顶"},false,move|s,_,c|s.manage(c,|p|{
-                                let Some(g)=p.store.selected_group_id()else{return};
-                                p.store.update_item(&pin,|it|it.pinned=!it.pinned);
-                                if let Some(group)=p.store.selected_group(){
-                                    if let Some(from)=group.items.iter().position(|v|v.id==pin){
-                                        let target=if group.items[from].pinned{0}else{group.items.iter().filter(|it|it.pinned).count()};
-                                        p.store.move_item_within_group(&g,from,target);
+        if let Some(group_id)=selected.filter(|_|n>0){
+            if let Ok(model)=self.panel.entity(cx){
+                // One virtual row contains the same indexed slots as the
+                // panel; a narrow workbench scrolls, it never reflows them.
+                let row_count=metrics.rows(n);
+                let row_height=metrics.cell_height+metrics.gap_y;
+                let row_width=2.*metrics.padding_x+(metrics.columns-1) as f32*metrics.stride_x()+metrics.cell_width;
+                let viewport_height=metrics.content_height(n.min(metrics.columns.saturating_mul(4)));
+                let list_id=gpui::SharedString::from(format!("workbench-launcher-grid-{group_id}"));
+                body.push(uniform_list(list_id,row_count,cx.processor(move|s,rows:std::ops::Range<usize>,_,cx|{
+                    let start=rows.start.saturating_mul(metrics.columns).min(n);
+                    let end=rows.end.saturating_mul(metrics.columns).min(n);
+                    let cells=model.update(cx,|p,_|{
+                        if p.store.selected_group().is_some_and(|g|g.id==group_id && g.items.len()==n){
+                            p.group_cells_range(start..end)
+                        }else{Vec::new()}
+                    });
+                    let probe=s.grid_probe.clone();
+                    let mut cells=cells.into_iter().enumerate().peekable();
+                    rows.map(|row|{
+                        let mut line=div().id(("workbench-grid-row",row)).relative()
+                            .w(px(row_width)).h(px(row_height));
+                        let row_end=(row+1).saturating_mul(metrics.columns).min(n);
+                        while cells.peek().is_some_and(|(local,_)|start+*local<row_end){
+                            let (local,cell)=cells.next().expect("non-empty cell iterator");
+                            let index=start+local;
+                            let id=cell.item_id.clone();
+                            let group=group_id.clone();
+                            let selected=s.selected.contains(&id);
+                            let style=rolan_ui::app::CellStyleFlags{
+                                hovered:false,selected,focused:false,broken:cell.broken,
+                                reorder_mode:false,dragging:false,
+                            };
+                            let (x,y)=metrics.cell_origin(index);
+                            let mark=probe.as_ref().and_then(|probe|{
+                                [0,1,metrics.columns.max(2)].into_iter().position(|i|i==index)
+                                    .map(|slot|(probe.clone(),slot))
+                            });
+                            line=line.child(rolan_ui::render::launcher_tile(&cell,theme,metrics,style)
+                                .id(gpui::SharedString::from(format!("workbench-grid-tile-{id}")))
+                                .absolute().left(px(x)).top(px(y-metrics.padding_y-row as f32*row_height))
+                                .when(!selected,|tile|tile.hover(move|st|st.bg(theme.cell_hover())))
+                                .when_some(mark,|tile,(probe,slot)|{
+                                    let painted_id=id.clone();
+                                    tile.child(gpui::canvas(|_,_,_|{},move|bounds,_,_,_|{
+                                        probe.borrow_mut()[slot]=Some((painted_id.clone(),bounds));
+                                    }).absolute().left_0().top_0().size_full())
+                                })
+                                .on_click(cx.listener(move|s,event:&gpui::ClickEvent,_,c|{
+                                    if !s.panel.read(c).is_ok_and(|p|!p.restricted()
+                                        && p.store.selected_group().is_some_and(|g|g.id==group
+                                            && g.items.get(index).is_some_and(|item|item.id==id))) {return;}
+                                    if event.modifiers().control{
+                                        if !s.selected.remove(&id){s.selected.insert(id.clone());}
+                                    }else{
+                                        s.selected.clear();s.selected.insert(id.clone());
+                                        if event.click_count()==2{s.open_grid_item(&id,c);}
                                     }
-                                }
-                            })))
-                            .child(button(cx,format!("edit-{i}"),"编辑",false,move|s,_,c|s.summon(c,|p,_,_|p.open_item_editor(&edit))))));
-                }
-                items
-            })).h(px((n.min(6) as f32)*(if compact{42.}else{54.}))).flex_none().into_any_element());
+                                    c.notify();
+                                })));
+                        }
+                        line
+                    }).collect::<Vec<_>>()
+                })).with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
+                    .w_full().min_w_0().h(px(viewport_height)).flex_none()
+                    .pt(px(metrics.padding_y)).pb(px((metrics.padding_y-metrics.gap_y).max(0.)))
+                    .rounded(px(10.)).bg(theme.panel_bg()).into_any_element());
+            }
         }
         if !locked{body.push(section("添加系统操作 · 这里只添加入口，不执行").child(actions).into_any_element());}
         body
     }
+
+    fn open_grid_item(&mut self,id:&Id,cx:&mut Ctx<'_>){
+        let _=self.panel.update(cx,|p,w,cx|{
+            if p.restricted() || p.jobs.pending.is_some() ||
+                !p.store.selected_group().is_some_and(|g|g.items.iter().any(|item|&item.id==id)){return;}
+            p.activate_item(id);
+            if p.jobs.pending.is_some(){p.show_panel(None);p.focus_panel(w,cx);}
+            cx.notify();
+        });
+    }
+}
+
+/// Observe three real painted GPUI elements in the disposable package profile.
+/// No screenshot parsing, physical input, process activation or real data.
+pub async fn check_workbench_grid(main:WindowHandle<Home>,cx:&mut gpui::AsyncApp)->Result<String>{
+    let probe:GridProbe=Default::default();
+    let (metrics,expected,count)=main.update(cx,|h,_,cx|->Result<_>{
+        ensure!(h.shown && h.page=="launcher","Workbench launcher page is not visible");
+        let p=h.panel.read(cx)?;
+        let g=p.store.selected_group().context("no isolated group")?;
+        let metrics=p.grid_metrics();
+        let count=g.items.len();
+        ensure!(metrics.columns>1 && count>metrics.columns,"isolated group must span multiple columns and rows");
+        let expected=[0,1,metrics.columns.max(2)].map(|i|g.items[i].id.clone());
+        h.grid_probe=Some(probe.clone());
+        cx.notify();
+        Ok((metrics,expected,count))
+    })??;
+    let deadline=std::time::Instant::now()+std::time::Duration::from_secs(3);
+    let marks=loop{
+        let painted=probe.borrow().clone();
+        if let [Some(a),Some(b),Some(c)]=painted{break [a,b,c];}
+        ensure!(std::time::Instant::now()<deadline,"the three shared grid tiles were not painted");
+        cx.background_executor().timer(std::time::Duration::from_millis(25)).await;
+    };
+    let origin=marks[0].1.origin;
+    let expected_origin=metrics.cell_origin(0);
+    for ((index,(id,bounds)),expected_id) in [0,1,metrics.columns.max(2)].into_iter().zip(marks).zip(expected){
+        let (x,y)=metrics.cell_origin(index);
+        ensure!(id==expected_id &&
+            (f32::from(bounds.origin.x-origin.x)-(x-expected_origin.0)).abs()<1.0 &&
+            (f32::from(bounds.origin.y-origin.y)-(y-expected_origin.1)).abs()<1.0 &&
+            (f32::from(bounds.size.width)-metrics.cell_width).abs()<1.0 &&
+            (f32::from(bounds.size.height)-metrics.cell_height).abs()<1.0,
+            "painted Workbench tile differed from the shared launcher slot {index}");
+    }
+    main.update(cx,|h,_,_|h.grid_probe=None)?;
+    Ok(format!("Workbench launcher grid: {count} synthetic items, {} shared columns; three painted tiles match Rolan order, positions and size",metrics.columns))
 }
 
 impl Render for Home {
@@ -879,7 +1121,7 @@ impl Render for Home {
         }
         rail=rail.child(div().flex_1()).child(tag(if self.login{"仅登录模块"}else{"工作台已就绪"}))
             .child(button(cx,"hide",if self.tray_ready{"收至托盘"}else{"最小化"},false,|s,w,c|s.hide(w,c)));
-        let restricted=self.panel.read(cx).map_or(true,|p|p.restricted());
+        let restricted=self.page=="launcher" && self.panel.read(cx).map_or(true,|p|p.restricted());
         if restricted{
             self.selected.clear();
             if self.form.as_ref().is_some_and(|f|matches!(&f.mode,Editor::Group(_)|Editor::Url|Editor::Accent)){self.form=None;}
@@ -921,9 +1163,19 @@ impl Render for Home {
             .child(div().flex_1().h_full().min_w_0().flex().flex_col().bg(rgb(0xf5f8fc))
                 .child(div().w_full().flex().items_center().gap_3().px_5().py_4()
                     .child(div().text_xl().font_weight(gpui::FontWeight::BOLD).child(page_name(self.page)))
-                    .child(div().flex_1().min_w_0().child(tag(message)))
-                    .child(button(cx,"refresh","刷新",false,|s,_,c|s.refresh(c))))
+                    // A native hit only in this passive flex strip. Buttons
+                    // are siblings, not overlays on a draggable container.
+                    .child(div().flex_1().min_w_0().self_stretch().relative().flex().items_center()
+                        .overflow_hidden().child(tag(message))
+                        .child(crate::workbench_caption::mark(crate::workbench_caption::Part::Drag)))
+                    .child(div().flex_none().relative()
+                        .child(button(cx,"refresh","刷新",false,|s,_,c|s.refresh(c)))
+                        .child(crate::workbench_caption::mark(crate::workbench_caption::Part::Refresh))))
                 .child(div().id(gpui::SharedString::from(format!("page-{}-{}",self.page,self.form.is_some()))).flex_1().min_h_0().overflow_y_scroll()
                     .child(div().flex().flex_col().gap_3().px_5().pb_5().children(content))))
     }
+}
+
+impl Home {
+    pub(crate) fn check_refresh_epoch(&self)->u64{ self.refresh_epoch }
 }

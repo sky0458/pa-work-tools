@@ -34,6 +34,7 @@ pub fn preview(path:&Path,mstsc:bool)->Result<Preview>{
         let data:Value=serde_json::from_slice(&bytes)?;
         let xy=|k:&str|data[k].as_i64().and_then(|i|i32::try_from(i).ok());
         let opts=crate::floating::Options{
+            left_click:Default::default(),
             floating_opacity_percent:data["floating_opacity_percent"].as_u64().and_then(|n|u8::try_from(n).ok()).unwrap_or(50),
             global_hotkeys:data["global_hotkeys"].as_bool().unwrap_or(true),
             always_show_tabs:data["always_show_tabs"].as_bool().unwrap_or(false),

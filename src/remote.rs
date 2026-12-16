@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
 use zeroize::{Zeroize, Zeroizing};
 
+#[path = "vault_catalog.rs"]
+mod catalog;
+pub use catalog::{Account, Binding, Book};
+
 const MAX_PROFILES: usize = 250;
 const MAX_PASSWORD_UTF16: usize = 256;
 const MAX_PROTECTED_PASSWORD: usize = 4096;
@@ -32,12 +36,16 @@ pub struct Options {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Profile {
+    #[serde(default)]
+    pub connection_id: uuid::Uuid,
     pub name: String,
     pub host: String,
     #[serde(default = "rdp_port")]
     pub port: u16,
     #[serde(default)]
     pub username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<Binding>,
     #[serde(default)]
     pub fullscreen: bool,
     #[serde(default)]
@@ -51,7 +59,7 @@ fn rdp_port() -> u16 { 3389 }
 
 impl Profile {
     fn validate(&self) -> Result<()> {
-        ensure!(clean(&self.name, 80), "请输入有效的连接名称");
+        ensure!(clean(&self.name, 253), "请输入有效的连接名称");
         ensure!(self.port != 0, "无效端口");
         ensure!(self.username.is_empty() || clean(&self.username, 256), "用户名无效");
         let dns = self.host.trim_end_matches('.').split('.').all(|part| {
@@ -76,14 +84,35 @@ impl Profile {
             && self.port == other.port && self.username == other.username
     }
 
+    /// Display-only, as in mstsc-mgr v0.3.0. Never use as the transport,
+    /// Windows credential target, process identity, or a file/path component.
+    pub fn display_endpoint(&self) -> String {
+        if self.port == rdp_port() { self.host.clone() } else { self.endpoint() }
+    }
+
+    pub fn session_title(&self) -> String {
+        let name = self.name.trim();
+        if name.is_empty() { self.display_endpoint() }
+        else { format!("{name} ({})", self.display_endpoint()) }
+    }
+
+    fn normalize_display_name(&mut self) {
+        self.name = self.name.trim().to_owned();
+        if self.name.is_empty() { self.name = self.host.clone(); }
+    }
+
     pub fn endpoint(&self) -> String {
         let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
         format!("{host}:{}", self.port)
     }
 
-    pub fn accepts_password(&self) -> bool {
-        !self.username.trim().is_empty() && !self.options.review_required && !self.options.public
+    fn standard_login(&self) -> bool {
+        !self.options.review_required && !self.options.public
             && self.options.authentication == Authentication::Standard
+    }
+
+    pub fn accepts_password(&self) -> bool {
+        !self.username.trim().is_empty() && self.standard_login()
     }
 
     fn document(&self, use_vault: bool) -> Result<Vec<u8>> {
@@ -127,7 +156,9 @@ pub struct Profiles {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub profiles: Profiles,
-    pub bound: BTreeSet<String>,
+    pub bound: BTreeSet<uuid::Uuid>,
+    pub books: Vec<Book>,
+    pub accounts: Vec<Account>,
 }
 
 fn key(name: &str) -> String { name.trim().to_lowercase() }
@@ -135,10 +166,10 @@ fn key(name: &str) -> String { name.trim().to_lowercase() }
 impl Profiles {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.connections.len() <= MAX_PROFILES, "最多 {MAX_PROFILES} 个远程连接");
-        let mut names = BTreeSet::new();
+        let mut ids = BTreeSet::new();
         for (index, connection) in self.connections.iter().enumerate() {
             connection.validate().with_context(|| format!("第 {} 条连接资料无效", index + 1))?;
-            ensure!(names.insert(key(&connection.name)), "连接名重复");
+            ensure!(!connection.connection_id.is_nil() && ids.insert(connection.connection_id), "连接标识重复或无效");
         }
         Ok(())
     }
@@ -157,9 +188,13 @@ struct Entry {
 pub struct Vault {
     format_version: u32,
     connections: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "catalog::Catalog::is_empty")]
+    catalog: catalog::Catalog,
 }
 impl Default for Vault {
-    fn default() -> Self { Self { format_version: 2, connections: vec![] } }
+    fn default() -> Self {
+        Self { format_version: 3, connections: vec![], catalog: Default::default() }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -169,6 +204,10 @@ impl Drop for WipedText { fn drop(&mut self) { self.0.zeroize(); } }
 
 #[derive(Deserialize)]
 struct LegacyEntry {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    credential_id: Option<u64>,
     #[serde(flatten)]
     profile: Profile,
     #[serde(default)]
@@ -177,7 +216,19 @@ struct LegacyEntry {
     mstsc_args: Vec<WipedText>,
 }
 #[derive(Deserialize)]
-struct LegacyVault { connections: Vec<LegacyEntry> }
+struct LegacyVault {
+    connections: Vec<LegacyEntry>,
+    #[serde(default)]
+    credentials: Vec<LegacyCredential>,
+}
+
+#[derive(Deserialize)]
+struct LegacyCredential {
+    id: u64,
+    name: String,
+    username: String,
+    password: WipedText,
+}
 
 fn migrate_option(profile: &mut Profile, raw: &str) {
     let arg = Zeroizing::new(raw.trim().to_ascii_lowercase());
@@ -229,31 +280,54 @@ fn encode_password(password: &str) -> Result<Vec<u8>> {
 impl Vault {
     fn decode(clear: &[u8]) -> Result<Self> {
         #[derive(Deserialize)]
-        struct Header { format_version: u32 }
+        struct Header {
+            format_version: u32,
+            // mstsc-mgr v0.3 and PA #32 both say v2. Detect the source
+            // envelope without ever copying an old cleartext password.
+            #[serde(default)]
+            credentials: Option<serde::de::IgnoredAny>,
+            connections: Vec<Shape>,
+        }
+        #[derive(Deserialize)]
+        struct Shape {
+            #[serde(default)] credential_id: Option<u64>,
+            #[serde(default)] password: Option<serde::de::IgnoredAny>,
+            #[serde(default)] mstsc_args: Option<serde::de::IgnoredAny>,
+            #[serde(default)] credential: Option<serde::de::IgnoredAny>,
+        }
         let header = serde_json::from_slice::<Header>(clear).map_err(|_| anyhow::anyhow!("加密连接库内容已损坏或不是 MSTSC Vault"))?;
+        let manager = header.credentials.is_some() || header.connections.iter().any(|e|
+            e.credential_id.is_some() || e.password.is_some() || e.mstsc_args.is_some());
         let vault = match header.format_version {
-            1 => {
-                // mstsc-mgr 77d4fa0 and PA #11 metadata exports share this v1 envelope.
+            1 | 2 if header.format_version == 1 || manager => {
+                ensure!(!header.connections.iter().any(|e| e.credential.is_some()),
+                    "不能混用 mstsc-mgr 和工作台的凭据记录");
                 let legacy = serde_json::from_slice::<LegacyVault>(clear).map_err(|_| anyhow::anyhow!("旧版 Vault 结构无效"))?;
                 ensure!(legacy.connections.len() <= MAX_PROFILES, "最多导入 {MAX_PROFILES} 条连接");
                 let mut vault = Self::default();
-                let mut names = BTreeSet::new();
-                for row in legacy.connections {
+                let mut ids = BTreeSet::new();
+                let bindings=vault.catalog.import_legacy(legacy.credentials)?;
+                for (index,row) in legacy.connections.into_iter().enumerate() {
                     let mut profile = row.profile;
-                    profile.name = profile.name.trim().to_owned();
+                    // A legacy import must never acquire a local account by ID.
+                    profile.binding = None;
+                    if let Some(id) = row.id {
+                        ensure!(ids.insert(id), "旧版连接 ID 重复");
+                    }
+                    profile.connection_id = uuid::Uuid::from_u128(index as u128 + 1);
                     profile.host = profile.host.trim().to_owned();
                     if let Some(host) = profile.host.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
                         .filter(|s| s.parse::<std::net::Ipv6Addr>().is_ok()) {
                         profile.host = host.to_owned();
                     }
-                    if profile.name.is_empty() { profile.name = profile.host.clone(); }
-                    let base = profile.name.clone();
-                    let mut suffix = 2;
-                    while !names.insert(key(&profile.name)) {
-                        let mut title = base.clone();
-                        while title.len() > 71 { title.pop(); }
-                        profile.name = format!("{title} ({suffix})");
-                        suffix += 1;
+                    profile.normalize_display_name();
+                    if let Some(id) = row.credential_id {
+                        let account = bindings.get(&id).context("共享凭据引用缺失，无法安全导入")?;
+                        ensure!(row.password.0.is_empty() && (profile.username.is_empty()
+                            || profile.username == account.username),
+                            "连接有冲突的独立账号和共享凭据，须在原应用核对");
+                        profile.binding = Some(account.binding);
+                        profile.username.clear();
                     }
                     for arg in &row.mstsc_args { migrate_option(&mut profile, &arg.0); }
                     if profile.options.span && profile.multimon { profile.options.review_required = true; }
@@ -263,7 +337,24 @@ impl Vault {
                 }
                 vault
             }
-            2 => serde_json::from_slice::<Self>(clear).map_err(|_| anyhow::anyhow!("Vault 结构无效"))?,
+            2 | 3 => {
+                ensure!(!manager, "Vault 结构与版本不匹配");
+                let mut loaded = serde_json::from_slice::<Self>(clear).map_err(|_| anyhow::anyhow!("Vault 结构无效"))?;
+                if header.format_version == 2 {
+                    ensure!(loaded.catalog.is_empty() && loaded.connections.iter().all(|e| e.profile.binding.is_none()),
+                        "旧版 Vault 不能包含自定义凭据引用");
+                    for (i,entry) in loaded.connections.iter_mut().enumerate() {
+                        // Deterministic across repeated reads before the first
+                        // successful v3 write; never use the display name as ID.
+                        if entry.profile.connection_id.is_nil() {
+                            entry.profile.connection_id = uuid::Uuid::from_u128(i as u128 + 1);
+                        }
+                        entry.profile.normalize_display_name();
+                    }
+                    loaded.format_version = 3;
+                }
+                loaded
+            }
             _ => bail!("不支持的 Vault 版本"),
         };
         vault.validate()?;
@@ -271,10 +362,11 @@ impl Vault {
     }
 
     fn validate(&self) -> Result<()> {
+        self.catalog.validate()?;
         self.snapshot().profiles.validate()?;
         for entry in &self.connections {
             if let Some(protected) = &entry.credential {
-                ensure!(entry.profile.accepts_password()
+                ensure!(entry.profile.binding.is_none() && entry.profile.accepts_password()
                     && (1..=MAX_PROTECTED_PASSWORD).contains(&protected.len()), "Vault 的凭据记录无效");
             }
         }
@@ -282,9 +374,12 @@ impl Vault {
     }
 
     pub fn snapshot(&self) -> Snapshot {
+        let (books, accounts) = self.catalog.project();
         Snapshot {
             profiles: Profiles { connections: self.connections.iter().map(|e| e.profile.clone()).collect() },
-            bound: self.connections.iter().filter(|e| e.credential.is_some()).map(|e|e.profile.name.clone()).collect(),
+            bound: self.connections.iter().filter(|e| e.credential.is_some() || e.profile.binding.is_some())
+                .map(|e|e.profile.connection_id).collect(),
+            books, accounts,
         }
     }
 
@@ -311,20 +406,41 @@ impl Vault {
     }
 
     pub fn export_metadata(&self, path: &Path) -> Result<()> {
-        let metadata = Self { format_version: 2, connections: self.connections.iter()
-            .map(|entry| Entry { profile: entry.profile.clone(), credential: None }).collect() };
-        let data = serde_json::to_vec(&metadata)?;
+        // Explicit allow-list: retain v2 export compatibility. Neither custom
+        // catalogs nor dangling references can escape in metadata exports.
+        let metadata = Self { format_version: 2, catalog: Default::default(), connections: self.connections.iter()
+            .map(|entry| {
+                let mut profile = entry.profile.clone();
+                profile.binding = None;
+                Entry { profile, credential: None }
+            }).collect() };
+        let data = Zeroizing::new(serde_json::to_vec(&metadata)?);
         store::atomic_new(path, &crypto::protect(&data)?)
     }
 
     /// Merge only. Equal names never acquire the incoming credential.
     pub fn merge(&mut self, mut imported: Self, with_passwords: bool) -> Result<(usize, usize, usize)> {
-        let mut names: BTreeSet<_> = self.connections.iter().map(|e| key(&e.profile.name)).collect();
+        let names: BTreeSet<_> = self.connections.iter().map(|e| key(&e.profile.name)).collect();
+        let mut ids: BTreeSet<_> = self.connections.iter().map(|e| e.profile.connection_id).collect();
         let (mut added, mut skipped, mut credentials) = (0, 0, 0);
-        for mut entry in imported.connections.drain(..) {
-            if !names.insert(key(&entry.profile.name)) { skipped += 1; continue; }
-            if !with_passwords { entry.credential = None; }
-            credentials += usize::from(entry.credential.is_some());
+        let mut remap = std::collections::BTreeMap::new();
+        for mut entry in std::mem::take(&mut imported.connections) {
+            if names.contains(&key(&entry.profile.name)) { skipped += 1; continue; }
+            // Preserve duplicates in one payload, never graft onto an earlier
+            // local connection or catalog (including a copied vault's IDs).
+            if !ids.insert(entry.profile.connection_id) {
+                entry.profile.connection_id = uuid::Uuid::new_v4();
+                ids.insert(entry.profile.connection_id);
+            }
+            if !with_passwords {
+                entry.credential = None;
+                entry.profile.binding = None;
+            } else if let Some(binding) = entry.profile.binding {
+                imported.resolve_named(&entry.profile, None)?;
+                let new_binding = self.catalog.import_one(&imported.catalog, binding, &mut remap)?;
+                entry.profile.binding = Some(new_binding);
+            }
+            credentials += usize::from(entry.credential.is_some() || entry.profile.binding.is_some());
             self.connections.push(entry);
             added += 1;
         }
@@ -336,11 +452,16 @@ impl Vault {
         self.connections.iter().position(|entry| entry.profile == *profile).context("连接已变化，请刷新后重试")
     }
 
-    pub fn edit(&mut self, old: Option<&Profile>, profile: Profile) -> Result<()> {
+    fn edit(&mut self, old: Option<&Profile>, mut profile: Profile) -> Result<()> {
+        profile.normalize_display_name();
+        profile.validate()?;
         if let Some(old) = old {
             let i = self.matching(old)?;
+            profile.connection_id = old.connection_id;
             let entry = &mut self.connections[i];
-            if !entry.profile.identity_eq(&profile) || !profile.accepts_password() { entry.credential = None; }
+            if profile.binding.is_some() || !entry.profile.identity_eq(&profile) || !profile.accepts_password() {
+                entry.credential = None;
+            }
             entry.profile = profile;
         } else {
             self.connections.push(Entry { profile, credential: None });
@@ -354,17 +475,28 @@ impl Vault {
     }
     pub fn bind(&mut self, profile: &Profile, protected: Option<Vec<u8>>) -> Result<()> {
         let i = self.matching(profile)?;
-        ensure!(protected.is_none() || profile.accepts_password(), "此连接选项或用户名不允许保存凭据");
+        ensure!(protected.is_none() || (profile.binding.is_none() && profile.accepts_password()),
+            "请先解除现有引用并检查连接用户名和认证方式");
+        self.connections[i].profile.binding = None;
         self.connections[i].credential = protected;
         self.validate()
     }
-    pub fn launch(&self, root: &Path, profile: &Profile, use_vault: bool) -> Result<()> {
-        let i = self.matching(profile)?;
-        let entry = &self.connections[i];
-        let credential = if use_vault {
-            Some(entry.credential.as_deref().context("未绑定凭据，请先在 Vault 中设置")?)
-        } else { None };
-        native::launch(root, &entry.profile, credential)
+    fn launch_data<'a>(&'a self, profile: &Profile, use_vault: bool, expected: Option<&Account>)
+        -> Result<(Profile, Option<&'a [u8]>)> {
+        let entry = &self.connections[self.matching(profile)?];
+        if entry.profile.binding.is_some() {
+            ensure!(use_vault && expected.is_some(), "不能忽略 Vault 引用，请刷新并确认账号");
+            let (resolved, protected) = self.resolve_named(&entry.profile, expected)?;
+            return Ok((resolved, Some(protected)));
+        }
+        ensure!(expected.is_none() && use_vault == entry.credential.is_some(),
+            "此连接的凭据状态已改变，请刷新后重试");
+        Ok((entry.profile.clone(), entry.credential.as_deref()))
+    }
+
+    pub fn launch(&self, root: &Path, profile: &Profile, use_vault: bool, expected: Option<&Account>) -> Result<()> {
+        let (resolved, secret) = self.launch_data(profile, use_vault, expected)?;
+        native::launch(root, &resolved, secret)
     }
 }
 
@@ -402,11 +534,17 @@ pub mod native {
     pub fn prompt_password(owner: usize, profile: &Profile) -> Result<Option<Vec<u8>>> {
         profile.validate()?;
         ensure!(profile.accepts_password(), "请先填用户名，且连接不能强制交互、公共或使用远程凭据保护");
+        prompt_for_account(owner, &profile.endpoint(), &profile.username)
+    }
+
+    pub fn prompt_for_account(owner: usize, label: &str, username: &str) -> Result<Option<Vec<u8>>> {
+        ensure!(clean(username, 256) && username.encode_utf16().count() <= 256,
+            "请先填写有效的登录用户名");
         let target = wide("PA Work Tools Vault");
         let title = wide("绑定远程桌面凭据");
-        let prompt = wide(&format!("{} · {}\n凭据只加密保存到当前 Windows 用户的 Vault。", profile.endpoint(), profile.username));
+        let prompt = wide(&format!("{} · {}\n凭据只加密保存到当前 Windows 用户的 Vault。", label, username));
         let mut user = [0u16; 514];
-        for (dst, src) in user.iter_mut().zip(profile.username.encode_utf16()) { *dst = src; }
+        for (dst, src) in user.iter_mut().zip(username.encode_utf16()) { *dst = src; }
         let mut password = Zeroizing::new(vec![0u16; MAX_PASSWORD_UTF16 + 1]);
         let mut save = 0;
         let info = CREDUI_INFOW {
@@ -424,7 +562,7 @@ pub mod native {
         if status == ERROR_CANCELLED { return Ok(None); }
         ensure!(status == 0, "Windows 凭据输入未完成（错误 {status}）");
         let user_end=user.iter().position(|c|*c==0).unwrap_or(user.len());
-        ensure!(profile.username.encode_utf16().eq(user[..user_end].iter().copied()),"登录用户名已变化，请重新编辑连接后绑定");
+        ensure!(username.encode_utf16().eq(user[..user_end].iter().copied()),"登录用户名已变化，请重新编辑连接后绑定");
         let length = password.iter().position(|c| *c == 0).unwrap_or(password.len());
         let text = Zeroizing::new(String::from_utf16(&password[..length]).map_err(|_| anyhow::anyhow!("密码格式无效"))?);
         Ok(Some(encode_password(&text)?))
@@ -482,13 +620,10 @@ pub mod native {
             ensure!(exe.is_file(), "未找到系统 Microsoft 远程桌面");
             write_session_credential(profile, protected)?;
         }
-        let mut child = command
+        let child = command
             .spawn()
             .context("未找到或无法启动 Microsoft 远程桌面")?;
-        std::thread::spawn(move || {
-            let _ = child.wait();
-            drop(path);
-        });
+        crate::session_labels::track(child, path, profile.session_title());
         Ok(())
     }
 
@@ -661,8 +796,8 @@ mod tests {
     ]}"#;
 
     fn sample() -> Profile {
-        Profile { name: "local".into(), host: "example.invalid".into(), port: rdp_port(),
-            username: String::new(), fullscreen: true, multimon: false, admin: false, options: Options::default() }
+        Profile { connection_id: uuid::Uuid::new_v4(), name: "local".into(), host: "example.invalid".into(), port: rdp_port(),
+            username: String::new(), binding: None, fullscreen: true, multimon: false, admin: false, options: Options::default() }
     }
 
     fn rdp(profile: &Profile, saved: bool) -> Result<String> {
@@ -694,9 +829,12 @@ mod tests {
         std::fs::write(&path, &cipher).unwrap();
         let old = Vault::load(&path).unwrap();
         let snap = old.snapshot();
-        assert_eq!(snap.bound, BTreeSet::from(["lab".to_owned()]));
+        assert_eq!(snap.bound, BTreeSet::from([snap.profiles.connections[0].connection_id]));
+        assert_eq!(snap.profiles.connections[0].name, "lab");
         assert_eq!(old.review_count(), 2);
-        assert_eq!(snap.profiles.connections[3].name, "lab (2)");
+        assert_eq!(snap.profiles.connections[3].name, "lab");
+        assert_ne!(snap.profiles.connections[0].connection_id, snap.profiles.connections[3].connection_id);
+        assert!(!snap.bound.contains(&snap.profiles.connections[3].connection_id));
         let lab = &snap.profiles.connections[0];
         assert_eq!(lab.port,3391);
         assert_eq!(lab.args(), ["/admin"]);
@@ -740,13 +878,147 @@ mod tests {
         let mut update = before.clone();
         update.name = "renamed".into();
         vault.edit(Some(&before), update.clone()).unwrap();
-        assert!(vault.snapshot().bound.contains("renamed"));
+        assert!(vault.snapshot().bound.contains(&update.connection_id));
+        assert_eq!(vault.snapshot().profiles.connections[0].name, "renamed");
         let before = update.clone();
         update.port += 1;
         vault.edit(Some(&before), update).unwrap();
         assert!(vault.snapshot().bound.is_empty());
         let profile = vault.snapshot().profiles.connections[1].clone();
         assert!(vault.bind(&profile, Some(vec![1])).is_err());
+    }
+
+    fn named() -> (Vault, Book, Account) {
+        let mut vault = Vault::default();
+        vault.save_book(None, "test-book".into()).unwrap();
+        let book = vault.snapshot().books.remove(0);
+        vault.save_account(&book, None, "test-entry".into(), "demo-user".into(),
+            Some(encode_password("fixture-only").unwrap())).unwrap();
+        let account = vault.snapshot().accounts.remove(0);
+        (vault, book, account)
+    }
+
+    #[test]
+    fn named_vault_disk_roundtrip_stores_only_links_and_exports_neither_catalog_nor_password() {
+        let (mut v, _, a) = named();
+        let mut p = sample();
+        p.name = "  测试桌面  ".into();
+        v.edit_selected(None, p.clone(), Some(&a), true).unwrap();
+        p.connection_id = uuid::Uuid::new_v4();
+        p.port = 3391;
+        v.edit_selected(None, p, Some(&a), true).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.dat");
+        v.save(&file).unwrap();
+        let restored = Vault::load_local(&file).unwrap();
+        let snap = restored.snapshot();
+        assert_eq!(snap, v.snapshot());
+        assert_eq!(snap.references(a.binding), 2);
+        let pair = &snap.profiles.connections;
+        assert_eq!(pair[0].session_title(), "测试桌面 (example.invalid)");
+        assert_eq!(pair[1].session_title(), "测试桌面 (example.invalid:3391)");
+        assert_ne!(pair[0].connection_id, pair[1].connection_id);
+        assert!(pair.iter().all(|p| p.username.is_empty() && p.binding == Some(a.binding)));
+        assert!(restored.connections.iter().all(|e| e.credential.is_none()));
+        assert!(!format!("{snap:?}").contains("fixture-only"));
+        assert!(!serde_json::to_string(&restored).unwrap().contains("fixture-only"));
+        let (resolved, blob) = restored.launch_data(&pair[0], true, Some(&a)).unwrap();
+        assert_eq!(resolved.username, "demo-user");
+        assert!(crypto::unprotect(blob.unwrap()).unwrap() == b"fixture-only");
+        assert!(!rdp(&resolved, true).unwrap().contains("fixture-only"));
+        let export = dir.path().join("test.dpapi");
+        restored.export_metadata(&export).unwrap();
+        let clear = crypto::unprotect(&store::read(&export).unwrap()).unwrap();
+        let metadata = std::str::from_utf8(&clear).unwrap();
+        for forbidden in ["fixture-only", "catalog", "binding", "protected", "test-book", "test-entry", "demo-user"] {
+            assert!(!metadata.contains(forbidden));
+        }
+        let saved = Vault::load(&export).unwrap().snapshot();
+        assert_eq!(saved.profiles.connections[1].session_title(), "测试桌面 (example.invalid:3391)");
+        assert!(saved.accounts.is_empty() && saved.books.is_empty() && saved.bound.is_empty());
+    }
+
+    #[test]
+    fn named_vault_requires_explicit_target_and_rebinding_and_rejects_stale_or_missing_accounts() {
+        let (mut v, book, a) = named();
+        let mut p = sample();
+        p.username = "other-user".into();
+        assert!(v.edit_selected(None, p.clone(), Some(&a), true).is_err());
+        p.username.clear();
+        p.options.public = true;
+        assert!(v.edit_selected(None, p.clone(), Some(&a), true).is_err());
+        p.options.public = false;
+        v.edit_selected(None, p, Some(&a), true).unwrap();
+        let p = v.snapshot().profiles.connections.remove(0);
+        assert!(v.launch_data(&p, false, None).is_err());
+        assert!(v.launch_data(&p, true, None).is_err());
+        assert!(v.remove_book(&book).is_err());
+        assert!(v.remove_account(&a).is_err());
+        assert!(v.save_account(&book, Some(&a), "x".into(), "other".into(), None).is_err());
+        let mut changed = p.clone();
+        changed.host = "new.invalid".into();
+        assert!(v.edit_selected(Some(&p), changed.clone(), Some(&a), false).is_err());
+        v.edit_selected(Some(&p), changed.clone(), Some(&a), true).unwrap();
+        assert_eq!(changed.session_title(), "local (new.invalid)");
+        v.save_account(&book, Some(&a), "renamed".into(), a.username.clone(),
+            Some(encode_password("fixture-rotated").unwrap())).unwrap();
+        assert!(v.launch_data(&changed, true, Some(&a)).is_err());
+        let current = v.snapshot().accounts.remove(0);
+        let (resolved, data) = v.launch_data(&changed, true, Some(&current)).unwrap();
+        assert!(crypto::unprotect(data.unwrap()).unwrap() == b"fixture-rotated");
+        assert_eq!(resolved.name, "local");
+        let mut missing = v.clone();
+        missing.catalog = Default::default();
+        assert!(missing.snapshot().account(&changed).is_err());
+        assert!(missing.launch_data(&changed, true, Some(&current)).is_err());
+        v.save_book(None, "second".into()).unwrap();
+        let second = v.snapshot().books.remove(1);
+        v.save_account(&second, None, "renamed".into(), "different".into(),
+            Some(encode_password("fixture-second").unwrap())).unwrap();
+        let replacement = v.snapshot().accounts.remove(1);
+        v.edit_selected(Some(&changed), changed.clone(), Some(&replacement), true).unwrap();
+        v.remove_account(&current).unwrap();
+        v.remove_book(&book).unwrap();
+        let saved = v.snapshot().profiles.connections.remove(0);
+        assert_eq!(saved.name, "local");
+        assert!(v.launch_data(&saved, true, Some(&current)).is_err());
+        assert_eq!(v.launch_data(&saved, true, Some(&replacement)).unwrap().0.username, "different");
+        v.bind(&saved, None).unwrap();
+        v.remove_account(&replacement).unwrap();
+        assert!(v.snapshot().bound.is_empty());
+    }
+
+    #[test]
+    fn both_v2_formats_are_distinguished_and_old_shared_links_are_remapped_without_name_aliasing() {
+        let old = br#"{"format_version":2,"credentials":[
+            {"id":0,"name":"demo","username":"test-user","password":"fixture-only"}],
+            "connections":[
+            {"id":1,"name":"  ","host":"one.invalid","credential_id":0,"password":"","mstsc_args":[]},
+            {"id":2,"name":"one.invalid","host":"two.invalid","credential_id":0,"mstsc_args":[]}
+        ]}"#;
+        let source = Vault::decode(old).unwrap();
+        let s = source.snapshot();
+        assert_eq!(s.accounts.len(), 1);
+        assert_eq!(s.profiles.connections[0].name, "one.invalid");
+        assert_eq!(s.profiles.connections[1].name, "one.invalid");
+        let mut metadata = Vault::default();
+        assert_eq!(metadata.merge(source.clone(), false).unwrap(), (2, 0, 0));
+        assert!(metadata.snapshot().accounts.is_empty() && metadata.snapshot().bound.is_empty());
+        let mut merged = Vault::default();
+        assert_eq!(merged.merge(source, true).unwrap(), (2, 0, 2));
+        let snap = merged.snapshot();
+        assert_eq!(snap.accounts.len(), 1);
+        assert_ne!(snap.accounts[0].binding, s.accounts[0].binding);
+        assert_eq!(snap.references(snap.accounts[0].binding), 2);
+        let row = &snap.profiles.connections[1];
+        assert_eq!(merged.launch_data(row, true, Some(&snap.accounts[0])).unwrap().0.username, "test-user");
+        assert!(Vault::decode(br#"{"format_version":2,"credentials":[],"connections":[{"name":"x","host":"one.invalid","credential_id":8}]}"#).is_err());
+        let pa = br#"{"format_version":2,"connections":[{"name":"saved","host":"two.invalid","username":"account","credential":[1,2]}]}"#;
+        let a = Vault::decode(pa).unwrap();
+        let b = Vault::decode(pa).unwrap();
+        assert_eq!(a.snapshot(), b.snapshot());
+        assert_eq!(a.snapshot().bound.len(), 1);
+        assert!(a.snapshot().accounts.is_empty());
     }
 
     #[test]

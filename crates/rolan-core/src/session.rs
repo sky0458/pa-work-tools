@@ -514,6 +514,11 @@ impl PanelSession {
 
     /// 长按 Alt 进入 / 松开退出排序模式（PRD §5.1.3b）。
     pub fn set_reorder_mode(&mut self, active: bool) -> bool {
+        // A key-up can be delivered after the view switched to search.
+        // Ending a gesture must not reset an unrelated mode or its query.
+        if !active && self.mode != PanelMode::Reorder {
+            return self.reorder.take().is_some();
+        }
         let target = if active {
             PanelMode::Reorder
         } else {
@@ -980,6 +985,7 @@ mod tests {
 
         s.set_query("x", vec![hit("A")]);
         assert!(!s.set_reorder_mode(true), "搜索态不应进入排序模式");
+        assert!(!s.set_reorder_mode(false), "延迟 Alt 抬起不得结束搜索");
         assert_eq!(s.mode(), PanelMode::Search);
     }
 

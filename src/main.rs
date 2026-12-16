@@ -15,9 +15,11 @@ mod qualify_rolan;
 mod qualify_tray;
 mod remote;
 mod rolan_badge;
+mod session_labels;
 mod shortcuts;
 mod store;
 mod wheel;
+mod workbench_caption;
 
 use std::{sync::{Arc,atomic::{AtomicBool,Ordering}},path::PathBuf};
 use gpui::{App,Window,Context,WindowOptions,WindowBackgroundAppearance,WindowBounds,Bounds,size,px,prelude::*};
@@ -120,17 +122,19 @@ fn main()->anyhow::Result<()>{
             desk.locked().tray=tray;
             let initial=cx.update(|cx|Bounds::centered(None,size(px(1010.),px(704.)),cx));
             let host=desk.clone();
-            // Let GPUI/USER32 place an interactive main HWND during creation.
-            // A login-only parked window has no activation or deferred GPUI
-            // placement call; its first reveal belongs to the same native path.
+            // GPUI's show:true asks USER32 to show the HWND before building its
+            // root. Install the workbench's native input and lay out one frame
+            // first. This is one reveal, never a show/hide/reopen workaround.
             let show_home=!login || desk.locked().prefs.login_visible || !tray;
             let main=cx.open_window(WindowOptions{
                 window_bounds:Some(WindowBounds::Windowed(initial)),window_min_size:Some(size(px(800.),px(545.))),
                 titlebar:Some(gpui::TitlebarOptions{title:Some("PA Work Tools".into()),appears_transparent:false,..Default::default()}),
-                window_background:WindowBackgroundAppearance::Transparent,show:show_home,focus:show_home,
+                window_background:WindowBackgroundAppearance::Transparent,show:false,focus:false,
                 ..Default::default()
             },move|win,cx|{
                 win.set_window_title("PA Work Tools");
+                let raw=rolan_ui::window::native_handle(win).expect("workbench HWND");
+                let caption=workbench_caption::install(raw);
                 cx.new(|cx:&mut Context<home::Home>|{
                     let weak=cx.weak_entity();
                     win.on_window_should_close(cx,move |w,cx|{
@@ -143,30 +147,50 @@ fn main()->anyhow::Result<()>{
                         let mut seen=None;
                         cx.observe(&root,move |h,panel,cx|{
                             let p=panel.read(cx);
-                            let projection=(p.store.revision(),p.restricted());
-                            if seen.replace(projection)!=Some(projection) && h.shown{cx.notify();}
+                            let projection=(p.store.revision(),p.restricted(),p.grid_metrics(),
+                                p.grid_icon_revision(),p.theme.palette);
+                            if seen.replace(projection)!=Some(projection) && h.shown && h.check_page()=="launcher" {
+                                cx.notify();
+                            }
                         }).detach();
                     }
-                    let home=home::Home::new(host,panel,signal,sources,cx);
+                    let mut home=home::Home::new(host,panel,signal,sources,cx);
+                    home.place_initial(win,cx);
+                    // SetWindowPos can emit resize before the root is inserted
+                    // into GPUI's window table. Synchronize the live viewport
+                    // here so GPUI's mandatory initial draw uses final bounds.
+                    win.bounds_changed(cx);
+                    if show_home {home.mounted_visible(win,cx);}
+                    if let Err(e)=caption {
+                        assert!(!smoke,"workbench native caption install failed: {e}");
+                        home.feedback("工作台页头拖动不可用，请拖动 Windows 标题栏",cx);
+                    }
                     home.bind_capture_lifecycle(win,cx);
                     home
                 })
             }).await.expect("GPUI workbench");
-            main.update(cx,|h,w,cx|{
-                if show_home {h.mounted_visible(w,cx);}else{h.place_initial(w,cx);}
+            let hwnd=main.update(cx,|h,w,cx|{
                 h.reconfigure(w,cx);
                 if !tray{h.feedback("托盘不可用，关闭主窗将退出",cx);}
+                rolan_ui::window::native_handle(w).expect("workbench HWND")
             }).unwrap();
+            if smoke {
+                workbench_caption::check_before_reveal(hwnd).expect("workbench prepaint before first reveal");
+            }
+            if show_home {workbench_caption::reveal(hwnd);}
 
             let mut deck:Option<floating::Deck>=None;
             if smoke{
-                // First actual, never-hidden workbench HWND, before controller,
-                // tray commands or tests that re-activate the application.
-                let hwnd=main.update(cx,|h,w,_|{
-                    assert!(h.shown,"workbench must mount visible");
-                    rolan_ui::window::native_handle(w).unwrap()
-                }).unwrap();
+                // The very first reveal of the actual packaged workbench,
+                // before controllers, tray commands or any re-activation.
+                assert!(main.update(cx,|h,_,_|h.shown).unwrap(),"workbench must mount visible");
                 let mut report=popup::check_workbench(hwnd).expect("cold titlebar move contract");
+                let epoch=main.update(cx,|h,_,_|h.check_refresh_epoch()).unwrap();
+                workbench_caption::check_refresh_click(hwnd).expect("workbench refresh client hit");
+                assert_eq!(main.update(cx,|h,_,_|h.check_refresh_epoch()).unwrap(),epoch.wrapping_add(1),
+                    "measured first-visible Refresh click did not reach the GPUI handler");
+                report.push_str("\nWorkbench first-visible caption: prepaint before first reveal, system and page header press routed to USER32 Move; system caption button hits and GPUI Refresh action intact");
+                assert_eq!(main.update(cx,|h,_,_|h.check_page()).unwrap(),"remote");
                 main.update(cx,|h,w,cx|h.check_capture_begin(w,cx)).unwrap();
                 cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
                 assert!(main.update(cx,|h,w,cx|h.check_capture_record(w,cx)).unwrap(),"capture field did not get focus");
@@ -192,6 +216,8 @@ fn main()->anyhow::Result<()>{
                     }).unwrap();
                     cx.background_executor().timer(std::time::Duration::from_millis(if inspect{420}else{90})).await;
                 }
+                report.push('\n');
+                report.push_str(&home::check_workbench_grid(main,cx).await.expect("shared workbench launcher grid"));
                 let peer=qualify_rolan::open_peer(cx).await.expect("isolated foreground peer");
                 qualify_rolan::close_to_tray(main,panel,cx,hwnd).await.expect("real main HWND hidden to tray");
                 report.push_str(&format!("\ntray_dispatch={tray} shell_icon_ack=true workbench_native_hidden=true"));
@@ -202,6 +228,14 @@ fn main()->anyhow::Result<()>{
                 }
                 let tray_report=qualify_tray::exercise(main,panel,cx,hwnd).await.expect("native notification-area menu contract");
                 report.push_str(&format!("\n{tray_report}"));
+                let left=controller.check_left(cx,floating::LeftClick::QuickLauncher).await.expect("RDP ball left click");
+                let before=main.update(cx,|h,_,_|(h.check_page(),h.shown)).unwrap();
+                main.update(cx,|h,w,cx|h.controller_click(left,w,cx)).unwrap();
+                assert!(!before.1 && main.update(cx,|h,_,_|(h.check_page(),h.shown)).unwrap()==before);
+                assert!(panel.update(cx,|p,_,_|p.screen==rolan_ui::Screen::Panel && p.session.is_visible() &&
+                    p.services.window.is_visible(p.native_window.unwrap())).unwrap(),"RDP must open the independent quick launcher");
+                panel.update(cx,|p,_,cx|{p.session.note_launch();p.hide_panel();cx.notify();}).unwrap();
+                report.push_str("\nRDP ball click: real controller HWND opens only the independent quick launcher");
                 let mut sample_us=Vec::new();
                 for index in 0..31{
                     let at=std::time::Instant::now();
@@ -250,12 +284,15 @@ fn main()->anyhow::Result<()>{
                 report.push_str(&format!("\nGPUI synthetic samples={} items=2000 first_us={first} p50_us={} p95_us={} max_us={}",
                     sample_us.len(),sample_us[sample_us.len()/2],sample_us[(sample_us.len()*95).div_ceil(100)-1],sample_us.last().unwrap()));
                 let check=qualify_rolan::exercise(main,panel,cx,&desk.root,peer).await.expect("native Rolan desktop contract");
-                assert!(close_if_durable(panel,cx).await,"temporary profile was not flushed");
+                qualify_tray::quit(main,panel,cx,hwnd).await.expect("real tray quit must win");
+                assert!(close_if_durable(main,panel,cx).await,"temporary profile was not flushed");
+                report.push_str("\nNative tray Quit: actual menu selection, no Workbench restore, save ACK before process termination");
                 let stale_blur=check.reopen_profile().expect("durable Rolan add/remove verification");
                 report.push_str(&format!("\nRolan stale GPUI blur notifications ignored using current Win32 foreground: {stale_blur}"));
                 report.push_str("\nRolan R: real Win32 clicks open only the focused, searchable quick-launch HWND; hidden and visible Workbench page/placement/activation untouched");
                 report.push_str("\nRolan context menu: actual right-click and release, isolated remove confirmation/cancel, stale confirmation rejected, Browse/Search, source sentinels and reopened data");
                 report.push_str("\nRolan feedback: actual drop and removal toasts clear on idle; close/reopen drops transient feedback");
+                report.push_str("\nRolan Alt reorder: synthetic GPUI drop persisted; native Alt release and cancellation, focus loss and reopen checked");
                 report.push_str("\nRolan pin: actual toolbar click; native topmost, real focus transfer, explicit close, and automatic edge/blur after unpin");
                 report.push_str("\nRolan Ctrl hold/release; same native badge drag/right menu; FileDrop after keyboard in empty+populated, duplicate skipped, durable config, no launch");
                 report.push_str("\nGPUI desktop lifecycle completed; no 17763, visual or true input latency claim\n");
@@ -269,8 +306,31 @@ fn main()->anyhow::Result<()>{
             let mut ctrl_deadline=None;
             rolan_platform_windows::wake();
             while wake.recv().await.is_ok(){
-                let Ok((commands,choose_summon))=panel.update(cx,|p,w,cx|{
+                let Ok(commands)=panel.update(cx,|p,_,_|p.services.tray.poll_commands()) else{break};
+                let floating_events=floating::collect();
+                // Quit wins the entire wake (including a pending restore, a
+                // failed icon re-registration, a hotkey or a late ball click).
+                let terminal=exit_request(&commands,&floating_events);
+                let Ok(quitting)=main.update(cx,|h,w,cx|{
+                    if let Some(request)=terminal {h.tray(request,w,cx);}
+                    h.quit
+                }) else{break};
+                if quitting{
+                    if close_if_durable(main,panel,cx).await{cx.update(|cx|cx.quit());break;}
+                    let _=main.update(cx,|h,_,cx|{
+                        h.quit=false;
+                        h.restart.store(false,Ordering::Release);
+                        // A conflict must never silently discard the user's
+                        // data. Notify via the tray, not an unsolicited restore.
+                        h.feedback("暂不能安全退出。请结束正在进行的操作，或在启动台检查保存冲突后再试。",cx);
+                    });
+                    continue;
+                }
+                let Ok((choose_summon,parked_grid_changed))=panel.update(cx,|p,w,cx|{
+                    let projection=|p:&RolanApp|(p.store.revision(),p.restricted(),p.grid_icon_revision());
+                    let before=projection(p);
                     let mut dirty=p.finish_work();
+                    dirty|=p.settle_interrupted_layout();
                     let now=std::time::Instant::now();
                     if p.waiting_for_ctrl_release() && ctrl_deadline.is_none_or(|at|now>=at){
                         ctrl_deadline=None;
@@ -313,12 +373,15 @@ fn main()->anyhow::Result<()>{
                         dirty=true;
                     }
                     if dirty{p.save_if_changed(false);if p.session.is_visible(){cx.notify();}}
-                    (p.services.tray.poll_commands(),std::mem::take(&mut p.jobs.choose_summon))
+                    (std::mem::take(&mut p.jobs.choose_summon),
+                        !p.session.is_visible() && projection(p)!=before)
                 })else{break};
                 let actions=desk.events();
-                let floating_events=floating::collect();
-                let Ok((enabled,config,refresh,quit))=main.update(cx,|h,w,cx|{
+                let Ok((enabled,config,refresh))=main.update(cx,|h,w,cx|{
                     if choose_summon{h.command("choose-summon",w,cx);}
+                    // Busy shell icons still complete while the panel is
+                    // parked; redraw the visible grid, not that hidden HWND.
+                    if parked_grid_changed && h.shown && h.check_page()=="launcher"{cx.notify();}
                     for command in commands{
                         if command==TrayCommand::Host{if let Some(d)=deck.as_mut(){floating::Deck::collapse(d);}}
                         h.tray(command,w,cx);
@@ -332,6 +395,7 @@ fn main()->anyhow::Result<()>{
                         for a in floating_events{
                             match d.react(a){
                                 Some(Action::Pick(key))=>h.command(&key,w,cx),
+                                Some(Action::Open(target))=>h.controller_click(target,w,cx),
                                 Some(Action::Home)=>h.show(w,cx),Some(Action::Host)=>h.command("host",w,cx),
                                 Some(Action::Close)=>h.command("controller",w,cx),Some(Action::Quit)=>h.tray(TrayCommand::Quit,w,cx),
                                 Some(Action::Position(p))=>h.moved(p,cx),
@@ -341,19 +405,9 @@ fn main()->anyhow::Result<()>{
                     }
                     let refresh=std::mem::take(&mut h.display_changed);
                     if h.pending_refresh{h.reconfigure(w,cx);}
-                    if std::mem::take(&mut h.quit){return (false,h.prefs.controller.clone(),refresh,true);}
                     if HOME_REFRESH.swap(false,Ordering::Relaxed){h.refresh_status(cx);}
-                    (h.active("remote")&&h.prefs.floating,h.prefs.controller.clone(),refresh,false)
+                    (h.active("remote")&&h.prefs.floating,h.prefs.controller.clone(),refresh)
                 })else{break};
-                if quit{
-                    if close_if_durable(panel,cx).await{cx.update(|cx|cx.quit());break;}
-                    let _=main.update(cx,|h,w,cx|{
-                        h.restart.store(false,Ordering::Release);
-                        h.show(w,cx);
-                        h.feedback("启动台仍有未保存的数据，已取消退出。请检查写入权限或在启动台处理冲突后重试",cx);
-                    });
-                    continue;
-                }
                 if refresh{
                     let _=panel.update(cx,|p,_,cx|{
                         p.refresh_monitors();if !p.dock.is_docked(){p.restore_position(false);}
@@ -408,21 +462,63 @@ fn main()->anyhow::Result<()>{
     Ok(())
 }
 
-// Never block the GPUI thread waiting for a slow sync drive. If a save raced
-// a new edit or an external change, keep this process and the live data intact.
-async fn close_if_durable(panel:home::Panel,cx:&mut gpui::AsyncApp)->bool{
-    let Ok((revision,barrier))=panel.update(cx,|p,_,_|(p.store.revision(),p.save_before_exit()))else{return false;};
-    let ack=barrier.recv();
-    let timeout=cx.background_executor().timer(std::time::Duration::from_secs(4));
-    futures::pin_mut!(ack,timeout);
-    let saved=matches!(futures::future::select(ack,timeout).await,futures::future::Either::Left((Ok(true),_)));
-    panel.update(cx,|p,_,cx|{
-        if p.finish_work(){cx.notify();}
-        if !saved || p.jobs.hold || p.jobs.busy || p.jobs.intaking || p.store.revision()!=revision{return false;}
-        p.end_item_capture();
-        p.services.tray.remove();
-        true
-    }).unwrap_or(false)
+fn exit_request(commands:&[TrayCommand],events:&[floating::Action])->Option<TrayCommand> {
+    if commands.contains(&TrayCommand::Quit) || events.contains(&floating::Action::Quit) {
+        Some(TrayCommand::Quit)
+    } else if commands.contains(&TrayCommand::Restart) {
+        Some(TrayCommand::Restart)
+    } else {None}
+}
+
+// Drain existing work on the UI executor, then require an ACK of this exact
+// revision. If a drop or a launch reply won the race, flush the NEW revision
+// within the same deadline instead of reopening the Workbench or losing data.
+async fn close_if_durable(main:gpui::WindowHandle<home::Home>,panel:home::Panel,cx:&mut gpui::AsyncApp)->bool{
+    use std::time::{Duration,Instant};
+    let deadline=Instant::now()+Duration::from_secs(4);
+    loop {
+        if Instant::now()>=deadline {return false;}
+        let Ok(ready)=main.update(cx,|h,_,_|h.ready_to_exit()) else{return false;};
+        let Ok((blocked,barrier))=panel.update(cx,|p,_,cx|{
+            p.end_item_capture();
+            let changed=p.end_layout_gesture();
+            if p.finish_work() || changed {cx.notify();}
+            let busy=p.jobs.busy || p.jobs.intaking || p.jobs.dialog || p.jobs.verifying;
+            let barrier=(ready && !busy && !p.jobs.hold).then(||(p.store.revision(),p.save_before_exit()));
+            (p.jobs.hold,barrier)
+        })else{return false;};
+        if blocked{return false;}
+        let Some((revision,barrier))=barrier else{
+            cx.background_executor().timer(Duration::from_millis(20)).await;
+            continue;
+        };
+        let ack=barrier.recv();
+        let timeout=cx.background_executor().timer(deadline.saturating_duration_since(Instant::now()));
+        futures::pin_mut!(ack,timeout);
+        let saved=matches!(futures::future::select(ack,timeout).await,futures::future::Either::Left((Ok(true),_)));
+        let Ok((hold,done))=panel.update(cx,|p,_,cx|{
+            if p.finish_work(){cx.notify();}
+            let done=saved && !p.jobs.hold && !p.jobs.busy && !p.jobs.intaking
+                && !p.jobs.dialog && !p.jobs.verifying && p.store.revision()==revision;
+            if done{p.services.tray.remove();}
+            (p.jobs.hold,done)
+        })else{return false;};
+        if done{return true;}
+        if hold || !saved{return false;}
+    }
+}
+
+#[cfg(test)]
+mod exit_tests {
+    use super::*;
+    #[test]
+    fn quit_dominates_stale_restore_toggle_restart_and_controller() {
+        use TrayCommand::*;
+        assert_eq!(exit_request(&[Presence(false),Restart,Quit,Toggle,Workbench], &[floating::Action::Home]), Some(Quit));
+        assert_eq!(exit_request(&[Workbench, Restart], &[floating::Action::Quit]), Some(Quit));
+        assert_eq!(exit_request(&[Restart, Toggle], &[]), Some(Restart));
+        assert_eq!(exit_request(&[Workbench, Toggle], &[floating::Action::Home]), None);
+    }
 }
 
 fn bind_lifecycle(panel:&mut RolanApp,win:&mut Window,cx:&mut Context<RolanApp>){

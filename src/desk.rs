@@ -361,6 +361,14 @@ impl Desk {
         Ok(crate::remote::Vault::load_local(&self.root.join("sessions.dat"))?.snapshot())
     }
 
+    pub fn check_account_edit(&self, book: &crate::remote::Book, old: Option<&crate::remote::Account>,
+                              name: &str, username: &str) -> Result<()> {
+        self.require_remote()?;
+        let _io = self.vault_io.lock().map_err(|_| anyhow::anyhow!("Vault 当前不可用"))?;
+        crate::remote::Vault::load_local(&self.root.join("sessions.dat"))?
+            .check_account_edit(book, old, name, username)
+    }
+
     pub fn change_vault<T>(&self, edit: impl FnOnce(&mut crate::remote::Vault) -> Result<T>) -> Result<T> {
         self.require_remote()?;
         let _io = self.vault_io.lock().map_err(|_| anyhow::anyhow!("Vault 当前不可用"))?;
@@ -378,10 +386,10 @@ impl Desk {
         crate::remote::Vault::load_local(&self.root.join("sessions.dat"))?.export_metadata(target)
     }
 
-    pub fn connect(&self, profile: &crate::remote::Profile, use_vault: bool) -> Result<()> {
+    pub fn connect(&self, profile: &crate::remote::Profile, use_vault: bool, expected: Option<&crate::remote::Account>) -> Result<()> {
         self.require_remote()?;
         let _io = self.vault_io.lock().map_err(|_| anyhow::anyhow!("Vault 当前不可用"))?;
-        crate::remote::Vault::load_local(&self.root.join("sessions.dat"))?.launch(&self.root, profile, use_vault)
+        crate::remote::Vault::load_local(&self.root.join("sessions.dat"))?.launch(&self.root, profile, use_vault, expected)
     }
 
     pub fn remote(&self, action: &str) -> Result<()> {

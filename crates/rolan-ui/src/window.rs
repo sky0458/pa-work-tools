@@ -117,6 +117,31 @@ pub fn clear_caption(hwnd: u64) {
     });
 }
 
+// One launcher per UI thread. WM_CAPTURECHANGED may be delivered *inside*
+// GPUI's normal button-up. Queue a cancellation on the current gesture only;
+// a synchronous successful commit or a new press invalidates this signal.
+thread_local! {
+    static REORDER: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn watch_reorder(hwnd: Option<u64>) {
+    REORDER.set(hwnd.map(|raw| (raw, false)));
+}
+
+#[doc(hidden)]
+pub fn interrupt_reorder(raw: u64) {
+    let _ = REORDER.try_with(|state| {
+        if state.get() == Some((raw, false)) {
+            state.set(Some((raw, true)));
+            rolan_platform_windows::wake();
+        }
+    });
+}
+
+pub(crate) fn interrupted(hwnd: Option<u64>) -> bool {
+    hwnd.is_some_and(|raw| REORDER.get() == Some((raw, true)))
+}
+
 /// 由持久化几何推导窗口 bounds。
 ///
 /// 有显示器信息时用 `rolan_core::geometry` 的比例换算（DPI 正确），
@@ -261,6 +286,19 @@ mod tests {
             clear_caption(10);
             assert!(!caption_hit(10, client.left-1, client.top));
         }
+    }
+
+    #[test]
+    fn interruption_is_owned_and_cannot_cancel_a_new_gesture() {
+        watch_reorder(Some(11));
+        interrupt_reorder(12);
+        assert!(!interrupted(Some(11)));
+        interrupt_reorder(11);
+        assert!(interrupted(Some(11)));
+        watch_reorder(None);
+        watch_reorder(Some(11));
+        assert!(!interrupted(Some(11)));
+        watch_reorder(None);
     }
 
     #[test]

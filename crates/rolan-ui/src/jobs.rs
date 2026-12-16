@@ -436,7 +436,14 @@ impl RolanApp {
                         }
                     }
                 }
-                Reply::Icon(key,path)=>{if let Some(slot)=self.icon_file_memo.get_mut(&key){*slot=path;}}
+                Reply::Icon(key,path)=>{
+                    if let Some(slot)=self.icon_file_memo.get_mut(&key) {
+                        if *slot != path {
+                            *slot=path;
+                            self.grid_icon_revision=self.grid_icon_revision.wrapping_add(1);
+                        }
+                    }
+                }
                 Reply::Add(group,at,mut items,unsupported)=>{
                     self.jobs.intaking=false;
                     if self.restricted() || self.store.settings().general.layout_locked{
