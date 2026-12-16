@@ -265,7 +265,14 @@ impl LaunchedPeer {
             CloseHandle(h);
             ensure!(known,"cannot resolve qualification peer executable");
             let actual=PathBuf::from(String::from_utf16(&image[..len as usize])?);
-            ensure!(actual.canonicalize()?==exe.canonicalize()?,"unexpected window process");
+            // Win32 can report a different spelling of the same image
+            // path (drive/parent case, junction, extended prefix). Verify
+            // the actual volume and file ID, not a case-sensitive path or
+            // the easily mimicked caption/basename.
+            use rolan_platform_windows::file_track::capture;
+            let expected=capture(exe).context("cannot identify the built qualification peer file")?;
+            let observed=capture(&actual).context("cannot identify the live qualification peer file")?;
+            ensure!(expected==observed,"qualification peer executable file IDs differ");
             Ok(Some(Self{hwnd,pid}))
         }
     }
@@ -345,6 +352,10 @@ pub async fn check_recall_and_caption(main:Workbench,panel:Panel,cx:&mut AsyncAp
     // exercises. No warm-up hide or non-user reveal before the caption test.
     summon_once(main,panel,cx,desk,&binding,raw).await?;
     let drag=cold_caption(panel,cx,raw,&probe).await?;
+    // If a later cross-process assertion fails, preserve the already verified
+    // native caption result in the CI-only panic report; final success still
+    // requires every test and replaces this partial report.
+    std::fs::write("desktop-smoke.txt",format!("{drag}\n"))?;
 
     let (previous, group, id)=panel.update(cx,|p,_,cx|{
         let previous=p.store.selected_group_id().unwrap();
