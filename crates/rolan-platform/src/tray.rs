@@ -9,6 +9,8 @@
 pub enum TrayCommand {
     /// 左键：呼出 / 隐藏
     Toggle,
+    /// A native, completed left-button double-click. The host owns the preference.
+    DoubleClick,
     Presence(bool),
     Workbench, Controller, Host, Power, Wheel, Refresh,
     OpenSettings,
@@ -32,6 +34,7 @@ impl TrayCommand {
             TrayCommand::Presence(_) => "托盘状态",
             TrayCommand::Workbench => "显示工作台",
             TrayCommand::Toggle => "快速启动",
+            TrayCommand::DoubleClick => "托盘双击",
             TrayCommand::Controller => "远程浮窗 · 显示 / 隐藏",
             TrayCommand::Host => "返回本机桌面",
             TrayCommand::Power => "保持唤醒 · 继续 / 暂停",

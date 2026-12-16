@@ -1,6 +1,6 @@
 //! The workbench routes all entry points through the same dispatch and services.
 //! Entries are fields or typed actions, never shell fragments from a WebView.
-use crate::{desk::{Desk,login_enabled},store::{Settings,MODULES},remote::{Authentication,Options,Profile,Snapshot,Vault},migration,shortcuts};
+use crate::{desk::{Desk,login_enabled},store::{Settings,TrayDoubleClick,MODULES},remote::{Authentication,Options,Profile,Snapshot,Vault},migration,shortcuts};
 use anyhow::{Result,ensure,Context as _};
 use gpui::{prelude::*,div,px,rgb,rgba,App,Window,Context,Entity,FocusHandle,WindowHandle,AnyElement,uniform_list};
 use rolan_core::model::{Id,SystemAction,BackdropMaterial};
@@ -17,6 +17,7 @@ use vault_ui::{CatalogEdit, Picker};
 
 pub type Panel=WindowHandle<RolanApp>;
 type Ctx<'a>=Context<'a,Home>;
+pub(crate) type TraySettingsProbe=std::rc::Rc<std::cell::Cell<[Option<gpui::Point<gpui::Pixels>>;2]>>;
 type GridProbe=std::rc::Rc<std::cell::RefCell<[Option<(Id,gpui::Bounds<gpui::Pixels>)>;3]>>;
 const PAGES:[(&str,&str);5]=[("remote","远程会话"),("launcher","启动台"),("wheel","罗技设备"),("power","保持唤醒"),("settings","设置")];
 fn initial_page(prefs: &Settings) -> &'static str {
@@ -79,6 +80,7 @@ pub struct Home {
     glass:bool,contrast:bool,monitor:Value,vault:Snapshot,remote_page:RemotePage,refresh_epoch:u64,form:Option<Form>,selected:BTreeSet<Id>,
     sources:migration::Sources,dirty_position:Option<(i32,i32)>,
     grid_probe:Option<GridProbe>,
+    tray_settings_probe:Option<TraySettingsProbe>,
     account_groups:bool,
 }
 fn native(win:&Window)->windows_sys::Win32::Foundation::HWND{rolan_ui::window::native_handle(win).unwrap_or_default() as _}
@@ -88,7 +90,7 @@ impl Home {
         let page=initial_page(&prefs);
         let alpha=prefs.controller.floating_opacity_percent;
         Self{desk,panel,prefs,login,shown:false,pending_refresh:true,quit:false,restart,page,focus:cx.focus_handle(),capture_focus:cx.focus_handle(),recording:false,capture_waiting:false,status,rev,os_login:login_enabled(),
-            busy:false,glass:false,contrast:crate::workbench_caption::high_contrast(),monitor:Value::Null,vault:Snapshot::default(),remote_page:RemotePage::Saved,refresh_epoch:0,form:None,selected:BTreeSet::new(),sources,alpha,dirty_position:None,display_changed:false,tray_ready:false,grid_probe:None,account_groups:false}
+            busy:false,glass:false,contrast:crate::workbench_caption::high_contrast(),monitor:Value::Null,vault:Snapshot::default(),remote_page:RemotePage::Saved,refresh_epoch:0,form:None,selected:BTreeSet::new(),sources,alpha,dirty_position:None,display_changed:false,tray_ready:false,grid_probe:None,tray_settings_probe:None,account_groups:false}
     }
     pub fn active(&self,key:&str)->bool{self.prefs.active(key,self.login)}
     /// GPUI may use CW_USEDEFAULT for a window initially created hidden.
@@ -240,6 +242,11 @@ impl Home {
         let sync_login=next.login()!=self.prefs.login()||next.modules!=self.prefs.modules;
         self.save(next,sync_login,cx);
     }
+    fn set_tray_double_click(&mut self, choice:TrayDoubleClick, cx:&mut Ctx<'_>){
+        if self.prefs.tray_double_click==choice{return;}
+        let revision=self.rev;
+        self.run(cx,move|desk|{desk.set_tray_double_click(choice,revision)?;Ok("已保存托盘双击动作".into())});
+    }
     fn wheel(&mut self,key:&'static str,data:Value,cx:&mut Ctx<'_>){
         self.run(cx,move|d|{d.wheel_op(key,data)?;Ok("已提交设备操作，等待状态回报".into())});
     }
@@ -249,6 +256,10 @@ impl Home {
             if !p.session.is_visible(){p.show_panel(None);}
             if p.session.is_visible(){p.focus_panel(w,cx);if !p.restricted(){action(p,w,cx);}cx.notify();}
         });
+    }
+
+    fn show_quick_launcher(&mut self,cx:&mut Ctx<'_>){
+        let _=self.panel.update(cx,|p,w,cx|p.open_quick_launcher(w,cx));
     }
 
     pub fn controller_click(&mut self, target:crate::floating::LeftClick, win:&mut Window,cx:&mut Ctx<'_>){
@@ -262,7 +273,7 @@ impl Home {
                     self.feedback("启动台未启用，请在工作台设置中启用",cx);
                     return;
                 }
-                let _=self.panel.update(cx,|p,w,cx|p.open_quick_launcher(w,cx));
+                self.show_quick_launcher(cx);
             }
         }
     }
@@ -329,6 +340,18 @@ impl Home {
                 }
                 return;
             }
+            TrayCommand::DoubleClick=>match self.prefs.tray_double_click{
+                TrayDoubleClick::Workbench=>"home",
+                TrayDoubleClick::QuickLauncher=>{
+                    if self.active("launcher"){
+                        self.show_quick_launcher(cx);
+                    }else{
+                        self.command("home",win,cx);
+                        self.feedback("Rolan 启动台当前不可用，已显示工作台",cx);
+                    }
+                    return;
+                }
+            },
             TrayCommand::Toggle=>"launcher",TrayCommand::Workbench=>"home",TrayCommand::Controller=>"controller",
             TrayCommand::Host=>"host",TrayCommand::Power=>"power-toggle",TrayCommand::Wheel=>"wheel",TrayCommand::OpenSettings=>"settings",
             TrayCommand::Refresh=>{self.pending_refresh=true;self.display_changed=true;return;}
@@ -649,6 +672,22 @@ impl Home{
             .into_any_element()
     }
     fn render_settings(&self,cx:&Ctx<'_>)->Vec<AnyElement>{
+        let mut target=strip().child(tag("托盘左键双击"));
+        for (index,(id,choice,label)) in [
+            ("tray-double-home",TrayDoubleClick::Workbench,"显示工作台（默认）"),
+            ("tray-double-rolan",TrayDoubleClick::QuickLauncher,"显示 Rolan 启动台"),
+        ].into_iter().enumerate(){
+            let control=button(cx,id,label,self.prefs.tray_double_click==choice,move|s,_,cx|s.set_tray_double_click(choice,cx));
+            target=target.child(div().relative().child(control).when_some(self.tray_settings_probe.clone(),|el,probe|{
+                el.child(gpui::canvas(|bounds,_,_|bounds.center(),move|_,center,_,_|{
+                    let mut points=probe.get();
+                    points[index]=Some(center);
+                    probe.set(points);
+                }).absolute().left_0().top_0().size_full())
+            }));
+        }
+        let tray=section("系统托盘").child(target)
+            .child(tag("单击仍切换启动台，会等待 Windows 的双击时间。若启动台未启用，双击仍可显示工作台。"));
         let mut startup=section("模块和登录项")
             .child(tag(format!("当前用户登录项 · {}　 启用模块不等于开机自启。全局只注册一个宿主。",if self.os_login{"已注册"}else{"未注册"})));
         for id in MODULES{
@@ -705,7 +744,7 @@ impl Home{
                     Ok("启动拖动诊断已导出。没有标题、连接、配置或凭据；不自动上传。".into())
                 });
             })).child(button(cx,"quit","退出工作台",false,|s,w,c|{s.tray(TrayCommand::Quit,w,c);wake();})));
-        vec![startup.into_any_element(),look.into_any_element(),keys.into_any_element(),migration.into_any_element(),about.into_any_element()]
+        vec![tray.into_any_element(),startup.into_any_element(),look.into_any_element(),keys.into_any_element(),migration.into_any_element(),about.into_any_element()]
     }
     fn remote_view(&self,cx:&Ctx<'_>)->Vec<AnyElement>{
         let back=|from|strip().child(button(cx,"rdp-back","‹ 返回",false,move|s,_,_|s.remote_page=from));
@@ -1232,6 +1271,17 @@ impl Render for Home {
 
 impl Home {
     pub(crate) fn check_refresh_epoch(&self)->u64{ self.refresh_epoch }
+
+    pub(crate) fn check_tray_settings_begin(&mut self, win:&mut Window,cx:&mut Ctx<'_>)->TraySettingsProbe{
+        self.command("settings",win,cx);
+        let probe=TraySettingsProbe::default();
+        self.tray_settings_probe=Some(probe.clone());
+        cx.notify();
+        probe
+    }
+    pub(crate) fn check_tray_settings_end(&mut self){
+        self.tray_settings_probe=None;
+    }
 
     pub(crate) fn check_text_begin(&mut self, value: &str, win: &mut Window, cx: &mut Ctx<'_>) {
         self.present(Form::new("Isolated field input", Editor::Hotkey("home".into()))

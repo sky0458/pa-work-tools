@@ -1,7 +1,7 @@
 use crate::{
     power::Power,
     shortcuts::{self, Bindings},
-    store::{self, Settings},
+    store::{self, Settings, TrayDoubleClick},
 };
 #[cfg(windows)]
 use anyhow::Context;
@@ -262,6 +262,23 @@ impl Desk {
         s.error = None;
         Ok(())
     }
+    pub fn set_tray_double_click(&self, choice: TrayDoubleClick, revision: u64) -> Result<()> {
+        let mut state = self.locked();
+        ensure!(revision == state.revision, "设置已改变，请刷新后重试");
+        ensure!(!state.blocked, "当前配置不可写，请先还原");
+        if state.prefs.tray_double_click == choice {
+            return Ok(());
+        }
+        let mut next = state.prefs.clone();
+        next.tray_double_click = choice;
+        // This preference never changes global keys, modules or registry
+        // startup. Publish it only after the existing atomic save commits.
+        next.save(&self.root)?;
+        state.prefs = next;
+        state.revision += 1;
+        Ok(())
+    }
+
     pub fn restore(&self, revision: u64) -> Result<()> {
         let prior = self.root.join("previous.json");
         let target = self.root.join("settings.json");

@@ -5,9 +5,12 @@
 
 use std::{cell::Cell, sync::{Arc,Mutex,atomic::{AtomicBool,AtomicU8,Ordering},mpsc::{Receiver,Sender,channel}}};
 
+use std::time::{Duration, Instant};
+
 use rolan_platform::{TrayCommand,TrayIcon,tray::{TrayProtocol,TrayRegistration}};
 use windows::Win32::Foundation::{HWND,LPARAM,LRESULT,POINT,RECT,WPARAM};
 use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL,MonitorFromPoint};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
 use windows::Win32::UI::Shell::{
     NIF_ICON,NIF_INFO,NIF_MESSAGE,NIF_SHOWTIP,NIF_TIP,NIM_ADD,NIM_DELETE,NIM_MODIFY,
     NIM_SETFOCUS,NIM_SETVERSION,NIN_SELECT,NOTIFYICON_VERSION_4,
@@ -16,13 +19,13 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW,CREATESTRUCTW,CreatePopupMenu,CreateWindowExW,DefWindowProcW,DestroyMenu,
     DestroyWindow,DispatchMessageW,EndMenu,GWLP_USERDATA,GetCursorPos,GetMessageW,
-    GetSystemMetrics,GetWindowLongPtrW,HMENU,IDI_APPLICATION,LoadIconW,MF_GRAYED,
+    GetSystemMetrics,GetWindowLongPtrW,HMENU,IDI_APPLICATION,KillTimer,LoadIconW,MF_GRAYED,
     MF_STRING,MSG,PostMessageW,PostQuitMessage,RegisterClassW,RegisterWindowMessageW,
-    SM_MENUDROPALIGNMENT,SetForegroundWindow,SetWindowLongPtrW,TPM_BOTTOMALIGN,
+    SM_MENUDROPALIGNMENT,SetForegroundWindow,SetTimer,SetWindowLongPtrW,TPM_BOTTOMALIGN,
     TPM_LEFTALIGN,TPM_NONOTIFY,TPM_RETURNCMD,TPM_RIGHTALIGN,TPM_RIGHTBUTTON,TPMPARAMS,
     TrackPopupMenuEx,TranslateMessage,WINDOW_EX_STYLE,WM_APP,WM_CONTEXTMENU,WM_DISPLAYCHANGE,
-    WM_LBUTTONUP,WM_NCCREATE,WM_NCDESTROY,WM_NULL,WM_POWERBROADCAST,WM_RBUTTONUP,
-    WM_SETTINGCHANGE,WNDCLASSW,WS_POPUP,
+    WM_LBUTTONDBLCLK,WM_LBUTTONDOWN,WM_LBUTTONUP,WM_NCCREATE,WM_NCDESTROY,WM_NULL,
+    WM_POWERBROADCAST,WM_RBUTTONUP,WM_SETTINGCHANGE,WM_TIMER,WNDCLASSW,WS_POPUP,
 };
 use windows::core::PCWSTR;
 use crate::util::WideString;
@@ -40,34 +43,74 @@ const QUIT:u32=WM_APP+12;
 const NOTIFY:u32=WM_APP+13;
 const SHOW_MENU:u32=WM_APP+15;
 const MENU_ID_BASE:usize=100;
+const LEFT_CLICK_TIMER:usize=1;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Anchor { Cursor, Icon(Option<(i32,i32)>) }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-enum Intent { Toggle, Context(Anchor) }
+enum Intent { Mouse(LeftEvent), Keyboard, Context(Anchor) }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum LeftEvent { Down, Up, Select, Double }
 
 fn unpack_point(value:usize)->(i32,i32){(value as i16 as i32,(value>>16) as i16 as i32)}
 fn decode(protocol:TrayProtocol,w:usize,l:isize)->Option<Intent>{
     use Intent::*;
-    match protocol {
-        TrayProtocol::Version4 if (l as u32>>16)==TRAY_ICON_ID=>match l as u32 & 0xffff {
-            // Ignore raw button notifications in version 4; the same physical
-            // click can also generate the corresponding semantic event.
-            NIN_SELECT|TRAY_KEY_SELECT=>Some(Toggle),
-            WM_CONTEXTMENU=>{
-                let hint=unpack_point(w);
-                Some(Context(Anchor::Icon((hint!=(-1,-1)).then_some(hint))))
-            }
-            _=>None,
-        },
-        TrayProtocol::Legacy if w==TRAY_ICON_ID as usize=>match l as u32 {
-            WM_LBUTTONUP=>Some(Toggle),
-            WM_RBUTTONUP=>Some(Context(Anchor::Cursor)),
-            _=>None,
-        },
+    let event = match protocol {
+        TrayProtocol::Version4 if (l as u32>>16)==TRAY_ICON_ID=>l as u32 & 0xffff,
+        TrayProtocol::Legacy if w==TRAY_ICON_ID as usize=>l as u32,
+        _=>return None,
+    };
+    let v4 = protocol==TrayProtocol::Version4;
+    match event {
+        WM_LBUTTONDOWN => Some(Mouse(LeftEvent::Down)),
+        WM_LBUTTONUP => Some(Mouse(LeftEvent::Up)),
+        WM_LBUTTONDBLCLK => Some(Mouse(LeftEvent::Double)),
+        NIN_SELECT if v4 => Some(Mouse(LeftEvent::Select)),
+        TRAY_KEY_SELECT if v4 => Some(Keyboard),
+        WM_CONTEXTMENU if v4 => {
+            let hint=unpack_point(w);
+            Some(Context(Anchor::Icon((hint!=(-1,-1)).then_some(hint))))
+        }
+        WM_RBUTTONUP if !v4 => Some(Context(Anchor::Cursor)),
         _=>None,
     }
 }
+
+// Explorer decides whether the second press is a double (time AND position).
+// Version 4 may send both raw up and NIN_SELECT, in either order. Keep them
+// in one press, never infer a double from two semantic selection callbacks.
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+enum LeftPhase {
+    #[default]
+    Idle,
+    Down,
+    SelectedDown,
+    Released,
+    SuppressTail,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum LeftEffect { None, Candidate, RawRelease, ConfirmRaw, Double }
+impl LeftPhase {
+    fn advance(self,event:LeftEvent,timer_armed:bool)->(Self,LeftEffect){
+        use LeftEvent as Event;
+        use LeftEffect as Effect;
+        match (self,event) {
+            (_,Event::Down)=>(Self::Down,Effect::None),
+            (Self::SuppressTail,_)=>(self,Effect::None),
+            (_,Event::Double)=>(Self::SuppressTail,Effect::Double),
+            (Self::Released,Event::Up|Event::Select)|(Self::SelectedDown,Event::Select)=>(self,Effect::None),
+            (Self::SelectedDown,Event::Up)=>(Self::Released,Effect::ConfirmRaw),
+            (Self::Down,Event::Up)=>(Self::Released,Effect::RawRelease),
+            (Self::Down,Event::Select) if !timer_armed=>(Self::SelectedDown,Effect::Candidate),
+            (Self::Down,Event::Select)=>(self,Effect::None),
+            (Self::Idle,Event::Up|Event::Select)=>(self,Effect::Candidate),
+        }
+    }
+}
+
+#[derive(Clone,Copy)]
+struct PendingClick { deadline:Instant, raw_release:bool }
+
 fn negotiated(added:bool,modified:bool,prior:Option<TrayProtocol>,v4:impl FnOnce()->bool)->Option<TrayProtocol>{
     if !added && !modified{return None;}
     // MODIFY can refresh an existing icon (e.g. a DPI TaskbarCreated); an
@@ -170,6 +213,7 @@ fn run(shared:Arc<Shared>,slot:Arc<Mutex<isize>>,control:Receiver<Control>){
         shared,control,taskbar_created:unsafe{RegisterWindowMessageW(taskbar.as_pcwstr())},
         wake:crate::single_instance::wake_message_id(),want_icon:Cell::new(false),
         menu_open:Cell::new(false),pending_menu:Cell::new(None),closing:Cell::new(false),
+        left_phase:Cell::default(),pending_click:Cell::new(None),
     });
     let Some(hwnd)=create_window(&state)else{tracing::error!("创建托盘消息窗口失败");return;};
     *slot.lock().unwrap_or_else(|e|e.into_inner())=hwnd.0 as isize;
@@ -200,14 +244,91 @@ struct WindowState {
     menu_open:Cell<bool>,
     pending_menu:Cell<Option<Anchor>>,
     closing:Cell<bool>,
+    left_phase:Cell<LeftPhase>,
+    pending_click:Cell<Option<PendingClick>>,
 }
 impl WindowState {
+    fn take_click(&self,hwnd:HWND)->Option<PendingClick>{
+        let pending=self.pending_click.take()?;
+        // SAFETY: this is our own timer on the dedicated tray HWND.
+        unsafe{let _=KillTimer(Some(hwnd),LEFT_CLICK_TIMER);}
+        Some(pending)
+    }
+    fn cancel_click(&self,hwnd:HWND){
+        let pending=self.take_click(hwnd).is_some();
+        if pending || self.left_phase.get()!=LeftPhase::Idle{
+            self.left_phase.set(LeftPhase::SuppressTail);
+        }
+    }
+    fn arm_click(&self,hwnd:HWND,raw_release:bool){
+        if self.pending_click.get().is_some(){return;}
+        // Start from the first completed click. No polling, sleeping or menu
+        // work in the Shell callback. Read the user's current system setting.
+        let delay=unsafe{GetDoubleClickTime()};
+        let deadline=Instant::now()+Duration::from_millis(u64::from(delay));
+        if unsafe{SetTimer(Some(hwnd),LEFT_CLICK_TIMER,delay,None)}!=0{
+            self.pending_click.set(Some(PendingClick{deadline,raw_release}));
+        }else{
+            // Firing immediately on failure could execute both click actions.
+            tracing::warn!("无法预约托盘单击");
+        }
+    }
+    fn note_raw_release(&self){
+        if let Some(mut pending)=self.pending_click.get(){
+            pending.raw_release=true;
+            self.pending_click.set(Some(pending));
+        }
+    }
+    fn on_left(&self,hwnd:HWND,event:LeftEvent){
+        let pending=self.pending_click.get();
+        let (phase,effect)=self.left_phase.get().advance(event,pending.is_some());
+        self.left_phase.set(phase);
+        match effect {
+            LeftEffect::None=>{},
+            LeftEffect::Candidate=>self.arm_click(hwnd,false),
+            LeftEffect::ConfirmRaw=>self.note_raw_release(),
+            LeftEffect::RawRelease=>{
+                if pending.is_some_and(|click|click.raw_release){
+                    // A new down/up with no WM_LBUTTONDBLCLK is a separate
+                    // click, even within the time limit (e.g. outside its rect).
+                    let _=self.take_click(hwnd);
+                    self.shared.push(TrayCommand::Toggle);
+                }
+                self.note_raw_release();
+                self.arm_click(hwnd,true);
+            }
+            LeftEffect::Double=>{
+                // The second down is WM_LBUTTONDBLCLK. Its up and trailing
+                // NIN_SELECT(s) cannot resurrect a single, even after a hold.
+                let _=self.take_click(hwnd);
+                self.shared.push(TrayCommand::DoubleClick);
+            }
+        }
+    }
+    fn on_click_timer(&self,hwnd:HWND){
+        let Some(pending)=self.pending_click.get()else{return;};
+        let remaining=pending.deadline.saturating_duration_since(Instant::now());
+        // KillTimer cannot recall already queued WM_TIMERs. A stale (or
+        // early) message must not commit a newly armed click ahead of time.
+        if !remaining.is_zero(){
+            let delay=remaining.as_nanos().div_ceil(1_000_000) as u32;
+            if unsafe{SetTimer(Some(hwnd),LEFT_CLICK_TIMER,delay,None)}==0{
+                let _=self.take_click(hwnd);
+            }
+        }else{
+            let _=self.take_click(hwnd);
+            if self.shared.mode().is_some() && !self.menu_open.get() && self.pending_menu.get().is_none(){
+                self.shared.push(TrayCommand::Toggle);
+            }
+        }
+    }
     fn cancel_menu(&self){
         self.pending_menu.set(None);
         // SAFETY: invoked only on the native menu owner thread, for its own popup.
         if self.menu_open.get(){unsafe{let _=EndMenu();}}
     }
     fn add(&self,hwnd:HWND){
+        self.cancel_click(hwnd);
         self.cancel_menu();
         let protocol=add_icon(hwnd,self.shared.mode());
         self.shared.protocol.store(protocol.map_or(0,|v|v as u8),Ordering::Release);
@@ -232,7 +353,7 @@ impl WindowState {
                         Control::Remove=>{
                             self.want_icon.set(false);
                             self.shared.protocol.store(0,Ordering::Release);
-                            self.cancel_menu();delete_icon(hwnd);
+                            self.cancel_click(hwnd);self.cancel_menu();delete_icon(hwnd);
                         }
                     }
                 }
@@ -245,6 +366,7 @@ impl WindowState {
             }
             QUIT=>{
                 self.closing.set(true);
+                self.cancel_click(hwnd);
                 self.cancel_menu();
                 // SAFETY: ends this dedicated thread's GetMessageW loop.
                 unsafe{PostQuitMessage(0);}
@@ -253,8 +375,10 @@ impl WindowState {
                 if !self.menu_open.get() && self.pending_menu.get().is_none(){
                     if let Some(event)=self.shared.mode().and_then(|v|decode(v,w.0,l.0)){
                         match event {
-                            Intent::Toggle=>self.shared.push(TrayCommand::Toggle),
+                            Intent::Keyboard=>self.shared.push(TrayCommand::Toggle),
+                            Intent::Mouse(event)=>self.on_left(hwnd,event),
                             Intent::Context(anchor)=>{
+                                self.cancel_click(hwnd);
                                 self.pending_menu.set(Some(anchor));
                                 // A Shell SendMessage must not hold Explorer while
                                 // TrackPopupMenuEx runs its separate modal loop.
@@ -264,6 +388,7 @@ impl WindowState {
                     }
                 }
             }
+            WM_TIMER if w.0==LEFT_CLICK_TIMER=>self.on_click_timer(hwnd),
             SHOW_MENU=>{
                 if let Some(anchor)=self.pending_menu.take().filter(|_|self.shared.mode().is_some()){
                     self.menu_open.set(true);
@@ -413,14 +538,16 @@ mod tests{
     fn v4(msg:u32)->isize{((TRAY_ICON_ID<<16)|msg) as isize}
     fn point(x:i16,y:i16)->usize{(x as u16 as usize)|((y as u16 as usize)<<16)}
     #[test]
-    fn version4_routes_semantic_actions_once_and_preserves_signed_points(){
+    fn version4_decodes_distinct_mouse_and_keyboard_events_and_signed_points(){
         use TrayProtocol::Version4 as Mode;
         assert_eq!(decode(Mode,point(-1420,42),v4(WM_CONTEXTMENU)),Some(Intent::Context(Anchor::Icon(Some((-1420,42))))));
         assert_eq!(decode(Mode,point(-1,-1),v4(WM_CONTEXTMENU)),Some(Intent::Context(Anchor::Icon(None))));
         assert_eq!(decode(Mode,0,v4(WM_RBUTTONUP)),None);
-        assert_eq!(decode(Mode,0,v4(WM_LBUTTONUP)),None);
-        assert_eq!(decode(Mode,0,v4(NIN_SELECT)),Some(Intent::Toggle));
-        assert_eq!(decode(Mode,0,v4(TRAY_KEY_SELECT)),Some(Intent::Toggle));
+        assert_eq!(decode(Mode,0,v4(WM_LBUTTONDOWN)),Some(Intent::Mouse(LeftEvent::Down)));
+        assert_eq!(decode(Mode,0,v4(WM_LBUTTONUP)),Some(Intent::Mouse(LeftEvent::Up)));
+        assert_eq!(decode(Mode,0,v4(WM_LBUTTONDBLCLK)),Some(Intent::Mouse(LeftEvent::Double)));
+        assert_eq!(decode(Mode,0,v4(NIN_SELECT)),Some(Intent::Mouse(LeftEvent::Select)));
+        assert_eq!(decode(Mode,0,v4(TRAY_KEY_SELECT)),Some(Intent::Keyboard));
         assert_eq!(decode(Mode,0,WM_CONTEXTMENU as isize),None);
     }
     #[test]
@@ -430,10 +557,30 @@ mod tests{
         assert_eq!(negotiated(false,true,Some(TrayProtocol::Version4),||false),Some(TrayProtocol::Version4));
         let mode=negotiated(true,false,Some(TrayProtocol::Version4),||false).unwrap();
         assert_eq!(decode(mode,1,WM_RBUTTONUP as isize),Some(Intent::Context(Anchor::Cursor)));
-        assert_eq!(decode(mode,1,WM_LBUTTONUP as isize),Some(Intent::Toggle));
+        assert_eq!(decode(mode,1,WM_LBUTTONDOWN as isize),Some(Intent::Mouse(LeftEvent::Down)));
+        assert_eq!(decode(mode,1,WM_LBUTTONUP as isize),Some(Intent::Mouse(LeftEvent::Up)));
+        assert_eq!(decode(mode,1,WM_LBUTTONDBLCLK as isize),Some(Intent::Mouse(LeftEvent::Double)));
+        assert_eq!(decode(mode,1,v4(WM_LBUTTONDBLCLK)),None);
         assert_eq!(decode(mode,1,WM_CONTEXTMENU as isize),None);
         assert_eq!(decode(mode,1,v4(WM_RBUTTONUP)),None);
         assert_eq!(decode(mode,2,WM_RBUTTONUP as isize),None);
+    }
+    #[test]
+    fn mouse_gesture_coalesces_v4_orders_and_swallows_double_tail_until_new_press(){
+        use LeftEvent as Event;
+        use LeftEffect as Effect;
+        use LeftPhase as Phase;
+        assert_eq!(Phase::Idle.advance(Event::Select,false),(Phase::Idle,Effect::Candidate));
+        assert_eq!(Phase::Idle.advance(Event::Down,false),(Phase::Down,Effect::None));
+        assert_eq!(Phase::Down.advance(Event::Select,false),(Phase::SelectedDown,Effect::Candidate));
+        assert_eq!(Phase::SelectedDown.advance(Event::Up,true),(Phase::Released,Effect::ConfirmRaw));
+        assert_eq!(Phase::Down.advance(Event::Up,false),(Phase::Released,Effect::RawRelease));
+        assert_eq!(Phase::Released.advance(Event::Select,true),(Phase::Released,Effect::None));
+        assert_eq!(Phase::Released.advance(Event::Double,true),(Phase::SuppressTail,Effect::Double));
+        for event in [Event::Up,Event::Select,Event::Double]{
+            assert_eq!(Phase::SuppressTail.advance(event,false),(Phase::SuppressTail,Effect::None));
+        }
+        assert_eq!(Phase::SuppressTail.advance(Event::Down,false),(Phase::Down,Effect::None));
     }
     #[test]
     fn tray_lifecycle_accepts_commands_and_tears_down(){

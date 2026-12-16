@@ -6,11 +6,11 @@ use rolan_platform::{TrayCommand,tray::TrayProtocol};
 use rolan_platform_windows::tray::{TRAY_CALLBACK_MESSAGE,TRAY_ICON_ID,TRAY_KEY_SELECT};
 use windows_sys::Win32::{
     Foundation::HWND,System::Threading::GetCurrentProcessId,
-    UI::{Input::KeyboardAndMouse::VK_ESCAPE,
+    UI::{Input::KeyboardAndMouse::{GetDoubleClickTime,VK_ESCAPE},
         Shell::{NIM_DELETE,NIN_SELECT,NOTIFYICONDATAW,Shell_NotifyIconW},
         WindowsAndMessaging::*},
 };
-use crate::home::{Home,Panel};
+use crate::{home::{Home,Panel}, store::{Settings,TrayDoubleClick}};
 
 const PULSE:Duration=Duration::from_millis(15);
 async fn wait(cx:&mut AsyncApp,limit:Duration,reason:&str,mut condition:impl FnMut(&mut AsyncApp)->Result<bool>)->Result<()>{
@@ -65,6 +65,55 @@ fn commands(panel:Panel,cx:&mut AsyncApp)->Result<Vec<TrayCommand>>{
 async fn take(panel:Panel,cx:&mut AsyncApp,wanted:TrayCommand,why:&str)->Result<()>{
     wait(cx,Duration::from_secs(2),why,|cx|Ok(commands(panel,cx)?.contains(&wanted))).await
 }
+fn activation_commands(panel:Panel,cx:&mut AsyncApp)->Result<Vec<TrayCommand>>{
+    Ok(commands(panel,cx)?.into_iter()
+        .filter(|c| matches!(c,TrayCommand::Toggle|TrayCommand::DoubleClick|TrayCommand::Workbench))
+        .collect())
+}
+fn expect_activation(panel:Panel,cx:&mut AsyncApp,expected:&[TrayCommand])->Result<()>{
+    let found=activation_commands(panel,cx)?;
+    ensure!(found==expected,"unexpected tray route; expected {expected:?}, received {found:?}");
+    Ok(())
+}
+fn first_release(raw:u64,semantic_first:bool)->Result<()>{
+    v4(raw,WM_LBUTTONDOWN)?;
+    let sequence=if semantic_first{[NIN_SELECT,WM_LBUTTONUP]}else{[WM_LBUTTONUP,NIN_SELECT]};
+    for event in sequence{v4(raw,event)?;}
+    Ok(())
+}
+fn double_tail(raw:u64)->Result<()>{
+    // Both documented raw tail and duplicate semantic callbacks are allowed
+    // by the decoder. They must not prompt a later second action.
+    for event in [NIN_SELECT,WM_LBUTTONUP,NIN_SELECT]{v4(raw,event)?;}
+    Ok(())
+}
+async fn quiet_after_double_time(panel:Panel,cx:&mut AsyncApp,double_time:Duration)->Result<()>{
+    cx.background_executor().timer(double_time+PULSE*5).await;
+    expect_activation(panel,cx,&[])
+}
+async fn click_settings(main:WindowHandle<Home>,cx:&mut AsyncApp,home:u64,choice:TrayDoubleClick)->Result<()>{
+    let (probe,root,mut expected)=main.update(cx,|h,w,cx|{
+        (h.check_tray_settings_begin(w,cx),h.desk.root.clone(),h.prefs.clone())
+    })?;
+    ensure!(expected.tray_double_click!=choice,"test must change the setting");
+    let selected=usize::from(choice==TrayDoubleClick::QuickLauncher);
+    let mut point=None;
+    wait(cx,Duration::from_secs(2),"tray setting button did not paint",|cx|{
+        point=main.update(cx,|_,w,_|probe.get()[selected].map(|p|{
+            let dpi=w.scale_factor();
+            ((f32::from(p.x)*dpi).round() as i32,(f32::from(p.y)*dpi).round() as i32)
+        }))?;
+        Ok(point.is_some())
+    }).await?;
+    crate::workbench_caption::check_client_click(home,point.unwrap())?;
+    wait(cx,Duration::from_secs(3),"clicking the painted tray option did not commit",|cx|
+        main.update(cx,|h,_,_|h.prefs.tray_double_click==choice)).await?;
+    main.update(cx,|h,_,_|h.check_tray_settings_end())?;
+    expected.tray_double_click=choice;
+    ensure!(Settings::load(&root)?==expected,"reopened profile changed outside the selected tray action");
+    Ok(())
+}
+
 async fn cycle_context(raw:u64,cx:&mut AsyncApp)->Result<()>{
     v4(raw,WM_CONTEXTMENU)?;
     wait(cx,Duration::from_secs(2),"WM_CONTEXTMENU did not open an actual USER32 tray menu",|_|native_menu(raw)).await
@@ -156,34 +205,102 @@ pub async fn exercise(main:WindowHandle<Home>,panel:Panel,cx:&mut AsyncApp,home:
     ensure!(unsafe{IsWindowVisible(home as HWND)!=0},"tray menu command did not restore the real Workbench");
     crate::qualify_rolan::close_main(main,cx,home)?;
 
-    // Simulate a lost registration only: never restart Explorer or target any
-    // other tray icon. Then send the same registered broadcast ID to our HWND.
+    let double_time=Duration::from_millis(u64::from(unsafe{GetDoubleClickTime()}));
+    let started=Instant::now();
+    first_release(raw,true)?;
+    expect_activation(panel,cx,&[])?;
+    wait(cx,double_time+Duration::from_secs(2),"v4 single click did not toggle after the native timer",|cx|{
+        let found=activation_commands(panel,cx)?;
+        if found.is_empty(){return Ok(false);}
+        ensure!(found==[TrayCommand::Toggle] && started.elapsed()>=double_time,
+            "forwarded v4 single click fired twice or before the Windows double-click interval: {found:?}");
+        Ok(true)
+    }).await?;
+    main.update(cx,|h,w,cx|h.tray(TrayCommand::Toggle,w,cx))?;
+    ensure!(unsafe{IsWindowVisible(launcher as HWND)!=0 && IsWindowVisible(home as HWND)==0},
+        "tray left single click did not open just the quick launcher");
+    v4(raw,TRAY_KEY_SELECT)?;
+    // Checked synchronously after the callback returns: keyboard never waits
+    // for a mouse double-click or inherits its suppression.
+    expect_activation(panel,cx,&[TrayCommand::Toggle])?;
+    main.update(cx,|h,w,cx|h.tray(TrayCommand::Toggle,w,cx))?;
+    ensure!(unsafe{IsWindowVisible(launcher as HWND)==0},"tray keyboard toggle left the launcher visible");
+    ensure!(main.update(cx,|h,_,_|h.prefs.tray_double_click==TrayDoubleClick::Workbench)?,
+        "a fresh profile did not default to Workbench");
+
+    first_release(raw,false)?;
+    expect_activation(panel,cx,&[])?;
+    v4(raw,WM_LBUTTONDBLCLK)?;
+    v4(raw,WM_LBUTTONDBLCLK)?;
+    expect_activation(panel,cx,&[TrayCommand::DoubleClick])?;
+    main.update(cx,|h,w,cx|h.tray(TrayCommand::DoubleClick,w,cx))?;
+    ensure!(unsafe{IsWindowVisible(home as HWND)!=0 && IsWindowVisible(launcher as HWND)==0},
+        "default double click must show only Workbench");
+    quiet_after_double_time(panel,cx,double_time).await?;
+    // Even an intentionally held second press must not open/toggle Rolan
+    // when its up arrives after the first click's timer could have expired.
+    double_tail(raw)?;
+    expect_activation(panel,cx,&[])?;
+    quiet_after_double_time(panel,cx,double_time).await?;
+
+    click_settings(main,cx,home,TrayDoubleClick::QuickLauncher).await?;
+    crate::qualify_rolan::close_main(main,cx,home)?;
+
+    // Lose only our own registration, while a left single is still pending.
+    // Never restart Explorer, mutate its preferences or target another icon.
+    first_release(raw,false)?;
+    expect_activation(panel,cx,&[])?;
     let own=NOTIFYICONDATAW{cbSize:std::mem::size_of::<NOTIFYICONDATAW>() as u32,hWnd:h,uID:TRAY_ICON_ID,..Default::default()};
     ensure!(unsafe{Shell_NotifyIconW(NIM_DELETE,&own)}!=0,"could not remove the isolated icon for reconstruction");
     let name:Vec<u16>="TaskbarCreated\0".encode_utf16().collect();
     let message=unsafe{RegisterWindowMessageW(name.as_ptr())};
     ensure!(message!=0,"TaskbarCreated registration failed");
     send(raw,message,0,0)?;
-    take(panel,cx,TrayCommand::Presence(true),"native TaskbarCreated did not re-register the tray icon").await?;
+    wait(cx,Duration::from_secs(2),"native TaskbarCreated did not re-register the tray icon",|cx|{
+        let batch=commands(panel,cx)?;
+        ensure!(!batch.iter().any(|c|matches!(c,TrayCommand::Toggle|TrayCommand::DoubleClick|TrayCommand::Workbench)),
+            "tray reconstruction leaked a pending click");
+        Ok(batch.contains(&TrayCommand::Presence(true)))
+    }).await?;
     ensure!(panel.update(cx,|p,_,_|p.services.tray.shell_registration())?==Some(icon),
         "tray reconstruction lost the original owner or v4");
+    quiet_after_double_time(panel,cx,double_time).await?;
+    // A competing right click must cancel the pending left single, rather
+    // than showing the launcher while or after the native menu is up.
+    first_release(raw,true)?;
+    expect_activation(panel,cx,&[])?;
     cycle_context(raw,cx).await?;
     menu_key(raw,VK_ESCAPE)?;
     close_context(raw,cx).await?;
+    quiet_after_double_time(panel,cx,double_time).await?;
 
-    v4(raw,WM_LBUTTONUP)?;
-    cx.background_executor().timer(Duration::from_millis(40)).await;
-    ensure!(commands(panel,cx)?.is_empty(),"v4 raw left button also toggled the panel");
-    v4(raw,NIN_SELECT)?;
-    take(panel,cx,TrayCommand::Toggle,"v4 pointer selection did not toggle the launcher").await?;
-    main.update(cx,|h,w,cx|h.tray(TrayCommand::Toggle,w,cx))?;
-    ensure!(unsafe{IsWindowVisible(launcher as HWND)!=0 && IsWindowVisible(home as HWND)==0},
-        "tray left click did not open just the quick launcher");
+    for _ in 0..2{
+        // A second double on an already visible launcher is an explicit show,
+        // not a toggle. Keep the Workbench parked throughout both gestures.
+        first_release(raw,true)?;
+        expect_activation(panel,cx,&[])?;
+        v4(raw,WM_LBUTTONDBLCLK)?;
+        double_tail(raw)?;
+        expect_activation(panel,cx,&[TrayCommand::DoubleClick])?;
+        main.update(cx,|h,w,cx|h.tray(TrayCommand::DoubleClick,w,cx))?;
+        ensure!(unsafe{IsWindowVisible(home as HWND)==0 && IsWindowVisible(launcher as HWND)!=0}
+            && panel.update(cx,|p,_,_|p.session.is_visible() && p.screen==rolan_ui::Screen::Panel)?,
+            "configured double click did not show just Rolan, or toggled it closed");
+    }
+    quiet_after_double_time(panel,cx,double_time).await?;
     v4(raw,TRAY_KEY_SELECT)?;
-    take(panel,cx,TrayCommand::Toggle,"v4 keyboard selection did not toggle the launcher").await?;
+    expect_activation(panel,cx,&[TrayCommand::Toggle])?;
     main.update(cx,|h,w,cx|h.tray(TrayCommand::Toggle,w,cx))?;
-    ensure!(unsafe{IsWindowVisible(launcher as HWND)==0},"tray keyboard toggle left the launcher visible");
-    Ok("Native notification-area v4: real icon, synchronous callback returns, one native menu, Escape/reopen, Workbench command, TaskbarCreated re-add, pointer/keyboard toggle; legacy protocol separately unit-verified".into())
+    ensure!(unsafe{IsWindowVisible(launcher as HWND)==0},"double tail wrongly blocked keyboard activation");
+
+    cycle_context(raw,cx).await?;
+    invoke_native_menu_item(raw,"设置")?;
+    close_context(raw,cx).await?;
+    take(panel,cx,TrayCommand::OpenSettings,"native menu selection did not reach Settings").await?;
+    main.update(cx,|h,w,cx|h.tray(TrayCommand::OpenSettings,w,cx))?;
+    click_settings(main,cx,home,TrayDoubleClick::Workbench).await?;
+    crate::qualify_rolan::close_main(main,cx,home)?;
+    Ok(format!("Native notification-area v4: real Shell icon and HWND callbacks; native menu, Escape/reopen, Workbench command, TaskbarCreated re-add; legacy ABI unit-verified\nNative tray double-click: callback double cancels mouse single and swallows delayed up/duplicate selects; default Workbench / persisted Rolan show / reset via painted settings; keyboard stays immediate; Windows double time={} ms; synthetic callback inputs, not physical Explorer mouse delivery",double_time.as_millis()))
 }
 
 /// Last step in the shipping binary: the same menu used for Workbench, but
@@ -198,7 +315,7 @@ pub async fn quit(main:WindowHandle<Home>,panel:Panel,cx:&mut AsyncApp,home:u64)
     let mut selected=None;
     wait(cx,Duration::from_secs(2),"native Quit was not dispatched",|cx|{
         let batch=commands(panel,cx)?;
-        ensure!(!batch.iter().any(|c|matches!(c,TrayCommand::Workbench|TrayCommand::Toggle|TrayCommand::Restart)),
+        ensure!(!batch.iter().any(|c|matches!(c,TrayCommand::Workbench|TrayCommand::Toggle|TrayCommand::DoubleClick|TrayCommand::Restart)),
             "Quit also restored, toggled or restarted");
         selected=crate::exit_request(&batch,&[]);
         Ok(selected.is_some())
@@ -208,6 +325,7 @@ pub async fn quit(main:WindowHandle<Home>,panel:Panel,cx:&mut AsyncApp,home:u64)
         h.tray(selected.unwrap(),w,cx);
         // Late messages already present in a queue must not resurrect a view.
         h.tray(TrayCommand::Workbench,w,cx);
+        h.tray(TrayCommand::DoubleClick,w,cx);
         h.tray(TrayCommand::Presence(false),w,cx);
         h.tray(TrayCommand::Restart,w,cx);
         h.quit && !h.shown && !h.restart.load(std::sync::atomic::Ordering::Acquire)

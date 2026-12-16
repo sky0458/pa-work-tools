@@ -23,6 +23,27 @@ pub struct Module {
     pub login: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayDoubleClick {
+    #[default]
+    Workbench,
+    QuickLauncher,
+}
+impl TrayDoubleClick {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    // A stale or malformed value is local to this preference: never block
+    // startup or discard the rest of an otherwise valid settings file.
+    fn deserialize<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        Ok(match serde_json::Value::deserialize(input)?.as_str() {
+            Some("quick_launcher") => Self::QuickLauncher,
+            _ => Self::Workbench,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -35,6 +56,8 @@ pub struct Settings {
     pub floating: bool,
     #[serde(default)]
     pub controller: crate::floating::Options,
+    #[serde(default, deserialize_with = "TrayDoubleClick::deserialize", skip_serializing_if = "TrayDoubleClick::is_default")]
+    pub tray_double_click: TrayDoubleClick,
     #[serde(default)]
     pub login_visible: bool,
     #[serde(default)]
@@ -76,6 +99,7 @@ impl Default for Settings {
             library: Library::default(),
             floating: true,
             controller: Default::default(),
+            tray_double_click: TrayDoubleClick::default(),
             login_visible: false,
             remember_page: false,
             last_page: String::new(),
@@ -193,6 +217,39 @@ mod tests {
         }
         s.modules.get_mut("power").unwrap().login = true;
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn tray_double_click_defaults_without_touching_existing_preferences() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let original = Settings { glass: true, ..Settings::default() };
+        let legacy = serde_json::to_value(&original).unwrap();
+        assert!(!legacy.as_object().unwrap().contains_key("tray_double_click"));
+        let settings = root.join("settings.json");
+        let mut cases = vec![legacy.clone()];
+        for value in [
+            serde_json::json!("obsoleted"),
+            serde_json::Value::Null,
+            serde_json::json!(3),
+            serde_json::json!({"action": "quick_launcher"}),
+            serde_json::json!("workbench"),
+        ] {
+            let mut config = legacy.clone();
+            config["tray_double_click"] = value;
+            cases.push(config);
+        }
+        for config in cases {
+            let bytes = serde_json::to_vec(&config).unwrap();
+            fs::write(&settings, &bytes).unwrap();
+            assert_eq!(Settings::load(root).unwrap(), original);
+            assert_eq!(fs::read(&settings).unwrap(), bytes, "loading is read-only");
+        }
+        let changed = Settings { tray_double_click: TrayDoubleClick::QuickLauncher, ..original.clone() };
+        changed.save(root).unwrap();
+        assert_eq!(Settings::load(root).unwrap(), changed);
+        original.save(root).unwrap();
+        assert_eq!(Settings::load(root).unwrap(), original);
     }
 
     #[test]
