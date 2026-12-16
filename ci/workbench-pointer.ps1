@@ -593,17 +593,17 @@ function Test-CaptionControls([uint32]$Id,[IntPtr]$Hwnd,[IntPtr]$Tray) {
     }
 }
 
-function Test-LauncherHotkey([uint32]$Id,[IntPtr]$Home,[IntPtr]$Launcher,[IntPtr]$Peer) {
+function Test-LauncherHotkey([uint32]$Id,[IntPtr]$WorkbenchWindow,[IntPtr]$Launcher,[IntPtr]$Peer) {
     [PaColdPointer]::Desktop()
-    $null=[PaColdPointer]::OwnerThread($Id,$Home)
+    $null=[PaColdPointer]::OwnerThread($Id,$WorkbenchWindow)
     $null=[PaColdPointer]::OwnerThread($Id,$Launcher)
     $keys=@(0xa2,0xa4,0xa0,0x77) # left Ctrl/Alt/Shift + F8, owned synthetic fixture only
     if (@(0x11,0x12,0x10,0x77 | Where-Object { [PaColdPointer]::KeyHeld($_) }).Count -ne 0) {
         throw 'The isolated hotkey is already physically pressed'
     }
-    [PaColdPointer]::Post($Id,$Home,0x0010)
+    [PaColdPointer]::Post($Id,$WorkbenchWindow,0x0010)
     Confirm-Condition {
-        ![PaColdPointer]::IsWindowVisible($Home) -and ![PaColdPointer]::IsWindowVisible($Launcher) -and
+        ![PaColdPointer]::IsWindowVisible($WorkbenchWindow) -and ![PaColdPointer]::IsWindowVisible($Launcher) -and
             [PaColdPointer]::GetForegroundWindow() -eq $Peer
     } 'Launcher hotkey did not start with both PA windows hidden and known peer foreground'
     try {
@@ -615,7 +615,7 @@ function Test-LauncherHotkey([uint32]$Id,[IntPtr]$Home,[IntPtr]$Launcher,[IntPtr
             if ([PaColdPointer]::GetForegroundWindow() -ne $Launcher) { throw 'Unverified foreground during held hotkey' }
             [PaColdPointer]::Key(0x77,$true) # same pressed key, no intervening keyup
             Start-Sleep -Milliseconds 60
-            if (![PaColdPointer]::IsWindowVisible($Launcher) -or [PaColdPointer]::IsWindowVisible($Home)) {
+            if (![PaColdPointer]::IsWindowVisible($Launcher) -or [PaColdPointer]::IsWindowVisible($WorkbenchWindow)) {
                 throw 'Repeated down of the held key toggled the window or opened Workbench'
             }
         }
@@ -624,7 +624,7 @@ function Test-LauncherHotkey([uint32]$Id,[IntPtr]$Home,[IntPtr]$Launcher,[IntPtr
         if ([PaColdPointer]::GetForegroundWindow() -ne $Launcher) { throw 'Unverified foreground before second hotkey' }
         [PaColdPointer]::Key(0x77,$true)
         Confirm-Condition {
-            ![PaColdPointer]::IsWindowVisible($Launcher) -and ![PaColdPointer]::IsWindowVisible($Home) -and
+            ![PaColdPointer]::IsWindowVisible($Launcher) -and ![PaColdPointer]::IsWindowVisible($WorkbenchWindow) -and
                 [PaColdPointer]::GetForegroundWindow() -eq $Peer
         } 'Second OS-generated WM_HOTKEY did not hide just the independent launcher'
         Note 'HOTKEY PASS: normally started packaged app read its configured Ctrl+Alt+Shift+F8; real USER32 input showed, six held down events did not toggle, release and fresh press hid and restored focus to the owned peer'
