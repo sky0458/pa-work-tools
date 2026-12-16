@@ -589,10 +589,32 @@ impl RolanApp {
     /// Explicit desktop entry, not an app/manager activation or a modal dialog.
     /// An unfinished first-run flow and a locked or protected view still win.
     pub fn open_quick_launcher(&mut self, win: &mut Window, cx: &mut Context<Self>) {
-        if !self.summon(None, true) { return; }
+        self.recall(true, win, cx);
+    }
+
+    /// A global shortcut is a request to show and focus, not a tray toggle.
+    /// A pinned, Ctrl-held or still launching window may already be visible
+    /// while another application owns the keyboard.
+    pub fn summon_from_hotkey(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        self.recall(false, win, cx);
+    }
+
+    fn recall(&mut self, quick: bool, win: &mut Window, cx: &mut Context<Self>) {
+        let before = self.services.foreground.current();
+        if !self.summon(before, quick) { return; }
         if let Some(hwnd) = self.native_window {
             rolan_platform_windows::window_control::foreground_launcher(hwnd);
+            if self.services.foreground.current() == Some(hwnd) {
+                if let Some(from) = before.filter(|from| *from != hwnd) {
+                    self.session.refocus_from(from);
+                }
+                self.clear_blur_hold();
+            }
         }
+        // A launch already in flight belongs to the prior interaction.
+        // Its success still updates usage and link metadata, but cannot take
+        // away the window the user just explicitly requested again.
+        self.jobs.keep_panel_after_launch();
         self.focus_panel(win,cx);
         cx.notify();
     }
@@ -665,7 +687,7 @@ impl RolanApp {
         restore
     }
 
-    /// 呼出 / 隐藏切换（托盘左键与呼出键）。
+    /// 呼出 / 隐藏切换（托盘左键；全局热键总是显式呼出）。
     pub fn toggle_panel(&mut self, foreground: Option<u64>) {
         if self.session.is_visible() && !self.is_peeking() {
             self.hide_panel();
@@ -1009,8 +1031,8 @@ impl RolanApp {
     pub fn activate_item(&mut self,item_id:&Id) {
         if let Some(item)=self.store.database().find_item(item_id).cloned(){self.request_open(item,false);}
     }
-    pub(crate) fn after_launch(&mut self,item_id:&Id) {
-        self.store.record_launch(item_id);
+    pub(crate) fn finish_launch_visibility(&mut self, owner: Option<usize>) {
+        if owner != Some(self.summon_epoch) || !self.session.is_visible() { return; }
         self.session.note_launch();
         if self.hides_after_launch() {
             self.hide_panel();

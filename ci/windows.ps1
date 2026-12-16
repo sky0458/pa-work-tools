@@ -3,6 +3,7 @@ New-Item -ItemType Directory -Path dist | Out-Null
 Copy-Item target/release/pa-work-tools.exe dist/
 Copy-Item README.md,docs/*.txt,docs/*.md,Cargo.lock dist/
 $exe = (Resolve-Path dist/pa-work-tools.exe).Path
+$env:PA_ROLAN_QUALIFICATION_PEER = (Resolve-Path target/release/pa-native-probe.exe).Path
 $smoke = Start-Process -FilePath $exe -WorkingDirectory (Resolve-Path dist).Path -ArgumentList '--check-package' -PassThru
 # A separate CI-only observer cannot hold the shipping process timeout.
 # Do not grant extra access or use a desktop grab if composition is unsupported.
@@ -27,7 +28,7 @@ if (!(Test-Path desktop-smoke.txt)) { throw 'Application did not produce a smoke
 if (!(Select-String -Path desktop-smoke.txt -Pattern 'GPUI desktop lifecycle completed' -Quiet)) { throw 'GPUI smoke did not finish' }
 if (@(Select-String -Path desktop-smoke.txt -SimpleMatch -Pattern 'dispatch_to_visible_and_focus_requested_us=').Count -ne 31) { throw 'Missing summon probes' }
 if (@(Select-String -Path desktop-smoke.txt -SimpleMatch -Pattern 'gpui_synthetic_character_and_search_us=').Count -ne 31) { throw 'Missing GPUI input samples' }
-foreach ($probe in @('Native notification-area v4:', 'Rolan R: real Win32 clicks','Rolan context menu: actual right-click','Rolan feedback: actual drop','Rolan pin: actual toolbar click','Rolan Ctrl hold/release')) {
+foreach ($probe in @('Native notification-area v4:', 'Rolan R: real Win32 clicks','Rolan context menu: actual right-click','Rolan feedback: actual drop','Rolan pin: actual toolbar click','Rolan Ctrl hold/release','Rolan cold caption:', 'Rolan single registered shortcut:')) {
     if (!(Select-String -Path desktop-smoke.txt -SimpleMatch -Pattern $probe -Quiet)) { throw "Missing native package regression: $probe" }
 }
 $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()

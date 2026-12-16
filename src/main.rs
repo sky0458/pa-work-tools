@@ -195,6 +195,11 @@ fn main()->anyhow::Result<()>{
                 let peer=qualify_rolan::open_peer(cx).await.expect("isolated foreground peer");
                 qualify_rolan::close_to_tray(main,panel,cx,hwnd).await.expect("real main HWND hidden to tray");
                 report.push_str(&format!("\ntray_dispatch={tray} shell_icon_ack=true workbench_native_hidden=true"));
+                if inspect {
+                    let a=qualify_rolan::check_recall_and_caption(main,panel,cx,&desk,peer).await
+                        .expect("cold Rolan header and one-key recall");
+                    report.push('\n');report.push_str(&a.join("\n"));
+                }
                 let tray_report=qualify_tray::exercise(main,panel,cx,hwnd).await.expect("native notification-area menu contract");
                 report.push_str(&format!("\n{tray_report}"));
                 let mut sample_us=Vec::new();
@@ -295,7 +300,10 @@ fn main()->anyhow::Result<()>{
                     }
                     for event in p.services.hotkeys.poll_events(){
                         match event.binding {
-                            HotkeyBinding::Summon|HotkeyBinding::Search=>p.show_panel(None),
+                            HotkeyBinding::Summon|HotkeyBinding::Search=>{
+                                p.summon_from_hotkey(w,cx);
+                                continue;
+                            }
                             HotkeyBinding::Item(id)=>{
                                 if p.restricted(){p.show_panel(None);}
                                 else if p.jobs.pending.is_none(){p.activate_item(&id);if p.jobs.pending.is_some(){p.show_panel(None);}}
@@ -317,7 +325,7 @@ fn main()->anyhow::Result<()>{
                     }
                     for action in actions {
                         if action=="host"{if let Some(d)=deck.as_mut(){d.collapse();}}
-                        h.command(&action,w,cx);
+                        h.global_hotkey(&action,w,cx);
                     }
                     if let Some(d)=deck.as_mut(){
                         use floating::Action;

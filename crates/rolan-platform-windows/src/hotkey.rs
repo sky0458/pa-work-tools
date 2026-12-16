@@ -107,6 +107,23 @@ impl WindowsHotkeyManager {
         }
     }
 
+    /// CI only: one notification to this manager's owned HWND for a chord
+    /// USER32 has actually registered. Never synthesize system-wide input.
+    #[doc(hidden)]
+    pub fn post_registered_for_check(&self, binding: &HotkeyBinding) -> anyhow::Result<()> {
+        anyhow::ensure!(std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true")
+            && std::env::args().any(|arg|arg=="--check-package"),
+            "requires an isolated Windows package check");
+        let (id, key) = *self.shared.active.lock().unwrap().get(binding)
+            .ok_or_else(||anyhow::anyhow!("test chord was not registered"))?;
+        let raw = *self.hwnd.lock().unwrap();
+        anyhow::ensure!(raw != 0, "test registration has no owner");
+        let chord = ((key.vk_code << 16) | (key.modifiers & 0x000f)) as isize;
+        // SAFETY: only sends to this sandboxed router's live message window.
+        unsafe { PostMessageW(Some(HWND(raw as *mut _)), WM_HOTKEY, WPARAM(id as usize), LPARAM(chord))?; }
+        Ok(())
+    }
+
     fn wake(&self, message: u32) {
         let hwnd = *self.hwnd.lock().expect("hotkey hwnd mutex poisoned");
         if hwnd == 0 {

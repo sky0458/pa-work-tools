@@ -55,6 +55,9 @@ pub struct Jobs {
     pub bound_summon:Option<String>,
     pub return_to_import:bool,
     pub busy:bool,
+    // Single outstanding open/command. A later explicit recall revokes only
+    // the automatic close, not the already authorized launch or its result.
+    launch_owner:Option<usize>,
     pub intaking:bool,
     pub icon_pending:Option<Id>,
     pub enabled:bool,
@@ -155,7 +158,10 @@ impl Jobs {
         let out=reply.clone();
         std::thread::spawn(move ||writer(saves,out,paths,base));
         Self{reply,rx,icons,scanner:Default::default(),writer:sender,pending:None,dialog:false,
-             verifying:false,choose_summon:false,bound_summon:None,return_to_import:false,busy:false,intaking:false,icon_pending:None,enabled:false,glass:false,hold:false,last_revision:0,queued_revision:0,snapshots:None}
+             verifying:false,choose_summon:false,bound_summon:None,return_to_import:false,busy:false,launch_owner:None,intaking:false,icon_pending:None,enabled:false,glass:false,hold:false,last_revision:0,queued_revision:0,snapshots:None}
+    }
+    pub(crate) fn keep_panel_after_launch(&mut self) {
+        self.launch_owner = None;
     }
     pub fn request_icon(&self,key:String,request:IconRequest)->bool {
         self.icons.try_send((key,request)).is_ok()
@@ -334,6 +340,10 @@ impl RolanApp {
         self.jobs.snapshots=None;
         let _=self.jobs.writer.send(Write::History);
     }
+    fn begin_launch(&mut self) {
+        self.jobs.busy = true;
+        self.jobs.launch_owner = self.session.is_visible().then_some(self.summon_epoch);
+    }
     pub fn request_open(&mut self,item:Item,confirmed:bool) {
         if self.restricted(){self.warn("请先解锁启动台");return;}
         if self.jobs.busy{return;}
@@ -343,13 +353,13 @@ impl RolanApp {
             self.jobs.pending=Some(Pending::Open(item));return;
         }
         let term=self.store.settings().search.terminal;
-        self.jobs.busy=true;
+        self.begin_launch();
         let tx=self.jobs.reply.clone();
         std::thread::spawn(move||post(&tx,Reply::Done(item.id.clone(),launch(item,term))));
     }
     pub fn run_confirmed_command(&mut self,command:String){
-        if self.restricted() || !self.store.settings().general.command_mode || command.trim().is_empty() { return; }
-        self.jobs.busy=true;
+        if self.restricted() || self.jobs.busy || !self.store.settings().general.command_mode || command.trim().is_empty() { return; }
+        self.begin_launch();
         let tx=self.jobs.reply.clone();
         let term=self.store.settings().search.terminal;
         std::thread::spawn(move||{
@@ -445,13 +455,15 @@ impl RolanApp {
                 }
                 Reply::Done(id,result)=>{
                     self.jobs.busy=false;
+                    let owner=self.jobs.launch_owner.take();
                     match result {
                         Ok(item)=>{
                             let id=item.id.clone();
                             self.store.update_item(&id,|i|{
                                 i.target=item.target;i.file_id=item.file_id;i.link_state=LinkState::Ok;
                             });
-                            self.after_launch(&id);
+                            self.store.record_launch(&id);
+                            self.finish_launch_visibility(owner);
                         },
                         Err(e)=>{
                             if e.to_string().starts_with("无法定位")||e.to_string().starts_with("原路径文件已替换"){self.store.set_link_state(&id,LinkState::Broken);}
@@ -461,7 +473,8 @@ impl RolanApp {
                 }
                 Reply::Command(ok)=>{
                     self.jobs.busy=false;
-                    if ok {self.session.note_launch();if self.hides_after_launch(){self.hide_panel();}}
+                    let owner=self.jobs.launch_owner.take();
+                    if ok {self.finish_launch_visibility(owner);}
                     else{self.warn("命令未启动，请核查终端和系统策略");}
                 }
                 Reply::Exported(ok)=>if ok {self.info("已导出")} else {self.warn("导出失败，请检查写入权限")},

@@ -231,6 +231,14 @@ impl Home {
         });
     }
 
+    pub fn global_hotkey(&mut self,key:&str,win:&mut Window,cx:&mut Ctx<'_>){
+        if key=="launcher" {
+            let _=self.panel.update(cx,|p,w,cx|p.summon_from_hotkey(w,cx));
+        } else {
+            self.command(key,win,cx);
+        }
+    }
+
     pub fn command(&mut self,key:&str,win:&mut Window,cx:&mut Ctx<'_>){
         self.end_capture(cx);
         match key {

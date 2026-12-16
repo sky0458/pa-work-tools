@@ -355,6 +355,15 @@ impl PanelSession {
         self.locked = lock_when_hidden;
     }
 
+    /// Explicitly reactivating an already visible panel starts a fresh
+    /// focus lease without resetting search, selection, pin or the unlock state.
+    pub fn refocus_from(&mut self, foreground: u64) {
+        if self.is_visible() {
+            self.previous_foreground = Some(foreground);
+            self.launched_during_session = false;
+        }
+    }
+
     /// 隐藏面板。返回需要归还焦点的窗口（PRD §5.3.1b）。
     ///
     /// 启动了项目就不归还（让新进程拿焦点）。
@@ -651,6 +660,21 @@ mod tests {
             match_kind: MatchKind::NamePrefix,
             score: 100,
         }
+    }
+
+    #[test]
+    fn refocusing_a_visible_panel_updates_the_return_target_without_discarding_input() {
+        let mut s = PanelSession::default();
+        s.show(Some(1), true);
+        s.unlock();
+        s.set_query("ready".into(), vec![]);
+        s.note_launch();
+        s.refocus_from(2);
+        assert_eq!(s.query(), "ready");
+        assert!(!s.is_locked());
+        assert_eq!(s.hide(), Some(2));
+        s.refocus_from(3);
+        assert_eq!(s.hide(), None, "a hidden panel cannot own a new foreground lease");
     }
 
     #[test]

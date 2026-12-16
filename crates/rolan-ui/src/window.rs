@@ -12,7 +12,7 @@ use gpui::{
     WindowOptions, point, px, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use rolan_core::geometry::{MonitorSet, resolve_panel_rect};
+use rolan_core::geometry::{MonitorSet, Rect, resolve_panel_rect};
 use rolan_core::model::{BackdropMaterial, PanelGeometry, Settings};
 use rolan_platform::BackdropApplier;
 
@@ -55,6 +55,66 @@ pub fn panel_window_options(
 pub fn min_size() -> Size<Pixels> {
     let (w, h) = rolan_core::model::tokens::PANEL_MIN;
     size(px(w), px(h))
+}
+
+/// One rendered launcher per GPUI UI thread. Keep the actual drawn
+/// rectangles in client pixels so WM_NCHITTEST can stay synchronous, without
+/// re-entering GPUI, reading the mouse globally, or allocating on pointer moves.
+#[derive(Default)]
+struct CaptionLayout {
+    hwnd: u64,
+    header: Option<Rect>,
+    controls: Vec<Rect>,
+}
+thread_local! {
+    static CAPTION: std::cell::RefCell<CaptionLayout> = const {
+        std::cell::RefCell::new(CaptionLayout { hwnd: 0, header: None, controls: Vec::new() })
+    };
+}
+impl CaptionLayout {
+    fn hits(&self, hwnd: u64, x: i32, y: i32) -> bool {
+        self.hwnd == hwnd && self.header.is_some_and(|header| header.contains(x, y)) &&
+            !self.controls.iter().any(|control| control.contains(x, y))
+    }
+}
+fn caption_pixels(bounds: Bounds<Pixels>, scale: f32) -> Rect {
+    let to_px = |v: Pixels| f32::from(v) * scale;
+    // Round exclusion edges outwards so a fractional DPI never steals the
+    // outermost usable pixel from a button or the search field.
+    Rect::new(
+        to_px(bounds.origin.x).floor() as i32,
+        to_px(bounds.origin.y).floor() as i32,
+        to_px(bounds.origin.x + bounds.size.width).ceil() as i32,
+        to_px(bounds.origin.y + bounds.size.height).ceil() as i32,
+    )
+}
+pub(crate) fn paint_caption(hwnd: u64, bounds: Bounds<Pixels>, scale: f32, header: bool) {
+    CAPTION.with_borrow_mut(|layout| {
+        let valid = bounds.size.width > px(0.) && bounds.size.height > px(0.);
+        if header {
+            layout.hwnd = hwnd;
+            layout.header = valid.then(|| caption_pixels(bounds, scale));
+            layout.controls.clear();
+        } else if layout.hwnd == hwnd && valid {
+            let control = caption_pixels(bounds, scale);
+            if layout.header.is_some_and(|header| header.intersects(&control)) {
+                layout.controls.push(control);
+            }
+        }
+    });
+}
+
+#[doc(hidden)]
+pub fn caption_hit(hwnd: u64, x: i32, y: i32) -> bool {
+    CAPTION.try_with(|layout| layout.borrow().hits(hwnd, x, y)).unwrap_or(false)
+}
+
+#[doc(hidden)]
+pub fn clear_caption(hwnd: u64) {
+    let _ = CAPTION.try_with(|layout| {
+        let mut layout = layout.borrow_mut();
+        if layout.hwnd == hwnd { layout.header = None; layout.controls.clear(); }
+    });
 }
 
 /// 由持久化几何推导窗口 bounds。
@@ -182,6 +242,25 @@ mod tests {
         let scale = set.primary().unwrap().scale;
         assert_eq!(rect.width() as f32 / scale, 720.0);
         assert_eq!(rect.height() as f32 / scale, 460.0);
+    }
+
+    #[test]
+    fn caption_keeps_interactive_pixels_at_fractional_dpi() {
+        let header = Bounds { origin: point(px(1.), px(1.)), size: size(px(420.), px(44.)) };
+        let search = Bounds { origin: point(px(221.), px(8.)), size: size(px(112.), px(28.)) };
+        let b = header;
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            paint_caption(10, b, scale, true);
+            paint_caption(10, search, scale, false);
+            let client = caption_pixels(search, scale);
+            assert!(!caption_hit(10, client.left, client.top));
+            assert!(!caption_hit(10, client.right-1, client.bottom-1));
+            assert!(caption_hit(10, client.left-1, client.top));
+            assert!(!caption_hit(11, client.left-1, client.top));
+            assert!(!caption_hit(10, client.left-1, caption_pixels(b, scale).bottom));
+            clear_caption(10);
+            assert!(!caption_hit(10, client.left-1, client.top));
+        }
     }
 
     #[test]

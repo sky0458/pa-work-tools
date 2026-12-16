@@ -89,9 +89,47 @@ fn shape(hwnd: HWND) {
     }
 }
 
+// Independent process used by the shipping smoke, and never packed into
+// the desktop distribution. Only a temporary foreground test window.
+fn launcher_peer(parent: u32, iteration: u32) {
+    assert!(std::env::var("GITHUB_ACTIONS").as_deref()==Ok("true") && parent!=0 && iteration>0);
+    let caption: Vec<_> = format!("PA qualification launch {parent}/{iteration}\0").encode_utf16().collect();
+    let ready: Vec<_> = "PA qualification foreground grant\0".encode_utf16().collect();
+    let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+    // SAFETY: this independent fixture owns its HWND. The only foreground
+    // permission granted is to its check parent, to model the authority a
+    // physical registered hotkey has and a posted WM_HOTKEY does not.
+    unsafe {
+        let hwnd=CreateWindowExW(0,class.as_ptr(),caption.as_ptr(),WS_OVERLAPPEDWINDOW,
+            110,110,440,270,null_mut(),null_mut(),null_mut(),std::ptr::null());
+        assert!(!hwnd.is_null());
+        ShowWindow(hwnd,SW_SHOWNORMAL);
+        SetForegroundWindow(hwnd);
+        if GetForegroundWindow()==hwnd && AllowSetForegroundWindow(parent)!=0 {
+            SetPropW(hwnd,ready.as_ptr(),1usize as _);
+        }
+        assert_ne!(SetTimer(hwnd,1,15000,None),0,"bounded qualification child");
+        let mut msg=MSG::default();
+        while IsWindow(hwnd)!=0 && GetMessageW(&mut msg,hwnd,0,0)>0 {
+            if msg.message==WM_TIMER { break; }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if IsWindow(hwnd)!=0 {
+            RemovePropW(hwnd,ready.as_ptr());
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
 fn main() {
+    let mut args=std::env::args().skip(1);
+    let mode=args.next();
+    if mode.as_deref()==Some("--launcher-peer"){
+        launcher_peer(args.next().unwrap().parse().unwrap(),args.next().unwrap().parse().unwrap());
+        return;
+    }
     contract();
-    let mode = std::env::args().nth(1);
     if mode.as_deref() == Some("--contract") { return; }
     let interactive = mode.as_deref() != Some("--smoke");
     gpui_platform::application().run(move |cx: &mut App| {

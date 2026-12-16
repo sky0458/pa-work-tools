@@ -23,8 +23,8 @@ pub fn physical_ctrl_down() -> bool {
     unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0 }
 }
 
-/// Activate only the independently shown launcher HWND after the user clicks
-/// its no-activate desktop entry. Respect Windows foreground arbitration:
+/// Activate only the independently shown launcher HWND after an explicit
+/// desktop entry click or shortcut. Respect Windows foreground arbitration:
 /// no Alt injection, thread attachment or activation of another window.
 pub fn foreground_launcher(window: u64) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};

@@ -11,7 +11,7 @@ use std::{cell::Cell, rc::Rc};
 use gpui::{
     Animation, AnimationExt as _, Bounds, Context, ElementInputHandler, ExternalPaths, MouseButton,
     MouseDownEvent, PathPromptOptions, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Size, Window,
-    WindowControlArea, canvas, div, ease_out_quint, img, point, prelude::*, px, size, svg,
+    canvas, div, ease_out_quint, img, point, prelude::*, px, size, svg,
 };
 use rolan_core::l10n::s;
 use rolan_core::model::{
@@ -35,6 +35,18 @@ const MENU_MARGIN: f32 = 5.0;
 const MENU_WIDTH: f32 = 190.0;
 const MENU_ROW: f32 = 28.0;
 
+fn note_caption(hwnd: Option<u64>, bounds: Bounds<Pixels>, win: &Window, header: bool) {
+    if let Some(hwnd) = hwnd {
+        // Scrollable/clipped group tabs only claim their visible pixels.
+        let painted = bounds.intersect(&win.content_mask().bounds);
+        crate::window::paint_caption(hwnd, painted, win.scale_factor(), header);
+    }
+}
+fn caption_area(hwnd: Option<u64>, header: bool) -> impl IntoElement {
+    canvas(|_,_,_|{}, move |bounds,_,win,_|note_caption(hwnd,bounds,win,header))
+        .absolute().left_0().top_0().size_full()
+}
+
 fn menu_bounds(at:Point<Pixels>, viewport:Size<Pixels>, count:usize)->Bounds<Pixels>{
     let width=f32::from(viewport.width);
     let height=f32::from(viewport.height);
@@ -48,11 +60,11 @@ fn menu_bounds(at:Point<Pixels>, viewport:Size<Pixels>, count:usize)->Bounds<Pix
 /// Captures actual GPUI hit boxes only in the isolated shipping-binary check.
 #[doc(hidden)]
 #[derive(Clone, Copy)]
-pub enum CheckControl { RemoveRow, Confirm, Cancel, Pin }
+pub enum CheckControl { RemoveRow, Confirm, Cancel, Pin, Search, Add, Settings }
 #[doc(hidden)]
 #[derive(Clone, Default)]
 pub struct PackageControls{
-    marks:Rc<Cell<[Option<Bounds<Pixels>>;4]>>,
+    marks:Rc<Cell<[Option<Bounds<Pixels>>;7]>>,
     stale_blur:Rc<Cell<usize>>,
     gate_press:Rc<Cell<Option<bool>>>,
     gate_click:Rc<Cell<Option<bool>>>,
@@ -85,6 +97,11 @@ impl Render for RolanApp {
         self.save_if_changed(false);
         self.store.drain_events();
         let theme=self.theme;
+        if self.screen != Screen::Panel || self.restricted() || self.jobs.pending.is_some()
+            || self.context_menu.is_some() || self.overlay.is_some() || self.is_peeking()
+        {
+            if let Some(hwnd) = self.native_window { crate::window::clear_caption(hwnd); }
+        }
         if self.restricted() || self.jobs.pending.is_some() {
             return self.gate(cx).into_any_element();
         }
@@ -332,6 +349,8 @@ impl RolanApp {
         }
         let unlocked=!self.store.settings().general.layout_locked;
         let pinned = self.is_pinned();
+        let caption = self.native_window.filter(|_| self.overlay.is_none() &&
+            self.context_menu.is_none() && !self.is_peeking());
         let drag_hover = self.drag_hover_group.clone();
         let groups: Vec<(rolan_core::model::Id, String)> = self
             .store
@@ -344,6 +363,7 @@ impl RolanApp {
         tab_slot.borrow_mut().clear();
 
         div()
+            .relative()
             .flex()
             .items_center()
             .gap(space(2.0))
@@ -352,10 +372,11 @@ impl RolanApp {
             .border_b_1()
             .border_color(theme.separator())
             .id("rolan-header")
-            // Reserve the grip only. A draggable ancestor must not steal
-            // mouse capture from tabs, search, pin and preferences.
+            // Paint the header first, then subtract the actual interactive
+            // children. The decorative grip and all whitespace act like a caption.
+            .child(caption_area(caption, true))
             .child(div().flex_none().px_1().h_full().flex().items_center().text_color(theme.text_secondary())
-                .window_control_area(WindowControlArea::Drag).child("⠿"))
+                .child("⠿"))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
                 let delta = wheel_delta_y(event);
                 if this.scroll_tabs(delta) {
@@ -418,7 +439,7 @@ impl RolanApp {
                                             .borrow_mut()
                                             .push((tab_id_bounds.clone(), bounds));
                                     },
-                                    |_bounds, _state, _window, _cx| {},
+                                    move |bounds, _, win, _| note_caption(caption,bounds,win,false),
                                 )
                                 .absolute()
                                 .size_full(),
@@ -439,9 +460,9 @@ impl RolanApp {
                             )
                     })),
             )
-            .child(self.render_search_capsule(cx))
+            .child(self.render_search_capsule(caption, cx))
             .child(self.header_button(
-                "plus",
+                "plus", caption, CheckControl::Add,
                 cx.listener(|this, _e, window: &mut Window, cx| {
                     this.pick_paths(window, cx);
                 }),
@@ -472,6 +493,7 @@ impl RolanApp {
                             .h(px(14.0))
                             .text_color(pin_color),
                     )
+                    .child(caption_area(caption, false))
                     .children(self.measure(CheckControl::Pin))
                     .on_click(cx.listener(|this, _e, _w, cx| {
                         this.toggle_pin();
@@ -479,7 +501,7 @@ impl RolanApp {
                     }))
             })
             .child(self.header_button(
-                "gear",
+                "gear", caption, CheckControl::Settings,
                 cx.listener(|this, _e, _w, cx| {
                     this.screen = Screen::Settings;
                     this.settings_tab = SettingsTab::General;
@@ -491,11 +513,14 @@ impl RolanApp {
     fn header_button(
         &self,
         icon: &'static str,
+        caption: Option<u64>,
+        check: CheckControl,
         on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> impl IntoElement {
         let theme = self.theme;
         div()
             .id(SharedString::from(format!("header-button-{icon}")))
+            .relative()
             .flex()
             .items_center()
             .justify_center()
@@ -512,13 +537,15 @@ impl RolanApp {
                     .h(px(16.0))
                     .text_color(theme.text_secondary()),
             )
+            .child(caption_area(caption, false))
+            .children(self.measure(check))
             .on_click(on_click)
     }
 
     /// 顶栏内嵌搜索胶囊（min 110 / ideal 190 / max 240）。
     ///
     /// `ElementInputHandler` canvas 必须在胶囊内，中文输入法才能正常组字。
-    fn render_search_capsule(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_search_capsule(&mut self, caption: Option<u64>, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme;
         let query = self.session.query().to_string();
         let is_command = matches!(
@@ -533,6 +560,8 @@ impl RolanApp {
         div()
             .id("rolan-search-capsule")
             .relative()
+            .child(caption_area(caption, false))
+            .children(self.measure(CheckControl::Search))
             .flex()
             .items_center()
             .gap(space(1.0))

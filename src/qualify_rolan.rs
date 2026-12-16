@@ -1,17 +1,18 @@
 //! Shipping-binary checks against our own HWNDs and a disposable local profile.
-//! No global input, credentials, real shell shortcuts or external applications.
+//! No global input, credentials or real shell shortcuts; the only spawned
+//! application is our isolated package qualification peer.
 use std::{path::{Path,PathBuf},time::{Duration,Instant}};
 use anyhow::{Context as _,Result,ensure};
 use gpui::{AsyncApp,Bounds,ExternalPaths,FileDropEvent,Pixels,PlatformInput,Point,WindowBounds,WindowHandle,
     WindowOptions,Window,Context,point,prelude::*,px,size};
 use rolan_core::{model::{Id,Item,ItemKind,ScreenEdge},persist::{DataPaths,LoadSource,Repository}};
-use rolan_platform::TrayCommand;
+use rolan_platform::{HotkeyBinding,HotkeyManager,TrayCommand};
 use rolan_ui::{Screen, jobs::Pending,render::{CheckControl,PackageControls}};
 use windows_sys::Win32::{Foundation::{HWND,RECT},System::Threading::GetCurrentThreadId,
     UI::{HiDpi::GetDpiForWindow,Input::KeyboardAndMouse::GetFocus,
         Shell::{DefSubclassProc,GetWindowSubclass,RemoveWindowSubclass,SetWindowSubclass},
         WindowsAndMessaging::*}};
-use crate::{home::{Home,Panel},rolan_badge::Badge};
+use crate::{desk::Desk,home::{Home,Panel},rolan_badge::Badge};
 
 type Workbench=WindowHandle<Home>;
 const SHORT:Duration=Duration::from_millis(20);
@@ -235,6 +236,210 @@ async fn live_control(probe:&PackageControls,target:CheckControl,cx:&mut AsyncAp
     }).await?;
     let r=result.unwrap();
     Ok(point(r.origin.x+r.size.width/2.,r.origin.y+r.size.height/2.))
+}
+
+// A window created by this run's separately built, disposable probe exe.
+// Only WM_CLOSE may be sent after confirming the process's executable.
+struct LaunchedPeer { hwnd:HWND, pid:u32 }
+impl LaunchedPeer {
+    fn ready(exe:&Path, run:u32)->Result<Option<Self>>{
+        use windows_sys::Win32::{Foundation::CloseHandle,System::Threading::{
+            GetCurrentProcessId,OpenProcess,PROCESS_QUERY_LIMITED_INFORMATION,QueryFullProcessImageNameW}};
+        let name:Vec<_>=format!("PA qualification launch {}/{run}\0",std::process::id()).encode_utf16().collect();
+        let grant:Vec<_>="PA qualification foreground grant\0".encode_utf16().collect();
+        // SAFETY: query only; check the controlled helper's process identity
+        // before obtaining an owned handle to close at the end of the test.
+        unsafe{
+            let hwnd=FindWindowW(std::ptr::null(),name.as_ptr());
+            if hwnd.is_null() || !open_and_focused_for_peer(hwnd) || GetPropW(hwnd,grant.as_ptr()).is_null(){
+                return Ok(None);
+            }
+            let mut pid=0;
+            GetWindowThreadProcessId(hwnd,&mut pid);
+            ensure!(pid!=0 && pid!=GetCurrentProcessId(),"launch must open a separate process");
+            let h=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,0,pid);
+            ensure!(!h.is_null(),"cannot identify qualification peer executable");
+            let mut image=[0u16;2048];
+            let mut len=image.len() as u32;
+            let known=QueryFullProcessImageNameW(h,0,image.as_mut_ptr(),&mut len)!=0;
+            CloseHandle(h);
+            ensure!(known,"cannot resolve qualification peer executable");
+            let actual=PathBuf::from(String::from_utf16(&image[..len as usize])?);
+            ensure!(actual.canonicalize()?==exe.canonicalize()?,"unexpected window process");
+            Ok(Some(Self{hwnd,pid}))
+        }
+    }
+}
+fn open_and_focused_for_peer(hwnd:HWND)->bool{
+    // GetFocus is specific to our GUI thread and cannot describe a child
+    // process's focused control. Confirm its actual foreground HWND instead.
+    unsafe{IsWindowVisible(hwnd)!=0 && GetForegroundWindow()==hwnd}
+}
+impl Drop for LaunchedPeer{
+    fn drop(&mut self){
+        let mut current=0;
+        unsafe{
+            GetWindowThreadProcessId(self.hwnd,&mut current);
+            if current==self.pid{PostMessageW(self.hwnd,WM_CLOSE,0,0);}
+        }
+    }
+}
+async fn summon_once(main:Workbench,panel:Panel,cx:&mut AsyncApp,desk:&Desk,binding:&HotkeyBinding,raw:u64)->Result<()>{
+    desk.hotkeys.lock().unwrap().post_registered_for_check(binding)?;
+    until(cx,"the registered summon notification did not reach the Workbench router",|cx|{
+        let commands=desk.events();
+        if commands.is_empty(){return Ok(false);}
+        ensure!(commands.len()==1 && commands[0]=="launcher","expected one routed launcher hotkey");
+        main.update(cx,|h,w,cx| h.global_hotkey(&commands[0],w,cx))?;
+        Ok(true)
+    }).await?;
+    until(cx,"a single hotkey did not foreground the independent launcher",|cx|Ok(
+        open_and_focused(raw) && panel.update(cx,|p,w,_|
+            p.session.is_visible() && w.is_window_active() && !p.is_peeking())?
+    )).await?;
+    ensure!(desk.events().is_empty(),"one registered message produced an extra shortcut");
+    Ok(())
+}
+async fn cold_caption(panel:Panel,cx:&mut AsyncApp,raw:u64,probe:&PackageControls)->Result<String>{
+    let search=live_control(probe,CheckControl::Search,cx).await?;
+    let add=live_control(probe,CheckControl::Add,cx).await?;
+    let pin=live_control(probe,CheckControl::Pin,cx).await?;
+    let settings=live_control(probe,CheckControl::Settings,cx).await?;
+    let tab=panel.update(cx,|p,_,_|p.tab_bounds_slot().borrow().first().copied())?
+        .context("initial group tab did not paint")?.1;
+    let at=point(tab.origin.x+tab.size.width/2.,tab.origin.y+tab.size.height/2.);
+    // A cold panel has one group and ample free space in the strip. Sample a
+    // point well outside the decorative grip and every actual laid out button.
+    let blank=point((tab.origin.x+tab.size.width+search.x-px(100.))/2.,at.y);
+    let grid=panel.update(cx,|p,_,_|p.grid_bounds_slot().get())?.context("initial grid not laid out")?;
+    let grid=point(grid.origin.x+px(60.),grid.origin.y+px(60.));
+    let checks=[at,search,add,pin,settings,grid].map(|p|physical(raw,p));
+    let [tab,search,add,pin,settings,grid]=checks;
+    crate::popup::check_launcher_caption(raw,physical(raw,blank)?,&[tab?,search?,add?,pin?,settings?,grid?])
+}
+fn finish_launched_item(panel:Panel,cx:&mut AsyncApp)->Result<bool>{
+    Ok(panel.update(cx,|p,_,cx|{
+        if p.finish_work(){p.save_if_changed(false);cx.notify();}
+        !p.jobs.busy
+    })?)
+}
+
+pub async fn check_recall_and_caption(main:Workbench,panel:Panel,cx:&mut AsyncApp,desk:&Desk,focus_peer:u64)->Result<[String;2]>{
+    let path=PathBuf::from(std::env::var_os("PA_ROLAN_QUALIFICATION_PEER").context("missing separately built qualification app")?);
+    ensure!(path.is_absolute() && path.is_file() && path.file_name().is_some_and(|n|n=="pa-native-probe.exe"),"invalid qualification peer path");
+    let synthetic=crate::shortcuts::parse("Ctrl+Alt+Shift+F11")?;
+    let binding=HotkeyBinding::Item(Id::from_raw(synthetic.display()));
+    desk.hotkeys.lock().unwrap().register(binding.clone(),synthetic)?;
+    let registration=(synthetic.modifiers<<16)|synthetic.vk_code;
+    ensure!(desk.locked().bound.insert(registration,(synthetic,"launcher".into())).is_none(),
+        "check must not replace another registered key");
+
+    let home=main.update(cx,|h,w,_|(rolan_ui::window::native_handle(w).unwrap(),h.check_page()))?;
+    ensure!(!visible(home.0),"expected the Workbench to remain in the tray");
+    let watch=WorkbenchWatch::start(home.0)?;
+    let raw=panel.update(cx,|p,_,_|p.native_window.unwrap())?;
+    let probe=PackageControls::default();
+    panel.update(cx,|p,_,cx|{p.package_controls=Some(probe.clone());cx.notify();})?;
+    focus(focus_peer)?;
+    // The first show is by the very same notification router that the user
+    // exercises. No warm-up hide or non-user reveal before the caption test.
+    summon_once(main,panel,cx,desk,&binding,raw).await?;
+    let drag=cold_caption(panel,cx,raw,&probe).await?;
+
+    let (previous, group, id)=panel.update(cx,|p,_,cx|{
+        let previous=p.store.selected_group_id().unwrap();
+        let group=p.store.add_group("Synthetic launch ownership");
+        let app=Item::new("Open isolated application",ItemKind::App,path.to_string_lossy().into_owned());
+        let id=app.id.clone();
+        p.store.insert_batch(&group,None,vec![app]);
+        p.select_group(&group);
+        p.update_settings(|s|s.summon.always_on_top=false);
+        cx.notify();
+        (previous,group,id)
+    })?;
+
+    for run in 1..=3 {
+        let late=run==1;
+        let pinned=run==3;
+        panel.update(cx,|p,_,cx|{
+            p.session.clear_query();
+            p.store.update_item(&id,|i|i.launch.arguments=Some(format!("--launcher-peer {} {run}",std::process::id())));
+            p.update_settings(|s|s.summon.pinned=pinned);
+            p.grid_bounds_slot().set(None);
+            cx.notify();
+        })?;
+        // Use the actual first grid tile, including the app's native mouse
+        // route, worker, ShellExecuteEx, persisted item metadata and busy state.
+        let mut cell=None;
+        until(cx,"launch tile did not paint",|cx|{
+            cell=panel.update(cx,|p,_,_|{
+                let b=p.grid_bounds_slot().get()?;
+                let m=p.grid_metrics();
+                let (x,y)=m.cell_origin(0);
+                Some(point(b.origin.x+px(x+m.cell_width*0.5),b.origin.y+px(y+m.cell_height*0.5)))
+            })?;
+            Ok(cell.is_some())
+        }).await?;
+        let at=physical(raw,cell.unwrap())?;
+        send(raw,WM_MOUSEMOVE,0,mouse_coords(at.0,at.1))?;
+        click(raw,at,false)?;
+        ensure!(panel.update(cx,|p,_,_|p.jobs.busy)?,"actual tile did not queue an application launch");
+        let mut child=None;
+        until(cx,"isolated launched process did not take the foreground and grant test activation",|_|{
+            child=LaunchedPeer::ready(&path,run)?;
+            Ok(child.is_some())
+        }).await?;
+        let child=child.unwrap();
+
+        if late{
+            ensure!(visible(raw) && !foreground(raw) && panel.update(cx,|p,_,_|p.jobs.busy && p.session.is_visible())?,
+                "did not reproduce the unfocused-but-logically-open panel during launch");
+            summon_once(main,panel,cx,desk,&binding,raw).await?;
+        }
+        until(cx,"launch completion was not consumed",|cx|finish_launched_item(panel,cx)).await?;
+        ensure!(panel.update(cx,|p,_,_|p.store.find_item(&id).is_some_and(|i|i.usage.launch_count==run))?,
+            "launch was not recorded exactly once");
+        if late{
+            ensure!(open_and_focused(raw),"stale launch completion hid the newly recalled launcher");
+        }else{
+            ensure!(foreground(child.hwnd as u64) && visible(raw)==pinned && panel.update(cx,|p,_,_|p.session.is_visible()==pinned)?,
+                "completed launch broke default hide or pinned retention");
+            summon_once(main,panel,cx,desk,&binding,raw).await?;
+        }
+        ensure!(topmost(raw)==pinned && !visible(home.0) && !foreground(home.0),
+            "shortcut changed pin/Z policy or activated the main Workbench");
+        send(raw,WM_CHAR,'q' as usize,1)?;
+        ensure!(panel.update(cx,|p,_,_|p.session.query()=="q")?,"recalled launcher did not accept keyboard input");
+        let target=panel.update(cx,|p,_,cx|{let t=p.hide_panel();cx.notify();t})?;
+        ensure!(target==Some(child.hwnd as u64),"new interaction retained stale focus restoration target");
+        drop(child);
+        focus(focus_peer)?;
+        if run<3 {summon_once(main,panel,cx,desk,&binding,raw).await?;}
+    }
+
+    // Ctrl retention is a temporary Z override, not a permanent pin and not
+    // an excuse for the first shortcut to hide/keep the wrong window.
+    summon_once(main,panel,cx,desk,&binding,raw).await?;
+    panel.update(cx,|p,_,_|p.update_settings(|s|s.summon.pinned=false))?;
+    panel.update(cx,|p,_,_|{p.observe_blur_modifier(false,true);})?;
+    ensure!(topmost(raw) && panel.update(cx,|p,_,_|p.waiting_for_ctrl_release())?,"missing Ctrl retention setup");
+    focus(focus_peer)?;
+    summon_once(main,panel,cx,desk,&binding,raw).await?;
+    ensure!(!topmost(raw) && panel.update(cx,|p,_,_|!p.waiting_for_ctrl_release())?,"recall stranded temporary Ctrl topmost");
+    panel.update(cx,|p,_,cx|{
+        p.select_group(&previous);
+        p.store.remove_group(&group);
+        p.update_settings(|s|s.summon.always_on_top=true);
+        p.hide_panel();
+        p.package_controls=None;
+        cx.notify();
+    })?;
+    watch.unchanged()?;
+    ensure!(main.update(cx,|h,_,_|h.check_page()==home.1 && !h.shown)?,"the global shortcut changed the main page");
+    desk.locked().bound.remove(&registration);
+    desk.hotkeys.lock().unwrap().unregister(&binding);
+    Ok([drag,
+        "Rolan single registered shortcut: real tile launches a separate disposable Win32 app; one WM_HOTKEY restores focused input after default hide, before a late reply, while pinned, and after Ctrl hold; Workbench untouched".into()])
 }
 
 async fn idle_toast(panel:Panel,cx:&mut AsyncApp,prefix:&str)->Result<()>{

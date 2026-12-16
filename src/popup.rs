@@ -2,7 +2,8 @@
 //! other windows, no pointer to application state, and no synthetic OS input.
 use anyhow::{ensure, Result};
 use windows_sys::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{HWND, POINT, RECT},
+    Graphics::Gdi::ScreenToClient,
     System::Threading::GetCurrentThreadId,
     UI::{Controls::WM_MOUSELEAVE,HiDpi::GetDpiForWindow,
          Input::KeyboardAndMouse::{TrackMouseEvent, TRACKMOUSEEVENT, TME_CANCEL, TME_LEAVE}, Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
@@ -48,23 +49,31 @@ unsafe extern "system" fn popup_proc(hwnd:HWND,msg:u32,w:usize,l:isize,id:usize,
     // heap/ref data is stored in the subclass, so WM_NCDESTROY cannot race it.
     unsafe{
         if msg==WM_NCDESTROY{
+            if role==Role::Launcher as usize{rolan_ui::window::clear_caption(hwnd as u64);}
             RemoveWindowSubclass(hwnd,Some(popup_proc),id);
         }else if role==Role::Launcher as usize{
             match msg {
                 // WS_THICKFRAME is required by USER32 for native sizing.
                 // Preserve the borderless client geometry and draw it in GPUI.
                 WM_NCCALCSIZE=>return 0,
-                WM_NCHITTEST if IsZoomed(hwnd)==0=>{
-                    let mut r=RECT::default();
-                    if GetWindowRect(hwnd,&mut r)!=0{
-                        let (x,y)=point(l);
-                        let edge=(GetDpiForWindow(hwnd).max(96)*6).div_ceil(96) as i32;
-                        if let Some(hit)=resize_hit(r,x,y,edge){return hit as isize;}
+                WM_NCHITTEST=>{
+                    let (x,y)=point(l);
+                    if IsZoomed(hwnd)==0 {
+                        let mut r=RECT::default();
+                        if GetWindowRect(hwnd,&mut r)!=0 {
+                            let edge=(GetDpiForWindow(hwnd).max(96)*6).div_ceil(96) as i32;
+                            if let Some(hit)=resize_hit(r,x,y,edge){return hit as isize;}
+                        }
+                    }
+                    let mut client=POINT{x,y};
+                    if IsWindowVisible(hwnd)!=0 && ScreenToClient(hwnd,&mut client)!=0
+                        && rolan_ui::window::caption_hit(hwnd as u64,client.x,client.y) {
+                        return HTCAPTION as isize;
                     }
                 }
-                // An edge press belongs to the system size loop, not to a
-                // nearby button, marquee or draggable group in the client.
-                WM_NCLBUTTONDOWN if matches!(w as u32,HTLEFT|HTRIGHT|HTTOP|HTTOPLEFT|HTTOPRIGHT|HTBOTTOM|HTBOTTOMLEFT|HTBOTTOMRIGHT)=>{
+                // The caption and edges belong to the native modal move/size
+                // loop. Do not reroute them as GPUI tile/toolbar mouse presses.
+                WM_NCLBUTTONDOWN if matches!(w as u32,HTCAPTION|HTLEFT|HTRIGHT|HTTOP|HTTOPLEFT|HTTOPRIGHT|HTBOTTOM|HTBOTTOMLEFT|HTBOTTOMRIGHT)=>{
                     return DefWindowProcW(hwnd,msg,w,l);
                 }
                 _=>{}
@@ -192,6 +201,50 @@ pub fn check_workbench(raw:u64)->Result<String>{
             "首挂 Win32 Move 未改变实际窗口位置");
         Ok(format!("workbench cold HWND caption/native move passed; delta=({},{}); no prior hide/restore",moved.left-r.left,moved.top-r.top))
     }
+}
+
+/// Verify real native caption/controls, then drive only this temporary
+/// HWND's system move loop. No global keyboard or pointer injection.
+pub fn check_launcher_caption(raw:u64, blank:(i32,i32), controls:&[(i32,i32)])->Result<String>{
+    use windows_sys::Win32::{Graphics::Gdi::ClientToScreen,
+        UI::Input::KeyboardAndMouse::{VK_RIGHT,VK_RETURN}};
+    let hwnd=raw as HWND;
+    let mut before=RECT::default();
+    let mut after=RECT::default();
+    // SAFETY: the check owns this first-visible, independent launcher HWND.
+    unsafe{
+        ensure!(GetWindowThreadProcessId(hwnd,std::ptr::null_mut())==GetCurrentThreadId() &&
+            IsWindowVisible(hwnd)!=0 && GetWindowRect(hwnd,&mut before)!=0,"cold launcher is not visible");
+        let screen=|(x,y)|->Result<isize>{
+            let mut p=POINT{x,y};
+            ensure!(ClientToScreen(hwnd,&mut p)!=0,"cannot map launcher client coordinates");
+            Ok((p.x as u16 as u32 | (p.y as u16 as u32)<<16) as isize)
+        };
+        for &(x,y) in controls{
+            ensure!(SendMessageW(hwnd,WM_NCHITTEST,0,screen((x,y))?)==HTCLIENT as isize,
+                "caption stole an interactive launcher element ({x},{y})");
+        }
+        let at=screen(blank)?;
+        ensure!(SendMessageW(hwnd,WM_NCHITTEST,0,at)==HTCAPTION as isize,
+            "launcher header whitespace is not a native caption");
+        let drive=std::thread::spawn(move||{
+            let hwnd=raw as HWND;
+            std::thread::sleep(std::time::Duration::from_millis(70));
+            PostMessageW(hwnd,WM_KEYDOWN,VK_RIGHT as usize,1);
+            PostMessageW(hwnd,WM_KEYDOWN,VK_RIGHT as usize,1);
+            PostMessageW(hwnd,WM_KEYDOWN,VK_RETURN as usize,1);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            PostMessageW(hwnd,WM_CANCELMODE,0,0);
+        });
+        SendMessageW(hwnd,WM_NCLBUTTONDOWN,HTCAPTION as usize,at);
+        let _=drive.join();
+        ensure!(GetWindowRect(hwnd,&mut after)!=0 && (after.left!=before.left || after.top!=before.top),
+            "native caption press did not move launcher");
+        ensure!((after.right-after.left,after.bottom-after.top)==
+            (before.right-before.left,before.bottom-before.top),"moving the caption resized the launcher");
+    }
+    Ok(format!("Rolan cold caption: blank header accepts native movement before first hide; delta=({},{}); {} client controls",
+        after.left-before.left,after.top-before.top,controls.len()))
 }
 
 pub fn check_launcher(raw:u64)->Result<String>{
