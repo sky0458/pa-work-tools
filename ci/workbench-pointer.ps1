@@ -190,6 +190,7 @@ public static class PaColdPointer {
             case "menu": return new Point(o.X+20*dpi/96,o.Y+24*dpi/96);
             case "minimize": return new Point(o.X+area.Width-108*dpi/96,o.Y+24*dpi/96);
             case "maximize": return new Point(o.X+area.Width-64*dpi/96,o.Y+24*dpi/96);
+            case "close": return new Point(o.X+area.Width-21*dpi/96,o.Y+24*dpi/96);
         }
         if (custom) return new Point(o.X+area.Width/2,o.Y+24*dpi/96);
         return new Point(frame.Left+frame.Width/2,frame.Top+(o.Y-frame.Top)*2/3);
@@ -532,14 +533,16 @@ function Test-CaptionControls([uint32]$Id,[IntPtr]$Hwnd,[IntPtr]$Tray) {
         [PaColdPointer]::Click($Id,$Hwnd,'maximize',1)
         Confirm-Condition { ![PaColdPointer]::IsZoomed($Hwnd) } 'GPUI restore button failed'
         [PaColdPointer]::Click($Id,$Hwnd,'menu',1)
-        Confirm-Condition { ([PaColdPointer]::Queue($owner).Flags -band 4) -ne 0 } 'Window menu did not enter USER32 menu mode'
+        Confirm-Condition { ([PaColdPointer]::Queue($owner).Flags -band 28) -ne 0 } 'Window menu did not enter USER32 menu mode'
         [PaColdPointer]::Post($Id,$Hwnd,0x001F)
-        Confirm-Condition { ([PaColdPointer]::Queue($owner).Flags -band 4) -eq 0 } 'System menu did not dismiss'
+        Confirm-Condition { ([PaColdPointer]::Queue($owner).Flags -band 28) -eq 0 } 'System menu did not dismiss'
         [PaColdPointer]::Click($Id,$Hwnd,'minimize',1)
         Confirm-Condition { [PaColdPointer]::IsIconic($Hwnd) } 'Custom minimize button failed'
         [PaColdPointer]::Post($Id,$Tray,$wake)
         Confirm-Condition { [PaColdPointer]::IsWindowVisible($Hwnd) -and ![PaColdPointer]::IsIconic($Hwnd) } 'Tray did not restore minimized Workbench'
-        Note 'CUSTOM CHROME PASS: real double-click and GPUI maximize/restore, USER32 system menu, minimize/tray restore'
+        [PaColdPointer]::Click($Id,$Hwnd,'close',1)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($Hwnd) -and ![PaColdPointer]::IsIconic($Hwnd) } 'Custom close did not park the same Workbench in the tray'
+        Note 'CUSTOM CHROME PASS: real double-click, GPUI maximize/restore, USER32 window menu, minimize/tray restore and close-to-tray'
     } finally {
         if ([PaColdPointer]::Held()) { [PaColdPointer]::Button($false) }
         [PaColdPointer]::Move($saved)
@@ -594,6 +597,13 @@ function Invoke-Case([string]$Exe,[string]$Variant,[string]$Area,[bool]$Backgrou
         }
         $id = [uint32]$child.Id
         $hwnd = Wait-Owned $child 'PA Work Tools' $false $true
+        if ($Area -eq 'controls') {
+            # Controls have their own cold process. Two preceding real drags
+            # can take the right window edge outside a 1024px hosted desktop.
+            $tray = Wait-Owned $child 'RolanTrayWindow' $true $false
+            Test-CaptionControls $id $hwnd $tray
+            return $true
+        }
         # No interaction with the tested Workbench until the first gesture.
         # The inactive arm intentionally gives input to a separate, non-overlaying
         # fixture *after* the initial reveal, without calling a focus API on PA.
@@ -648,9 +658,6 @@ function Invoke-Case([string]$Exe,[string]$Variant,[string]$Area,[bool]$Backgrou
                 Note "$case-reopen trace-confirmed=$tracePassed"
             }
         }
-        if ($custom -and $Area -eq 'top-caption') {
-            Test-CaptionControls $id $hwnd $tray
-        }
         $finished = $true
     } catch {
         Note "$case FAIL: $($_.Exception.Message)"
@@ -694,12 +701,13 @@ try {
     }
     $system = Invoke-Case $candidate 'candidate' 'top-caption'
     $page = Invoke-Case $candidate 'candidate' 'page-header'
+    $controls = Invoke-Case $candidate 'candidate' 'controls'
     $inactive = $true
     foreach ($area in @('top-caption','page-header','body')) {
         $passed = Invoke-Case $candidate 'candidate' $area $true
         if (!$passed) { $inactive = $false }
     }
-    if (!$system -or !$page -or !$inactive) {
+    if (!$system -or !$page -or !$controls -or !$inactive) {
         throw 'Real-pointer Workbench qualification failed on verified interactive desktop; inspect workbench-input-* evidence.'
     }
     Note 'PASS: custom frame moved on both mouse routes and after tray reopen; tested initial inactive drag and inactive client activation separately.'

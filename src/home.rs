@@ -1158,7 +1158,7 @@ impl Render for Home {
     fn render(&mut self,win:&mut Window,cx:&mut Ctx<'_>)->impl IntoElement {
         let mut rail=div().w(px(178.)).flex_none().h_full().p_4().flex().flex_col().gap_2()
             .bg(if self.glass{rgba(0xe1eeffb3)}else{rgba(0xecf2fbff)})
-            .child(div().text_lg().font_weight(gpui::FontWeight::BOLD).text_color(rgb(0x164277)).pt_2().pb_5().child("PA Work Tools"));
+            .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(0x4c6481)).pt_1().pb_2().child("模块"));
         for (page,name) in PAGES {
             rail=rail.child(button(cx,page,name,self.page==page,move|s,w,c|{
                 if s.busy{return;}
