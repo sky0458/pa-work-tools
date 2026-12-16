@@ -282,7 +282,21 @@ public static class PaColdPointer {
         return p;
     }
     public static void Click(uint pid, IntPtr hwnd, string area, int expected) {
-        OwnerThread(pid,hwnd);
+        ClickCore(pid,hwnd,area,expected,false);
+    }
+    public static string ClickCloseWithEvidence(uint pid, IntPtr hwnd) {
+        return ClickCore(pid,hwnd,"close",1,true);
+    }
+    private static string ControlState(IntPtr hwnd, uint thread, Point at) {
+        var gui=Queue(thread);
+        var foreground=GetForegroundWindow();
+        string role=foreground==hwnd ? "workbench" : foreground==IntPtr.Zero ? "none" : "other";
+        return String.Format("foreground={0} active={1} focus={2} capture={3} flags={4:x} pointOwner={5} held={6}",
+            role,gui.Active==hwnd,gui.Focus==hwnd,gui.Capture==hwnd,gui.Flags,
+            WindowFromPoint(at)==hwnd,Held());
+    }
+    private static string ClickCore(uint pid, IntPtr hwnd, string area, int expected, bool evidence) {
+        uint owner=OwnerThread(pid,hwnd);
         var clock=Stopwatch.StartNew();
         Point p;
         bool own;
@@ -309,13 +323,19 @@ public static class PaColdPointer {
             Thread.Sleep(8);
         } while(true);
         if(Hint(pid,hwnd,actual)!=expected || Held()) throw new InvalidOperationException(area+" was no longer an eligible control");
+        string before=evidence ? ControlState(hwnd,owner,actual) : "";
+        if(evidence && WindowFromPoint(actual)!=hwnd)
+            throw new InvalidOperationException("restored close point changed owner before the actual press: "+before);
         bool held=false;
         try {
-            held=true; Button(true); Thread.Sleep(40); Button(false);
+            held=true; Button(true); Thread.Sleep(40);
+            string during=evidence ? ControlState(hwnd,owner,actual) : "";
+            Button(false);
             var release=Stopwatch.StartNew();
             while(Held() && release.ElapsedMilliseconds<250) Thread.Sleep(5);
             if(Held()) throw new InvalidOperationException("actual mouse release not observed at "+area);
             held=false;
+            return evidence ? "before ["+before+"] down ["+during+"] up ["+ControlState(hwnd,owner,actual)+"]" : "";
         } finally { if(held) Button(false); }
     }
     private static void MouseInput(Mouse move) {
@@ -584,7 +604,33 @@ function Test-CaptionControls([uint32]$Id,[IntPtr]$Hwnd,[IntPtr]$Tray) {
         Confirm-Condition { [PaColdPointer]::IsIconic($Hwnd) } 'Custom minimize button failed'
         [PaColdPointer]::Post($Id,$Tray,$wake)
         Confirm-Condition { [PaColdPointer]::IsWindowVisible($Hwnd) -and ![PaColdPointer]::IsIconic($Hwnd) } 'Tray did not restore minimized Workbench'
-        [PaColdPointer]::Click($Id,$Hwnd,'close',1)
+        # IsIconic=false alone may occur inside SW_RESTORE, before the
+        # desktop has settled. Observe the original restore with no input,
+        # no activation request and no second restore. If it never settles,
+        # fail instead of clicking into an unverified input destination.
+        $clock=[Diagnostics.Stopwatch]::StartNew()
+        $stable=[Diagnostics.Stopwatch]::new()
+        $previous=''
+        do {
+            $queue=[PaColdPointer]::Queue($owner)
+            $fg=[PaColdPointer]::GetForegroundWindow()
+            $role=if ($fg -eq $Hwnd){'workbench'}elseif ($fg -eq [IntPtr]::Zero){'none'}else{'other'}
+            $isVisible=[PaColdPointer]::IsWindowVisible($Hwnd)
+            $normal=$isVisible -and ![PaColdPointer]::IsIconic($Hwnd) -and [PaColdPointer]::IsWindowEnabled($Hwnd)
+            $pointOwner=$false
+            if ($normal) { $pointOwner=[PaColdPointer]::WindowFromPoint([PaColdPointer]::Start($Hwnd,'close',$true)) -eq $Hwnd }
+            $status="fg=$role active=$($queue.Active -eq $Hwnd) focus=$($queue.Focus -eq $Hwnd) normal=$normal pointOwner=$pointOwner queueFlags=$($queue.Flags) capture=$($queue.Capture -ne [IntPtr]::Zero)"
+            if ($previous -cne $status) { Note "CUSTOM CHROME: restore observation +$($clock.ElapsedMilliseconds)ms before input: $status"; $previous=$status }
+            if ($normal -and $pointOwner -and $fg -eq $Hwnd -and $queue.Active -eq $Hwnd -and $queue.Focus -eq $Hwnd -and
+                ($queue.Flags -band 30) -eq 0 -and $queue.Capture -eq [IntPtr]::Zero -and ![PaColdPointer]::Held()) {
+                if (!$stable.IsRunning) { $stable.Start() }
+                if ($stable.ElapsedMilliseconds -ge 100) { break }
+            } else { $stable.Reset() }
+            Start-Sleep -Milliseconds 10
+        } while ($clock.ElapsedMilliseconds -lt 1200)
+        if ($stable.ElapsedMilliseconds -lt 100) { throw "Tray restore did not naturally settle for close input: $previous" }
+        Note "CUSTOM CHROME: original restore settled in $($clock.ElapsedMilliseconds)ms; no input during observation"
+        Note "CUSTOM CHROME: actual close SendInput $([PaColdPointer]::ClickCloseWithEvidence($Id,$Hwnd))"
         Confirm-Condition { ![PaColdPointer]::IsWindowVisible($Hwnd) -and ![PaColdPointer]::IsIconic($Hwnd) } 'Custom close did not park the same Workbench in the tray'
         Note 'CUSTOM CHROME PASS: real double-click, GPUI maximize/restore, USER32 window menu, minimize/tray restore and close-to-tray'
     } finally {
@@ -698,6 +744,23 @@ function Invoke-Case([string]$Exe,[string]$Variant,[string]$Area,[bool]$Backgrou
             } finally {
                 $null = Export-CandidateTrace $id $hwnd $scratch.profile 'candidate-control-sequence' $false 0
             }
+            $trace=Get-Content -LiteralPath (Join-Path $repo 'workbench-input-candidate-control-sequence.txt') -Raw
+            $lastRestore=$trace.LastIndexOf('stage=workbench-show-returned')
+            if ($lastRestore -lt 0) { throw 'Missing real Workbench restore in control trace' }
+            $closeTrace=$trace.Substring($lastRestore)
+            $down=[regex]::Match($closeTrace,'event=client-left-down hit=1 (?:origin=Injected mouse=true|origin=Unavailable mouse=(?:true|false)) left_down=true[^\r\n]*client_point=Some\(\((?<x>\d+), (?<y>\d+)\)\)[^\r\n]*client=\((?<width>\d+), \d+\)@(?<dpi>\d+)')
+            if (!$down.Success) { throw 'Same Workbench did not receive the real close-button left down after restoring' }
+            $dpi=[int]$down.Groups['dpi'].Value
+            $expectedX=[int]$down.Groups['width'].Value-[Math]::Floor(21*$dpi/96)
+            if ([Math]::Abs([int]$down.Groups['x'].Value-$expectedX) -gt 3 -or
+                [Math]::Abs([int]$down.Groups['y'].Value-[Math]::Floor(24*$dpi/96)) -gt 3) {
+                throw 'Real post-restore click did not reach the expected client point of the same close button'
+            }
+            $tail=$closeTrace.Substring($down.Index+$down.Length)
+            $up=$tail.IndexOf('event=client-left-up')
+            $hide=$tail.IndexOf('stage=hide-to-tray')
+            if ($up -lt 0 -or $hide -le $up) { throw 'Missing real close up followed by hide-to-tray on the same Workbench' }
+            Note 'CUSTOM CHROME: archived trace links the genuine post-restore close-button down/up to hide-to-tray'
             return $true
         }
         # No interaction with the tested Workbench until the first gesture.
