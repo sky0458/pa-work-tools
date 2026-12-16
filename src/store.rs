@@ -25,15 +25,12 @@ pub struct Module {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TrayDoubleClick {
+pub enum TrayLeftClick {
     #[default]
     Workbench,
     QuickLauncher,
 }
-impl TrayDoubleClick {
-    fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
+impl TrayLeftClick {
     // A stale or malformed value is local to this preference: never block
     // startup or discard the rest of an otherwise valid settings file.
     fn deserialize<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
@@ -56,8 +53,8 @@ pub struct Settings {
     pub floating: bool,
     #[serde(default)]
     pub controller: crate::floating::Options,
-    #[serde(default, deserialize_with = "TrayDoubleClick::deserialize", skip_serializing_if = "TrayDoubleClick::is_default")]
-    pub tray_double_click: TrayDoubleClick,
+    #[serde(default, deserialize_with = "TrayLeftClick::deserialize")]
+    pub tray_left_click: TrayLeftClick,
     #[serde(default)]
     pub login_visible: bool,
     #[serde(default)]
@@ -99,7 +96,7 @@ impl Default for Settings {
             library: Library::default(),
             floating: true,
             controller: Default::default(),
-            tray_double_click: TrayDoubleClick::default(),
+            tray_left_click: TrayLeftClick::default(),
             login_visible: false,
             remember_page: false,
             last_page: String::new(),
@@ -134,12 +131,28 @@ impl Settings {
     pub fn login(&self) -> bool {
         MODULES.iter().any(|key| self.active(key, true))
     }
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+        let current_error = match serde_json::from_slice(bytes) {
+            Ok(settings) => return Ok(settings),
+            Err(e) => e,
+        };
+        // #40 used a different gesture. Only the old preference is migrated
+        // here, only if the new key is absent, and never by writing on load.
+        let mut json: serde_json::Value = serde_json::from_slice(bytes)?;
+        if let Some(object) = json.as_object_mut() {
+            if let Some(legacy) = object.remove("tray_double_click") {
+                object.entry("tray_left_click").or_insert(legacy);
+                return Ok(serde_json::from_value(json)?);
+            }
+        }
+        Err(current_error.into())
+    }
     pub fn load(root: &Path) -> Result<Self> {
         let p = root.join("settings.json");
         if !p.try_exists()? {
             return Ok(Self::default());
         }
-        let s: Self = serde_json::from_slice(&read(&p)?)?;
+        let s = Self::decode(&read(&p)?)?;
         s.validate()?;
         Ok(s)
     }
@@ -149,7 +162,7 @@ impl Settings {
         if path.try_exists()? {
             let old = read(&path)?;
             // Keep a bounded last-good copy, never silently replace a corrupt backup.
-            let prior: Settings = serde_json::from_slice(&old)?;
+            let prior = Self::decode(&old)?;
             prior.validate()?;
             atomic(&root.join("previous.json"), &old)?;
         }
@@ -220,36 +233,46 @@ mod tests {
     }
 
     #[test]
-    fn tray_double_click_defaults_without_touching_existing_preferences() {
+    fn tray_left_click_migrates_only_the_preference_and_only_on_save() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
-        let original = Settings { glass: true, ..Settings::default() };
-        let legacy = serde_json::to_value(&original).unwrap();
-        assert!(!legacy.as_object().unwrap().contains_key("tray_double_click"));
-        let settings = root.join("settings.json");
-        let mut cases = vec![legacy.clone()];
-        for value in [
-            serde_json::json!("obsoleted"),
-            serde_json::Value::Null,
-            serde_json::json!(3),
-            serde_json::json!({"action": "quick_launcher"}),
-            serde_json::json!("workbench"),
-        ] {
-            let mut config = legacy.clone();
-            config["tray_double_click"] = value;
-            cases.push(config);
-        }
-        for config in cases {
+        let default = Settings { glass: true, ..Settings::default() };
+        let launcher = Settings { tray_left_click: TrayLeftClick::QuickLauncher, ..default.clone() };
+        let mut pre_40 = serde_json::to_value(&default).unwrap();
+        pre_40.as_object_mut().unwrap().remove("tray_left_click");
+        let path = root.join("settings.json");
+        let cases = [
+            (None, None, &default),
+            (Some(serde_json::json!("quick_launcher")), None, &launcher),
+            (Some(serde_json::json!("workbench")), None, &default),
+            (Some(serde_json::json!("obsolete")), None, &default),
+            (Some(serde_json::json!({"invalid": 1})), None, &default),
+            (Some(serde_json::json!("quick_launcher")), Some(serde_json::json!("workbench")), &default),
+            (Some(serde_json::json!("workbench")), Some(serde_json::json!("quick_launcher")), &launcher),
+            (Some(serde_json::json!("quick_launcher")), Some(serde_json::Value::Null), &default),
+            (None, Some(serde_json::json!(3)), &default),
+        ];
+        for (legacy, current, expected) in cases {
+            let mut config = pre_40.clone();
+            if let Some(value) = legacy { config["tray_double_click"] = value; }
+            if let Some(value) = current { config["tray_left_click"] = value; }
             let bytes = serde_json::to_vec(&config).unwrap();
-            fs::write(&settings, &bytes).unwrap();
-            assert_eq!(Settings::load(root).unwrap(), original);
-            assert_eq!(fs::read(&settings).unwrap(), bytes, "loading is read-only");
+            fs::write(&path, &bytes).unwrap();
+            let loaded = Settings::load(root).unwrap();
+            assert_eq!(&loaded, expected);
+            assert_eq!(fs::read(&path).unwrap(), bytes, "loading is read-only");
+            loaded.save(root).unwrap();
+            assert_eq!(Settings::load(root).unwrap(), loaded);
+            let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(saved, serde_json::to_value(expected).unwrap());
+            assert!(!saved.as_object().unwrap().contains_key("tray_double_click"));
+            assert!(saved.as_object().unwrap().contains_key("tray_left_click"));
         }
-        let changed = Settings { tray_double_click: TrayDoubleClick::QuickLauncher, ..original.clone() };
-        changed.save(root).unwrap();
-        assert_eq!(Settings::load(root).unwrap(), changed);
-        original.save(root).unwrap();
-        assert_eq!(Settings::load(root).unwrap(), original);
+        // Compatibility with the one old tray key is not blanket tolerance
+        // for all unknown fields in a settings file.
+        pre_40["tray_double_click"] = serde_json::json!("quick_launcher");
+        pre_40["unrelated_unknown_key"] = serde_json::json!(true);
+        assert!(Settings::decode(&serde_json::to_vec(&pre_40).unwrap()).is_err());
     }
 
     #[test]

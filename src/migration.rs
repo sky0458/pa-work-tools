@@ -43,7 +43,7 @@ pub fn preview(path:&Path,mstsc:bool)->Result<Preview>{
         opts.validate()?;
         return Ok(Preview::Controller(opts,data["floating_controller"].as_bool().unwrap_or(true)));
     }
-    let mut settings:Settings=serde_json::from_slice(&bytes)?;
+    let mut settings=Settings::decode(&bytes)?;
     settings.library=Default::default();
     settings.keys.retain(|k,_|!k.starts_with("item:"));
     settings.validate()?;
@@ -51,7 +51,7 @@ pub fn preview(path:&Path,mstsc:bool)->Result<Preview>{
 }
 pub fn launcher(path:&Path)->Result<Database>{
     let bytes=store::read(path)?;
-    let source:crate::launcher::Library=if let Ok(legacy)=serde_json::from_slice::<Settings>(&bytes){legacy.library}else{serde_json::from_slice(&bytes)?};
+    let source:crate::launcher::Library=if let Ok(legacy)=Settings::decode(&bytes){legacy.library}else{serde_json::from_slice(&bytes)?};
     source.validate()?;
     let mut data=Database::default();
     data.settings.general.layout_locked=source.locked;

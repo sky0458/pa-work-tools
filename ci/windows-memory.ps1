@@ -24,7 +24,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 
 public static class PaMemoryProbe {
-    public const uint WM_CLOSE = 0x10, WM_APP_TRAY = 0x800a, WM_LBUTTONUP = 0x202, NIN_SELECT = 0x400;
+    public const uint WM_CLOSE = 0x10, WM_APP_TRAY = 0x800a, WM_LBUTTONDOWN = 0x201, WM_LBUTTONUP = 0x202,
+        WM_LBUTTONDBLCLK = 0x203, NIN_SELECT = 0x400, NIN_KEYSELECT = 0x401;
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate bool WindowProc(IntPtr hwnd, IntPtr arg);
     [DllImport("user32.dll")] private static extern bool EnumWindows(WindowProc visit, IntPtr arg);
@@ -205,13 +206,14 @@ function Run-Variant([string]$variant,[string]$exe,[int]$repeat) {
             Measure-Stage $proc $variant $repeat "tray+${seconds}s" $idle.Elapsed.TotalMilliseconds $false $false
         }
 
-        # Same user action, each binary's actual negotiated protocol. This
-        # sends only to the already identified disposable tray owner's HWND.
+        # Hold the same launcher toggle/visibility workload across variants.
+        # The legacy Shell delivers raw left-up for activation; v4 has its
+        # separate keyboard activation. Candidate mouse left now opens Home.
         if ($variant -eq 'baseline') { $w=1; $l=[PaMemoryProbe]::WM_LBUTTONUP }
-        else { $w=0; $l=(1 -shl 16) -bor [PaMemoryProbe]::NIN_SELECT }
+        else { $w=0; $l=(1 -shl 16) -bor [PaMemoryProbe]::NIN_KEYSELECT }
         $summon = [Diagnostics.Stopwatch]::StartNew()
         [PaMemoryProbe]::Signal($id,$tray,[PaMemoryProbe]::WM_APP_TRAY,$w,$l)
-        $null = Wait-State $proc "$variant native tray left activation" { [PaMemoryProbe]::IsWindowVisible($panel) }
+        $null = Wait-State $proc "$variant native tray launcher toggle" { [PaMemoryProbe]::IsWindowVisible($panel) }
         $summonMs = $summon.Elapsed.TotalMilliseconds
         $stay = [Diagnostics.Stopwatch]::StartNew()
         Hold-Until $stay 1000
@@ -236,6 +238,20 @@ function Run-Variant([string]$variant,[string]$exe,[int]$repeat) {
         Hold-Until $post 10000
         Assert-WindowState $workbenchWindow $panel $false $false
         Measure-Stage $proc $variant $repeat 'post-cycles+10s' $post.Elapsed.TotalMilliseconds $false $false
+
+        if ($variant -eq 'candidate') {
+            # Outside all performance samples, assert the normal (not
+            # --check-package) host routes a mouse click to Workbench.
+            $prefix=1 -shl 16
+            [PaMemoryProbe]::Signal($id,$tray,[PaMemoryProbe]::WM_APP_TRAY,0,($prefix -bor [PaMemoryProbe]::WM_LBUTTONDOWN))
+            [PaMemoryProbe]::Signal($id,$tray,[PaMemoryProbe]::WM_APP_TRAY,0,($prefix -bor [PaMemoryProbe]::WM_LBUTTONUP))
+            $null=Wait-State $proc 'regular-process left mouse activation' {[PaMemoryProbe]::IsWindowVisible($workbenchWindow)}
+            foreach ($event in @([PaMemoryProbe]::NIN_SELECT,[PaMemoryProbe]::WM_LBUTTONDBLCLK,[PaMemoryProbe]::WM_LBUTTONUP,[PaMemoryProbe]::NIN_SELECT)) {
+                [PaMemoryProbe]::Signal($id,$tray,[PaMemoryProbe]::WM_APP_TRAY,0,($prefix -bor $event))
+            }
+            Assert-WindowState $workbenchWindow $panel $true $false
+            Write-Host 'Normal packaged process: default tray left opened Workbench only; second-press tail kept it shown'
+        }
         $runs.Add([pscustomobject]@{variant=$variant;repeat=$repeat;startupFirstVisibleMs=[Math]::Round($startup,1);
             trayToFirstVisibleMs=[Math]::Round($summonMs,1)})
     } finally {

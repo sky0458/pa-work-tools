@@ -7,10 +7,10 @@
 /// 托盘菜单命令。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
-    /// 左键：呼出 / 隐藏
+    /// 键盘激活／菜单「快速启动」：呼出 / 隐藏
     Toggle,
-    /// A native, completed left-button double-click. The host owns the preference.
-    DoubleClick,
+    /// The pointer's left click. The host decides which window to show.
+    LeftClick,
     Presence(bool),
     Workbench, Controller, Host, Power, Wheel, Refresh,
     OpenSettings,
@@ -34,7 +34,7 @@ impl TrayCommand {
             TrayCommand::Presence(_) => "托盘状态",
             TrayCommand::Workbench => "显示工作台",
             TrayCommand::Toggle => "快速启动",
-            TrayCommand::DoubleClick => "托盘双击",
+            TrayCommand::LeftClick => "托盘左键单击",
             TrayCommand::Controller => "远程浮窗 · 显示 / 隐藏",
             TrayCommand::Host => "返回本机桌面",
             TrayCommand::Power => "保持唤醒 · 继续 / 暂停",

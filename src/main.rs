@@ -573,7 +573,7 @@ mod exit_tests {
     #[test]
     fn quit_dominates_stale_restore_clicks_restart_and_controller() {
         use TrayCommand::*;
-        assert_eq!(exit_request(&[Presence(false),Restart,Quit,Toggle,DoubleClick,Workbench], &[floating::Action::Home]), Some(Quit));
+        assert_eq!(exit_request(&[Presence(false),Restart,Quit,Toggle,LeftClick,Workbench], &[floating::Action::Home]), Some(Quit));
         assert_eq!(exit_request(&[Workbench, Restart], &[floating::Action::Quit]), Some(Quit));
         assert_eq!(exit_request(&[Restart, Toggle], &[]), Some(Restart));
         assert_eq!(exit_request(&[Workbench, Toggle], &[floating::Action::Home]), None);

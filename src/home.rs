@@ -1,6 +1,6 @@
 //! The workbench routes all entry points through the same dispatch and services.
 //! Entries are fields or typed actions, never shell fragments from a WebView.
-use crate::{desk::{Desk,login_enabled},store::{Settings,TrayDoubleClick,MODULES},remote::{Authentication,Options,Profile,Snapshot,Vault},migration,shortcuts};
+use crate::{desk::{Desk,login_enabled},store::{Settings,TrayLeftClick,MODULES},remote::{Authentication,Options,Profile,Snapshot,Vault},migration,shortcuts};
 use anyhow::{Result,ensure,Context as _};
 use gpui::{prelude::*,div,px,rgb,rgba,App,Window,Context,Entity,FocusHandle,WindowHandle,AnyElement,uniform_list};
 use rolan_core::model::{Id,SystemAction,BackdropMaterial};
@@ -242,10 +242,10 @@ impl Home {
         let sync_login=next.login()!=self.prefs.login()||next.modules!=self.prefs.modules;
         self.save(next,sync_login,cx);
     }
-    fn set_tray_double_click(&mut self, choice:TrayDoubleClick, cx:&mut Ctx<'_>){
-        if self.prefs.tray_double_click==choice{return;}
+    fn set_tray_left_click(&mut self, choice:TrayLeftClick, cx:&mut Ctx<'_>){
+        if self.prefs.tray_left_click==choice{return;}
         let revision=self.rev;
-        self.run(cx,move|desk|{desk.set_tray_double_click(choice,revision)?;Ok("已保存托盘双击动作".into())});
+        self.run(cx,move|desk|{desk.set_tray_left_click(choice,revision)?;Ok("已保存托盘左键动作".into())});
     }
     fn wheel(&mut self,key:&'static str,data:Value,cx:&mut Ctx<'_>){
         self.run(cx,move|d|{d.wheel_op(key,data)?;Ok("已提交设备操作，等待状态回报".into())});
@@ -340,9 +340,9 @@ impl Home {
                 }
                 return;
             }
-            TrayCommand::DoubleClick=>match self.prefs.tray_double_click{
-                TrayDoubleClick::Workbench=>"home",
-                TrayDoubleClick::QuickLauncher=>{
+            TrayCommand::LeftClick=>match self.prefs.tray_left_click{
+                TrayLeftClick::Workbench=>"home",
+                TrayLeftClick::QuickLauncher=>{
                     if self.active("launcher"){
                         self.show_quick_launcher(cx);
                     }else{
@@ -672,12 +672,12 @@ impl Home{
             .into_any_element()
     }
     fn render_settings(&self,cx:&Ctx<'_>)->Vec<AnyElement>{
-        let mut target=strip().child(tag("托盘左键双击"));
+        let mut target=strip().child(tag("托盘左键单击"));
         for (index,(id,choice,label)) in [
-            ("tray-double-home",TrayDoubleClick::Workbench,"显示工作台（默认）"),
-            ("tray-double-rolan",TrayDoubleClick::QuickLauncher,"显示 Rolan 启动台"),
+            ("tray-left-home",TrayLeftClick::Workbench,"显示工作台（默认）"),
+            ("tray-left-rolan",TrayLeftClick::QuickLauncher,"显示 Rolan 启动台"),
         ].into_iter().enumerate(){
-            let control=button(cx,id,label,self.prefs.tray_double_click==choice,move|s,_,cx|s.set_tray_double_click(choice,cx));
+            let control=button(cx,id,label,self.prefs.tray_left_click==choice,move|s,_,cx|s.set_tray_left_click(choice,cx));
             target=target.child(div().relative().child(control).when_some(self.tray_settings_probe.clone(),|el,probe|{
                 el.child(gpui::canvas(|bounds,_,_|bounds.center(),move|_,center,_,_|{
                     let mut points=probe.get();
@@ -687,7 +687,7 @@ impl Home{
             }));
         }
         let tray=section("系统托盘").child(target)
-            .child(tag("单击仍切换启动台，会等待 Windows 的双击时间。若启动台未启用，双击仍可显示工作台。"));
+            .child(tag("单击立即显示所选窗口，不会把它关闭。若启动台未启用，则显示工作台。"));
         let mut startup=section("模块和登录项")
             .child(tag(format!("当前用户登录项 · {}　 启用模块不等于开机自启。全局只注册一个宿主。",if self.os_login{"已注册"}else{"未注册"})));
         for id in MODULES{

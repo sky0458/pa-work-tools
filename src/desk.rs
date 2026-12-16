@@ -1,7 +1,7 @@
 use crate::{
     power::Power,
     shortcuts::{self, Bindings},
-    store::{self, Settings, TrayDoubleClick},
+    store::{self, Settings, TrayLeftClick},
 };
 #[cfg(windows)]
 use anyhow::Context;
@@ -262,15 +262,15 @@ impl Desk {
         s.error = None;
         Ok(())
     }
-    pub fn set_tray_double_click(&self, choice: TrayDoubleClick, revision: u64) -> Result<()> {
+    pub fn set_tray_left_click(&self, choice: TrayLeftClick, revision: u64) -> Result<()> {
         let mut state = self.locked();
         ensure!(revision == state.revision, "设置已改变，请刷新后重试");
         ensure!(!state.blocked, "当前配置不可写，请先还原");
-        if state.prefs.tray_double_click == choice {
+        if state.prefs.tray_left_click == choice {
             return Ok(());
         }
         let mut next = state.prefs.clone();
-        next.tray_double_click = choice;
+        next.tray_left_click = choice;
         // This preference never changes global keys, modules or registry
         // startup. Publish it only after the existing atomic save commits.
         next.save(&self.root)?;
@@ -288,7 +288,7 @@ impl Desk {
             (s.blocked, s.prefs.library.locked)
         };
         let mut prev = if prior.try_exists()? {
-            serde_json::from_slice::<Settings>(&store::read(&prior)?)?
+            Settings::decode(&store::read(&prior)?)?
         } else {
             ensure!(blocked, "没有可还原的配置");
             Settings::default()
