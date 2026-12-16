@@ -327,8 +327,9 @@ impl Render for RolanApp {
                 if !this.session.input().is_composing(){this.activate_current();}
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &crate::actions::Backspace, _window, cx| {
+            .on_action(cx.listener(|this, _: &crate::actions::Backspace, window, cx| {
                 this.backspace();
+                window.notify_text_input_changed(this.focus_handle_ref());
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::actions::ClearSearch, _window, cx| {
@@ -345,12 +346,14 @@ impl Render for RolanApp {
                 this.session.move_cursor(-1, count);this.reveal_cursor();
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &crate::actions::MoveRight, _window, cx| {
+            .on_action(cx.listener(|this, _: &crate::actions::MoveRight, window, cx| {
                 this.move_horizontally(1);
+                window.notify_text_selection_changed(this.focus_handle_ref());
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &crate::actions::MoveLeft, _window, cx| {
+            .on_action(cx.listener(|this, _: &crate::actions::MoveLeft, window, cx| {
                 this.move_horizontally(-1);
+                window.notify_text_selection_changed(this.focus_handle_ref());
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &crate::actions::NextGroup, _window, cx| {
@@ -373,11 +376,12 @@ impl Render for RolanApp {
                 this.screen = Screen::Settings;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &crate::actions::SelectAll, _window, cx| {
+            .on_action(cx.listener(|this, _: &crate::actions::SelectAll, window, cx| {
                 if this.screen == Screen::Panel && this.session.mode() == PanelMode::Search {
                     if !this.session.input().is_composing() {
                         this.search_gesture.reset();
                         this.session.input_mut().select_all();
+                        window.notify_text_selection_changed(this.focus_handle_ref());
                     }
                 } else {
                     let count = this.cell_count();
@@ -385,11 +389,14 @@ impl Render for RolanApp {
                 }
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &crate::actions::DeleteSelection, _window, cx| {
+            .on_action(cx.listener(|this, _: &crate::actions::DeleteSelection, window, cx| {
                 if this.screen == Screen::Panel && this.session.mode() == PanelMode::Search {
                     if !this.session.input().is_composing() {
                         this.search_gesture.reset();
-                        if this.session.input_mut().delete_forward() { this.refresh_search(); }
+                        if this.session.input_mut().delete_forward() {
+                            this.refresh_search();
+                            window.notify_text_input_changed(this.focus_handle_ref());
+                        }
                     }
                 } else { this.delete_selection(); }
                 cx.notify();
@@ -729,6 +736,7 @@ impl RolanApp {
                 if !this.session.input().is_composing() {
                     if let Some(index) = this.search_pointer_index(e.position) {
                         this.search_gesture.press(this.session.input_mut(), index, e.modifiers.shift, e.click_count);
+                        win.notify_text_selection_changed(this.focus_handle_ref());
                     }
                 }
                 cx.stop_propagation();
@@ -763,7 +771,10 @@ impl RolanApp {
                                     return;
                                 }
                                 if let Some(index) = p.search_pointer_index(e.position) {
-                                    if p.search_gesture.drag(p.session.input_mut(), index) { cx.notify(); }
+                                    if p.search_gesture.drag(p.session.input_mut(), index) {
+                                        win.notify_text_selection_changed(p.focus_handle_ref());
+                                        cx.notify();
+                                    }
                                 }
                             });
                         });

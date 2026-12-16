@@ -497,18 +497,25 @@ async fn check_field_input(main:gpui::WindowHandle<home::Home>,cx:&mut gpui::Asy
         cx.background_executor().timer(Duration::from_millis(45)).await;
         anyhow::ensure!(main.update(cx,|h,_,cx|h.check_text_state(index,cx).is_some_and(|(_,_,cursor)|cursor==index))?,
             "click did not set the middle grapheme caret");
-        // SAFETY: this is the self-owned disposable Workbench only. Route
-        // native Windows editing messages through GPUI and the live entity.
+        // SAFETY: this is the self-owned disposable Workbench only. Post
+        // through the actual Windows queue: GPUI handles keydowns in its
+        // message pump, not in a directly sent window-procedure call.
         unsafe {
-            if let Some(c)=edit { SendMessageW(raw as _,WM_CHAR,c as usize,1); }
-            else {
-                SendMessageW(raw as _,WM_KEYDOWN,VK_DELETE as usize,1);
-                SendMessageW(raw as _,WM_KEYUP,VK_DELETE as usize,1);
+            if let Some(c)=edit {
+                anyhow::ensure!(PostMessageW(raw as _,WM_CHAR,c as usize,1)!=0,"could not enqueue fixture character");
+            } else {
+                anyhow::ensure!(PostMessageW(raw as _,WM_KEYDOWN,VK_DELETE as usize,1)!=0 &&
+                    PostMessageW(raw as _,WM_KEYUP,VK_DELETE as usize,0xc000_0001)!=0,
+                    "could not enqueue fixture Delete");
             }
         }
-        cx.background_executor().timer(Duration::from_millis(45)).await;
-        anyhow::ensure!(main.update(cx,|h,_,cx|h.check_text_state(index,cx).is_some_and(|(_,text,_)|text==expected))?,
-            "native editing did not use the clicked position");
+        let deadline=Instant::now()+Duration::from_secs(1);
+        loop {
+            let state=main.update(cx,|h,_,cx|h.check_text_state(index,cx).map(|(_,text,_)|text))?;
+            if state.as_deref()==Some(expected){break;}
+            anyhow::ensure!(Instant::now()<deadline,"isolated native editing at {index} expected {expected:?}, saw {state:?}");
+            cx.background_executor().timer(Duration::from_millis(15)).await;
+        }
         main.update(cx,|h,w,cx|h.check_text_end(w,cx))?;
     }
     Ok(())

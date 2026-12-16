@@ -32,7 +32,7 @@ impl Field {
     pub fn focused(&self, win: &Window) -> bool { self.focus.is_focused(win) }
     pub fn focus(&self, win: &mut Window, cx: &mut gpui::App) { win.focus(&self.focus, cx); }
 
-    fn key(&mut self, e: &KeyDownEvent, _win: &mut Window, cx: &mut Context<Self>) {
+    fn key(&mut self, e: &KeyDownEvent, win: &mut Window, cx: &mut Context<Self>) {
         let key = e.keystroke.key.as_str();
         let ctrl = e.keystroke.modifiers.control;
         if self.input.is_composing() { return; }
@@ -63,6 +63,7 @@ impl Field {
                 };
                 self.gesture.release();
                 self.gesture.move_to(&mut self.input, next, extend);
+                win.notify_text_selection_changed(&self.focus);
                 cx.stop_propagation();
                 cx.notify();
                 return;
@@ -70,6 +71,8 @@ impl Field {
             _ => return,
         }
         self.gesture.reset();
+        if key == "a" && ctrl { win.notify_text_selection_changed(&self.focus); }
+        else if key != "c" || !ctrl { win.notify_text_input_changed(&self.focus); }
         cx.stop_propagation();
         cx.notify();
     }
@@ -105,6 +108,7 @@ impl Render for Field {
                 if !this.input.is_composing() {
                     if let Some(index) = this.pointer_index(evt.position) {
                         this.gesture.press(&mut this.input, index, evt.modifiers.shift, evt.click_count);
+                        win.notify_text_selection_changed(&this.focus);
                     }
                 }
                 cx.stop_propagation();
@@ -139,7 +143,10 @@ impl Render for Field {
                                         return;
                                     }
                                     if let Some(index) = f.pointer_index(evt.position) {
-                                        if f.gesture.drag(&mut f.input, index) { cx.notify(); }
+                                        if f.gesture.drag(&mut f.input, index) {
+                                            win.notify_text_selection_changed(&f.focus);
+                                            cx.notify();
+                                        }
                                     }
                                 });
                             });
