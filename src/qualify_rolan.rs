@@ -500,14 +500,14 @@ fn hotkey_id(key:rolan_core::model::Hotkey)->HotkeyBinding {
     HotkeyBinding::Item(Id::from_raw(key.display()))
 }
 
-fn send_key_to_editor(main:Workbench,cx:&mut AsyncApp,key:&str)->Result<()> {
+fn send_key_to_editor(main:Workbench,cx:&mut AsyncApp,key:&'static str)->Result<()> {
     let key=gpui::Keystroke::parse(key).map_err(|e|anyhow::anyhow!("{e:?}"))?;
     let window:gpui::AnyWindowHandle=main.into();
     window.update(cx,|_,w,app|{w.dispatch_keystroke(key,app);})?;
     Ok(())
 }
 
-async fn capture_in_editor(main:Workbench,cx:&mut AsyncApp,desk:&Desk,home:u64,chord:&str,expected:&str)->Result<()>{
+async fn capture_in_editor(main:Workbench,cx:&mut AsyncApp,desk:&Desk,home:u64,chord:&'static str,expected:&str)->Result<()>{
     main.update(cx,|h,w,cx|h.command("choose-summon",w,cx))?;
     until(cx,"real Workbench hotkey editor did not get focus",|_|Ok(open_and_focused(home))).await?;
     ensure!(main.update(cx,|h,w,cx|h.check_capture_record(w,cx))?,
