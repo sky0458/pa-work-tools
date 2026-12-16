@@ -305,8 +305,8 @@ async fn cold_caption(panel:Panel,cx:&mut AsyncApp,raw:u64,probe:&PackageControl
     let add=live_control(probe,CheckControl::Add,cx).await?;
     let pin=live_control(probe,CheckControl::Pin,cx).await?;
     let settings=live_control(probe,CheckControl::Settings,cx).await?;
-    let tab=panel.update(cx,|p,_,_|p.tab_bounds_slot().borrow().first().copied())?
-        .context("initial group tab did not paint")?.1;
+    let tab=panel.update(cx,|p,_,_|p.tab_bounds_slot().borrow().first().map(|(_,bounds)|*bounds))?
+        .context("initial group tab did not paint")?;
     let at=point(tab.origin.x+tab.size.width/2.,tab.origin.y+tab.size.height/2.);
     // A cold panel has one group and ample free space in the strip. Sample a
     // point well outside the decorative grip and every actual laid out button.
