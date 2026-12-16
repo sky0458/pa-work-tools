@@ -275,15 +275,40 @@ public static class PaColdPointer {
     }
     public static void Click(uint pid, IntPtr hwnd, string area, int expected) {
         OwnerThread(pid,hwnd);
-        Point p=Start(hwnd,area,true);
-        if(WindowFromPoint(p)!=hwnd || Held() || Hint(pid,hwnd,p)!=expected)
-            throw new InvalidOperationException("unsafe caption control position or active button");
+        var clock=Stopwatch.StartNew();
+        Point p;
+        bool own;
+        int hit;
+        // Show/resize/menu transitions are asynchronous. Wait on exact hit
+        // ownership and actual released mouse state, never click through.
+        do {
+            p=Start(hwnd,area,true);
+            own=WindowFromPoint(p)==hwnd;
+            hit=own?Hint(pid,hwnd,p):Int32.MinValue;
+            if(own && hit==expected && !Held()) break;
+            if(clock.ElapsedMilliseconds>=650) throw new InvalidOperationException(String.Format(
+                "control {0} target does not accept requested hit: owned={1} hit={2} expected={3} held={4} point={5},{6} frame={7} zoomed={8}",
+                area,own,hit,expected,Held(),p.X,p.Y,Frame(hwnd),IsZoomed(hwnd)));
+            Thread.Sleep(8);
+        } while(true);
         Move(p);
-        Thread.Sleep(22);
-        if(WindowFromPoint(Cursor())!=hwnd) throw new InvalidOperationException("caption input point missed owned window");
+        var motion=Stopwatch.StartNew();
+        Point actual;
+        do {
+            actual=Cursor();
+            if(Math.Abs(actual.X-p.X)<=2 && Math.Abs(actual.Y-p.Y)<=2 && WindowFromPoint(actual)==hwnd) break;
+            if(motion.ElapsedMilliseconds>=350) throw new InvalidOperationException("cursor missed owned "+area+" control");
+            Thread.Sleep(8);
+        } while(true);
+        if(Hint(pid,hwnd,actual)!=expected || Held()) throw new InvalidOperationException(area+" was no longer an eligible control");
         bool held=false;
-        try { held=true; Button(true); Thread.Sleep(40); Button(false); held=false; }
-        finally { if(held) Button(false); }
+        try {
+            held=true; Button(true); Thread.Sleep(40); Button(false);
+            var release=Stopwatch.StartNew();
+            while(Held() && release.ElapsedMilliseconds<250) Thread.Sleep(5);
+            if(Held()) throw new InvalidOperationException("actual mouse release not observed at "+area);
+            held=false;
+        } finally { if(held) Button(false); }
     }
     private static void MouseInput(Mouse move) {
         int length=Marshal.SizeOf<Input>();
@@ -524,8 +549,10 @@ function Test-CaptionControls([uint32]$Id,[IntPtr]$Hwnd,[IntPtr]$Tray) {
         [PaColdPointer]::Click($Id,$Hwnd,'top-caption',2)
         [PaColdPointer]::Click($Id,$Hwnd,'top-caption',2)
         Confirm-Condition { [PaColdPointer]::IsZoomed($Hwnd) } 'Native double-click did not maximize the custom title'
+        Note "CUSTOM CHROME: real double-click maximized; frame=$([PaColdPointer]::Frame($Hwnd))"
         [PaColdPointer]::Click($Id,$Hwnd,'maximize',1)
         Confirm-Condition { ![PaColdPointer]::IsZoomed($Hwnd) } 'GPUI maximize button did not restore'
+        Note "CUSTOM CHROME: restored; frame=$([PaColdPointer]::Frame($Hwnd))"
         Start-Sleep -Milliseconds ($clickTime+25)
         [PaColdPointer]::Click($Id,$Hwnd,'maximize',1)
         Confirm-Condition { [PaColdPointer]::IsZoomed($Hwnd) } 'GPUI maximize button failed'
@@ -534,6 +561,7 @@ function Test-CaptionControls([uint32]$Id,[IntPtr]$Hwnd,[IntPtr]$Tray) {
         Confirm-Condition { ![PaColdPointer]::IsZoomed($Hwnd) } 'GPUI restore button failed'
         [PaColdPointer]::Click($Id,$Hwnd,'menu',1)
         Confirm-Condition { ([PaColdPointer]::Queue($owner).Flags -band 28) -ne 0 } 'Window menu did not enter USER32 menu mode'
+        Note 'CUSTOM CHROME: native window system menu open'
         [PaColdPointer]::Post($Id,$Hwnd,0x001F)
         Confirm-Condition { ([PaColdPointer]::Queue($owner).Flags -band 28) -eq 0 } 'System menu did not dismiss'
         [PaColdPointer]::Click($Id,$Hwnd,'minimize',1)
@@ -601,7 +629,11 @@ function Invoke-Case([string]$Exe,[string]$Variant,[string]$Area,[bool]$Backgrou
             # Controls have their own cold process. Two preceding real drags
             # can take the right window edge outside a 1024px hosted desktop.
             $tray = Wait-Owned $child 'RolanTrayWindow' $true $false
-            Test-CaptionControls $id $hwnd $tray
+            try {
+                Test-CaptionControls $id $hwnd $tray
+            } finally {
+                $null = Export-CandidateTrace $id $hwnd $scratch.profile 'candidate-control-sequence' $false 0
+            }
             return $true
         }
         # No interaction with the tested Workbench until the first gesture.
