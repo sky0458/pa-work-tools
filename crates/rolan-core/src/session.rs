@@ -667,7 +667,7 @@ mod tests {
         let mut s = PanelSession::default();
         s.show(Some(1), true);
         s.unlock();
-        s.set_query("ready".into(), vec![]);
+        s.set_query("ready", vec![]);
         s.note_launch();
         s.refocus_from(2);
         assert_eq!(s.query(), "ready");

@@ -420,10 +420,22 @@ pub async fn check_recall_and_caption(main:Workbench,panel:Panel,cx:&mut AsyncAp
     // Ctrl retention is a temporary Z override, not a permanent pin and not
     // an excuse for the first shortcut to hide/keep the wrong window.
     summon_once(main,panel,cx,desk,&binding,raw).await?;
-    panel.update(cx,|p,_,_|p.update_settings(|s|s.summon.pinned=false))?;
-    panel.update(cx,|p,_,_|{p.observe_blur_modifier(false,true);})?;
-    ensure!(topmost(raw) && panel.update(cx,|p,_,_|p.waiting_for_ctrl_release())?,"missing Ctrl retention setup");
+    panel.update(cx,|p,_,_|p.update_settings(|s|{
+        s.summon.pinned=false;
+        s.summon.hide_on_blur=false;
+    }))?;
     focus(focus_peer)?;
+    until(cx,"Ctrl setup did not transfer real focus to the peer",|cx|Ok(
+        foreground(focus_peer) && panel.update(cx,|_,w,_|!w.is_window_active())?
+    )).await?;
+    panel.update(cx,|p,_,_|{
+        p.update_settings(|s|s.summon.hide_on_blur=true);
+        // Supply the modifier in the existing event seam; injecting Ctrl
+        // globally would change the Windows session outside our test HWNDs.
+        p.observe_blur_modifier(false,true);
+    })?;
+    ensure!(visible(raw) && !foreground(raw) && topmost(raw) &&
+        panel.update(cx,|p,_,_|p.waiting_for_ctrl_release())?,"expected actual unsummoned Ctrl-held window");
     summon_once(main,panel,cx,desk,&binding,raw).await?;
     ensure!(!topmost(raw) && panel.update(cx,|p,_,_|!p.waiting_for_ctrl_release())?,"recall stranded temporary Ctrl topmost");
     panel.update(cx,|p,_,cx|{
