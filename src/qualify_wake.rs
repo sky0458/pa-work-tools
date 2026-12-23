@@ -3,8 +3,13 @@
 //! The fixture does not post WM_HOTKEY, invoke actions or force activation.
 use gpui::{AsyncApp, WindowHandle};
 use std::{cell::RefCell, sync::Arc};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    SendMessageW, SC_KEYMENU, WM_APP, WM_SYSCOMMAND,
+use windows_sys::Win32::{
+    Foundation::HWND,
+    System::Threading::GetCurrentThreadId,
+    UI::WindowsAndMessaging::{
+        EndMenu, GetGUIThreadInfo, GUITHREADINFO, GUI_INMENUMODE, SendMessageW,
+        SC_KEYMENU, WM_APP, WM_SYSCOMMAND,
+    },
 };
 
 pub const REQUEST: u32 = WM_APP + 0x3d1;
@@ -17,10 +22,25 @@ thread_local! {
     static SINK: RefCell<Option<async_channel::Sender<Fixture>>> = const { RefCell::new(None) };
 }
 
-pub fn request(command: usize) -> bool {
+pub fn request(hwnd: HWND, command: usize) -> bool {
     let command = match command {
         1 => Fixture::Snapshot,
         2 => Fixture::Modal,
+        3 if crate::startup_trace::ci_enabled() => {
+            // End the hosted fixture's own real menu on its owner thread,
+            // independent of which inner popup USER32 reports as foreground.
+            // This never sends a key, changes focus, drains or routes events.
+            let mut gui = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default()
+            };
+            // SAFETY: already executing in this fixture Workbench subclass.
+            return unsafe {
+                GetGUIThreadInfo(GetCurrentThreadId(), &mut gui) != 0
+                    && gui.hwndMenuOwner == hwnd
+                    && gui.flags & GUI_INMENUMODE != 0
+                    && EndMenu() != 0
+            };
+        }
         _ => return false,
     };
     SINK.with_borrow(|slot| slot.as_ref().is_some_and(|tx| tx.try_send(command).is_ok()))

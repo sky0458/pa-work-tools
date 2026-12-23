@@ -474,7 +474,7 @@ public static class PaColdPointer {
     public static void Button(bool down) { MouseInput(new Mouse {Flags=down?2u:4u}); }
     public static bool KeyHeld(int key) { return GetAsyncKeyState(key)<0; }
     public static void Key(int key,bool down) {
-        if(key!=0xa0 && key!=0xa2 && key!=0xa4 && key!=0x77 && key!=0x70 && key!=0x2e && key!=0x5a && key!=0x20 && key!=0x1b)
+        if(key!=0xa0 && key!=0xa2 && key!=0xa4 && key!=0x77 && key!=0x70 && key!=0x2e && key!=0x5a && key!=0x20)
             throw new InvalidOperationException("not an isolated test chord");
         if(SendKeyboard(1,new[] {new KeyInput {Type=1,VirtualKey=(ushort)key,Flags=down?0u:2u}},40)!=1)
             throw new InvalidOperationException("SendInput did not enqueue isolated test key (Win32 "+Marshal.GetLastWin32Error()+")");
@@ -962,7 +962,7 @@ function Test-RolanGesture([string]$Exe) {
             catch { Note "ROLAN trace archive unavailable: $($_.Exception.Message)" }
         }
         if ([PaColdPointer]::Held()){[PaColdPointer]::Button($false)}
-        foreach ($key in @(0x20,0xa4,0x1b)){if ([PaColdPointer]::KeyHeld($key)){[PaColdPointer]::Key($key,$false)}}
+        foreach ($key in @(0x20,0xa4)){if ([PaColdPointer]::KeyHeld($key)){[PaColdPointer]::Key($key,$false)}}
         if ($peer){$peer.Dispose()}
         [PaColdPointer]::Move($saved)
         if (!$app.HasExited){$app.Kill();$null=$app.WaitForExit(3000)}
@@ -1024,10 +1024,15 @@ function Test-DesktopWakeReentrant([string]$Exe) {
                 throw 'Modal test did not defer the registered launcher action while borrowed'
             }
         }finally{
-            if ([PaColdPointer]::GetForegroundWindow() -eq $work) {
-                [PaColdPointer]::Key(0x1b,$true); [PaColdPointer]::Key(0x1b,$false)
+            $during=[PaColdPointer]::Queue($thread)
+            Note "ROLAN PUMP: owned native menu before EndMenu; flags=$($during.Flags); menu-owner-is-workbench=$($during.Menu -eq $work)"
+            # Both the menu and EndMenu run within the owned UI thread.
+            # Do not fake activation, shortcut consumption or queue recovery.
+            if ([PaColdPointer]::RequestWith($id,$work,0x83d1,3,[IntPtr]::Zero).ToUInt64() -ne 1) {
+                throw 'Owner-thread EndMenu did not accept the Workbench fixture menu'
             }
         }
+        Confirm-Condition { (([PaColdPointer]::Queue($thread)).Flags -band 0x1c) -eq 0 } 'WorkBench native menu did not unwind'
         Confirm-Condition { [PaColdPointer]::IsWindowVisible($rolan) -and [PaColdPointer]::GetForegroundWindow() -eq $rolan } 'Queued WM_HOTKEY lost its delivery when the borrow conflict ended'
         Confirm-Condition {
             $null=[PaColdPointer]::Request($id,$work,0x83d0,[IntPtr]::Zero)
@@ -1054,7 +1059,7 @@ function Test-DesktopWakeReentrant([string]$Exe) {
             try{ $null=Export-CandidateTrace ([uint32]$app.Id) $work $fixture.profile 'candidate-rolan-reentry' $false 0 }
             catch { Note "ROLAN pump trace archive unavailable: $($_.Exception.Message)" }
         }
-        foreach ($key in @(0x77,0xa0,0xa2,0x1b)){if ([PaColdPointer]::KeyHeld($key)){[PaColdPointer]::Key($key,$false)}}
+        foreach ($key in @(0x77,0xa0,0xa2)){if ([PaColdPointer]::KeyHeld($key)){[PaColdPointer]::Key($key,$false)}}
         if (!$app.HasExited){$app.Kill();$null=$app.WaitForExit(3000)}
         $app.Dispose()
     }
