@@ -1398,10 +1398,17 @@ build(96,64,[211,67,131],sys.argv[2])
         Confirm-Condition { ((Notes-State $id $fixedH) -band 0x700) -eq 0x500 } 'Leaving the active node did not render its formatting'
         Note 'NOTES INPUT: typed Markdown markers visible at caret, then rendered after a real click elsewhere; original image Delete/Undo still passed'
 
-        $pinButton=Find-AccessibleControl $fixedH '置顶便签'
-        if (!$pinButton){throw 'Missing accessible name for pin toggle'}
-        $toggle=$pinButton.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
-        if ($toggle.Current.ToggleState -ne [Windows.Automation.ToggleState]::On) { throw 'Pin UIA toggle state not On' }
+        # This is the first UI Automation client on this paper HWND.
+        # AccessKit initializes its tree asynchronously on WM_GETOBJECT.
+        try{
+            Confirm-Condition {
+                $pinButton=Find-AccessibleControl $fixedH '置顶便签'
+                if (!$pinButton) { return $false }
+                $pattern=$null
+                $pinButton.TryGetCurrentPattern([Windows.Automation.TogglePattern]::Pattern,[ref]$pattern) -and
+                    $pattern.Current.ToggleState -eq [Windows.Automation.ToggleState]::On
+            } 'The pinned note did not expose its named, On UIA TogglePattern'
+        }catch{Get-NotesMenuEvidence $id $fixedH;throw}
         Click-AccessibleControl $id $fixedH '置顶便签'
         Confirm-Condition { ![PaColdPointer]::Pinned($id,$fixedH) } 'Pin icon did not release native topmost'
         Click-AccessibleControl $id $fixedH '置顶便签'
@@ -1423,6 +1430,8 @@ build(96,64,[211,67,131],sys.argv[2])
         Click-AccessibleControl $id $workbench '显示便签'
         Confirm-Condition { [PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 3 -and
             ![PaColdPointer]::IsWindowVisible($fixedH) } 'Workbench module did not show only the original open/new windows'
+        [PaColdPointer]::Click($id,$workbench,'top-caption',2)
+        Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $workbench } 'Real Workbench caption did not foreground its page'
         Click-AccessibleControl $id $workbench '隐藏全部'
         Confirm-Condition { ![PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 0 -and
             [PaColdPointer]::IsWindowVisible($workbench) } 'Workbench hide did not keep its own independent page'

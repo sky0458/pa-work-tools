@@ -104,6 +104,7 @@ impl NoteView {
     }
 
     pub fn apply_meta(&mut self,meta:Meta,cx:&mut Context<Self>){
+        if meta==self.meta{return;}
         let reshape=self.meta.paper!=meta.paper || self.meta.image_sizes!=meta.image_sizes;
         self.meta=meta;
         if reshape{self.shape_epoch=self.shape_epoch.wrapping_add(1);}

@@ -300,6 +300,9 @@ pub fn show(raw: u64, focus: bool) {
     if focus { foreground_launcher(raw); }
 }
 pub fn visible(raw: u64) -> bool { WindowsWindowControl.is_visible(raw) }
+pub fn is_topmost(raw:u64)->bool{
+    raw!=0 && unsafe{GetWindowLongPtrW(raw as HWND,GWL_EXSTYLE) & WS_EX_TOPMOST as isize !=0}
+}
 pub fn foreground(raw:u64)->bool{raw!=0 && unsafe{GetForegroundWindow()==raw as HWND}}
 
 #[cfg(test)]

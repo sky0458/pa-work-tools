@@ -557,7 +557,9 @@ impl Controller{
             if !self.eager(){break;}
             let alpha=self.shade();
             let _=window.update(cx,|note,win,cx|{
-                let adjust_z=note.meta.pinned!=meta.pinned || !note.visible;
+                // SW_HIDE retains the style. Avoid delivering a redundant
+                // SetWindowPos/position notification to every warm paper.
+                let adjust_z=note.meta.pinned!=meta.pinned || !note.visible && native::is_topmost(note.raw_hwnd)!=meta.pinned;
                 note.apply_meta(meta.clone(),cx);
                 note.set_opacity(alpha,cx);
                 if adjust_z{native::top(note.raw_hwnd,meta.pinned);}
