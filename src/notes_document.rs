@@ -1,0 +1,576 @@
+//! One UTF-8 backing document. Rendered characters and image objects carry source ranges.
+use std::{collections::BTreeMap, ops::Range};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use unicode_segmentation::UnicodeSegmentation;
+use super::workspace::MAX_TEXT;
+
+pub const BOLD: u8 = 1;
+pub const ITALIC: u8 = 2;
+pub const CODE: u8 = 4;
+pub const LINK: u8 = 8;
+pub const QUOTE: u8 = 16;
+pub const TABLE: u8 = 32;
+pub const STRIKE: u8 = 64;
+pub const HEADING: u8 = 128;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageRef {
+    pub source: Range<usize>,
+    pub target: String,
+    pub alt: String,
+    pub key: String,
+}
+
+#[derive(Debug)]
+pub struct Piece {
+    pub source: Range<usize>,
+    pub view: Range<usize>,
+    pub style: u8,
+    pub image: Option<ImageRef>,
+    linear: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Projection {
+    pub text: String,
+    pub pieces: Vec<Piece>,
+}
+#[derive(Debug)]
+struct Substitution {
+    source: Range<usize>,
+    text: String,
+    image: Option<ImageRef>,
+}
+
+fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool { a.start < b.end && b.start < a.end }
+
+fn trim_markers(subs: &mut Vec<Substitution>, range: &Range<usize>, n: usize) {
+    if range.len() >= n * 2 {
+        substitute(subs, range.start..range.start + n, "");
+        substitute(subs, range.end - n..range.end, "");
+    }
+}
+
+fn substitute(subs: &mut Vec<Substitution>, source: Range<usize>, text: &str) {
+    if !source.is_empty() {
+        subs.push(Substitution { source, text: text.into(), image: None });
+    }
+}
+
+fn tag_style(tag: &Tag<'_>) -> u8 {
+    match tag {
+        Tag::Heading { .. } => HEADING | BOLD,
+        Tag::Emphasis => ITALIC,
+        Tag::Strong => BOLD,
+        Tag::Strikethrough => STRIKE,
+        Tag::CodeBlock(_) => CODE,
+        Tag::BlockQuote(_) => QUOTE,
+        Tag::Table(_) => TABLE,
+        Tag::TableHead => BOLD,
+        Tag::Link { .. } => LINK,
+        _ => 0,
+    }
+}
+
+fn add_style(marks: &mut Vec<(usize, u8, bool)>, range: &Range<usize>, style: u8) {
+    if style != 0 && !range.is_empty() {
+        marks.push((range.start, style, true));
+        marks.push((range.end, style, false));
+    }
+}
+
+impl Projection {
+    pub fn from_source(source: &str, raw: bool, literal: Option<&Range<usize>>) -> Self {
+        let mut out = Self::default();
+        if raw {
+            out.push(0..source.len(), source, 0, None, true);
+            return out;
+        }
+        let mut subs = Vec::new();
+        let mut styles = Vec::new();
+        let mut images = BTreeMap::<String, usize>::new();
+        let mut image: Option<(ImageRef, usize)> = None;
+        let parser_options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
+        for (event, range) in Parser::new_ext(source, parser_options).into_offset_iter() {
+            if let Some((open, depth)) = image.as_mut() {
+                match event {
+                    Event::Start(Tag::Image { .. }) => { *depth += 1; }
+                    Event::End(TagEnd::Image) => {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            let (open, _) = image.take().expect("open image");
+                            subs.push(Substitution { source: open.source.clone(), text: "\u{fffc}".into(), image: Some(open) });
+                        }
+                    }
+                    Event::Text(text) | Event::Code(text) => {
+                        // Alt text is display-only. Preserve the backing label unaltered.
+                        for grapheme in text.graphemes(true).take(120) {
+                            if open.alt.len() + grapheme.len() > 480 { break; }
+                            open.alt.push_str(grapheme);
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let Some(raw_text) = source.get(range.clone()) else { continue; };
+            match event {
+                Event::Start(Tag::Image { dest_url, .. }) => {
+                    let target = dest_url.into_string();
+                    let ordinal = images.entry(target.clone()).or_default();
+                    *ordinal += 1;
+                    let key = if target.len() <= 140 { format!("{target}#{ordinal}") } else { String::new() };
+                    image = Some((ImageRef { source: range, target, alt: String::new(), key }, 1));
+                }
+                Event::Start(tag) => {
+                    add_style(&mut styles, &range, tag_style(&tag));
+                    match tag {
+                        Tag::Strong | Tag::Strikethrough => trim_markers(&mut subs, &range, 2),
+                        Tag::Emphasis => trim_markers(&mut subs, &range, 1),
+                        Tag::Heading { .. } => {
+                            let n = raw_text.bytes().take_while(|&b| b == b'#').count();
+                            if n > 0 {
+                                let ws = raw_text.as_bytes()[n..].iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+                                substitute(&mut subs, range.start..range.start + n + ws, "");
+                            }
+                        }
+                        Tag::BlockQuote(_) if raw_text.starts_with('>') =>
+                            substitute(&mut subs, range.start..range.start + 1, "│"),
+                        Tag::Item if raw_text.starts_with(['-', '*', '+']) =>
+                            substitute(&mut subs, range.start..range.start + 1, "•"),
+                        Tag::Link { .. } if raw_text.starts_with('[') => {
+                            // The parser established this link's enclosing range. Search backwards from the
+                            // destination syntax, ignoring escaped brackets; images inside a label win priority.
+                            let end_label = raw_text.char_indices().find_map(|(offset, c)| {
+                                if c != ']' || !matches!(raw_text[offset + 1..].as_bytes().first(), Some(b'(' | b'[')) { return None; }
+                                let escapes = raw_text[..offset].bytes().rev().take_while(|&b| b == b'\\').count();
+                                (escapes % 2 == 0).then_some(offset)
+                            }).or_else(|| raw_text.ends_with(']').then_some(raw_text.len().saturating_sub(1)));
+                            if let Some(end) = end_label.filter(|&end| end > 0) {
+                                substitute(&mut subs, range.start..range.start + 1, "");
+                                substitute(&mut subs, range.start + end..range.end, "");
+                            }
+                        }
+                        Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(_)) => {
+                            if let Some(first_end) = raw_text.find('\n') {
+                                substitute(&mut subs, range.start..range.start + first_end, "");
+                                let trimmed = raw_text.trim_end_matches(['\r', '\n']);
+                                if let Some(last_start) = trimmed.rfind('\n').map(|i| i + 1) {
+                                    let fence = trimmed[last_start..].trim();
+                                    if last_start > first_end && fence.len() >= 3 &&
+                                        (fence.bytes().all(|x| x == b'~') || fence.bytes().all(|x| x == b'\x60')) {
+                                        substitute(&mut subs, range.start + last_start..range.start + trimmed.len(), "");
+                                    }
+                                }
+                            }
+                        }
+                        Tag::Table(_) => {
+                            // Pipe columns are visible separators in this single-pane editor. The parsed
+                            // alignment line is a visual rule. Its original bytes remain in the document.
+                            let mut offset = range.start;
+                            for (idx, line) in raw_text.split_inclusive('\n').enumerate() {
+                                if idx == 1 && line.chars().all(|c| matches!(c,'|' | '-' | ':' | ' ' | '\r' | '\n' | '\t')) {
+                                    let n = line.trim_end_matches(['\r','\n']).len();
+                                    if n > 0 {
+                                        subs.push(Substitution { source: offset..offset + n, text: "─".repeat(n.min(80)), image: None });
+                                    }
+                                } else {
+                                    for (j, c) in line.char_indices() {
+                                        if c == '|' && !line[..j].ends_with('\\') {
+                                            substitute(&mut subs, offset + j..offset + j + 1, "│");
+                                        }
+                                    }
+                                }
+                                offset += line.len();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Code(_) => {
+                    add_style(&mut styles, &range, CODE);
+                    let n = raw_text.bytes().take_while(|&b| b == b'\x60').count();
+                    if n > 0 { trim_markers(&mut subs, &range, n); }
+                }
+                Event::TaskListMarker(checked) =>
+                    substitute(&mut subs, range, if checked { "☑" } else { "☐" }),
+                Event::Text(text) if text.as_ref() != raw_text && !raw_text.contains('\n') => {
+                    // Escape/entity rewrites are indivisible projection pieces, not guesses at byte offsets.
+                    substitute(&mut subs, range, text.as_ref());
+                }
+                _ => {}
+            }
+        }
+        // Workspace safety and edit safety are independent: unsupported or missing images remain objects.
+        // Resolve overlapping wrappers before walking styles: an actual image takes precedence over markup
+        // inside its alt text and over non-object substitutions that overlap its source.
+        let mut images: Vec<Range<usize>> = subs.iter().filter_map(|item| item.image.as_ref().map(|i| i.source.clone())).collect();
+        images.sort_unstable_by_key(|range| range.start);
+        subs.retain(|item| {
+            source.is_char_boundary(item.source.start) && source.is_char_boundary(item.source.end) &&
+            !literal.is_some_and(|active| overlaps(active, &item.source)) &&
+            (item.image.is_some() || !images.get(images.partition_point(|image| image.end <= item.source.start)).is_some_and(|image| overlaps(image, &item.source)))
+        });
+        subs.sort_unstable_by_key(|item| (item.source.start, usize::MAX - item.source.end));
+        styles.sort_unstable_by_key(|(at, _, starts)| (*at, *starts));
+        let (mut input, mut style_pos) = (0, 0);
+        let mut active = [0u32; 8];
+        for item in subs.into_iter().chain([Substitution { source: source.len()..source.len(), text: String::new(), image: None }]) {
+            if item.source.start < input { continue; }
+            while input < item.source.start {
+                let style = consume_style(&styles, &mut style_pos, &mut active, input);
+                let end = styles.get(style_pos).map_or(item.source.start, |(at, _, _)| (*at).min(item.source.start));
+                if let Some(text) = source.get(input..end) { out.push(input..end, text, style, None, true); }
+                input = end;
+            }
+            let style = consume_style(&styles, &mut style_pos, &mut active, input);
+            if !item.text.is_empty() {
+                out.push(item.source.clone(), &item.text, style, item.image, false);
+            }
+            input = item.source.end;
+        }
+        out
+    }
+
+    fn push(&mut self, source: Range<usize>, text: &str, style: u8, image: Option<ImageRef>, linear: bool) {
+        if text.is_empty() { return; }
+        let start = self.text.len();
+        self.text.push_str(text);
+        self.pieces.push(Piece { source, view: start..self.text.len(), style, image, linear });
+    }
+
+    pub fn images(&self) -> impl Iterator<Item = (&ImageRef, &Range<usize>)> {
+        self.pieces.iter().filter_map(|piece| Some((piece.image.as_ref()?, &piece.view)))
+    }
+
+    pub fn view_at(&self, source: usize) -> usize {
+        let i = self.pieces.partition_point(|piece| piece.source.end < source);
+        let Some(piece) = self.pieces.get(i) else { return self.text.len(); };
+        if source <= piece.source.start { return piece.view.start; }
+        if source >= piece.source.end || !piece.linear { return piece.view.end; }
+        piece.view.start + source - piece.source.start
+    }
+
+    pub fn source_at(&self, visual: usize, prefer_after: bool) -> usize {
+        let at = visual.min(self.text.len());
+        let i = self.pieces.partition_point(|piece| piece.view.end < at || prefer_after && piece.view.end == at);
+        let Some(piece) = self.pieces.get(i) else { return self.pieces.last().map_or(0, |piece| piece.source.end); };
+        if at <= piece.view.start { piece.source.start }
+        else if at >= piece.view.end { piece.source.end }
+        else if piece.linear { piece.source.start + at - piece.view.start }
+        else if prefer_after { piece.source.end } else { piece.source.start }
+    }
+
+    pub fn source_range(&self, visual: Range<usize>) -> Range<usize> {
+        let start = self.source_at(visual.start, true);
+        if visual.is_empty() { return start..start; }
+        let end = self.source_at(visual.end, false).max(start);
+        start..end
+    }
+
+    pub fn view_range(&self, source: Range<usize>) -> Range<usize> {
+        self.view_at(source.start)..self.view_at(source.end)
+    }
+}
+
+fn consume_style(events: &[(usize, u8, bool)], index: &mut usize, counts: &mut [u32; 8], offset: usize) -> u8 {
+    while let Some(&(at, style, starts)) = events.get(*index).filter(|(at, _, _)| *at <= offset) {
+        let _ = at;
+        for (i, count) in counts.iter_mut().enumerate() {
+            if style & (1 << i) != 0 {
+                *count = if starts { count.saturating_add(1) } else { count.saturating_sub(1) };
+            }
+        }
+        *index += 1;
+    }
+    counts.iter().enumerate().fold(0, |mask, (i, &count)| if count > 0 { mask | (1 << i) } else { mask })
+}
+
+#[derive(Clone)]
+struct Edit {
+    start: usize,
+    old: String,
+    new: String,
+    before: Range<usize>,
+    reversed: bool,
+    after: Range<usize>,
+}
+
+struct Composition {
+    range: Range<usize>,
+    original: String,
+    before: Range<usize>,
+    reversed: bool,
+}
+
+pub struct Document {
+    text: String,
+    pub selection: Range<usize>,
+    anchor: usize,
+    pub revision: u64,
+    pub raw: bool,
+    pub literal: Option<Range<usize>>,
+    composition: Option<Composition>,
+    undo: Vec<Edit>,
+    redo: Vec<Edit>,
+}
+
+impl Document {
+    pub fn new(text: String) -> Self {
+        Self { text, selection: 0..0, anchor: 0, revision: 0, raw: false, literal: None,
+            composition: None, undo: Vec::new(), redo: Vec::new() }
+    }
+    pub fn text(&self) -> &str { &self.text }
+    pub fn composing(&self) -> bool { self.composition.is_some() }
+    pub fn marked(&self) -> Option<Range<usize>> { self.composition.as_ref().map(|mark| mark.range.clone()) }
+    pub fn cursor(&self) -> usize { if self.reversed() { self.selection.start } else { self.selection.end } }
+    pub fn reversed(&self) -> bool { !self.selection.is_empty() && self.anchor == self.selection.end }
+    pub fn project(&self) -> Projection { Projection::from_source(&self.text, self.raw, self.literal.as_ref()) }
+
+    pub fn select(&mut self, range: Range<usize>, reversed: bool) {
+        let start = char_boundary(&self.text, range.start);
+        let end = char_boundary(&self.text, range.end.max(start));
+        self.selection = start..end;
+        self.anchor = if reversed { end } else { start };
+    }
+
+    pub fn move_to(&mut self, at: usize, extend: bool) {
+        let at = char_boundary(&self.text, at);
+        if extend { self.select(self.anchor.min(at)..self.anchor.max(at), at < self.anchor); }
+        else { self.select(at..at, false); }
+        if self.literal.as_ref().is_some_and(|active| at < active.start || at > active.end) && !self.composing() {
+            self.literal = None;
+        }
+    }
+    pub fn open_literal(&mut self, source: Range<usize>) {
+        self.literal = Some(source.clone());
+        self.move_to(source.start, false);
+    }
+
+    fn insert(&mut self, r: Range<usize>, value: &str) -> bool {
+        if self.text.get(r.clone()).is_none() || self.text.len() - r.len() + value.len() > MAX_TEXT {
+            return false;
+        }
+        if let Some(span) = self.literal.as_mut() {
+            if r.start >= span.start && r.end <= span.end {
+                span.end = span.end - r.len() + value.len();
+            } else {
+                self.literal = None;
+            }
+        }
+        self.text.replace_range(r, value);
+        true
+    }
+
+    pub fn replace(&mut self, range: Range<usize>, replacement: &str) -> bool {
+        if self.composing() { return self.finish_composition(Some(replacement)); }
+        let Some(old) = self.text.get(range.clone()) else { return false; };
+        let mut edit = Edit { start: range.start, old: old.to_owned(), new: replacement.to_owned(),
+            before: self.selection.clone(), reversed: self.reversed(), after: 0..0 };
+        if edit.old == edit.new {
+            let at = range.start + replacement.len();
+            self.select(at..at, false);
+            return false;
+        }
+        if !self.insert(range, replacement) { return false; }
+        let at = edit.start + replacement.len();
+        self.select(at..at, false);
+        edit.after = self.selection.clone();
+        self.remember(edit);
+        true
+    }
+
+    fn remember(&mut self, edit: Edit) {
+        self.revision = self.revision.wrapping_add(1);
+        self.redo.clear();
+        self.undo.push(edit);
+        while self.undo.len() > 128 ||
+            self.undo.iter().map(|e| e.old.len() + e.new.len()).sum::<usize>() > 1024 * 1024 {
+            self.undo.remove(0);
+        }
+    }
+
+    pub fn delete(&mut self, projection: &Projection, backward: bool) -> bool {
+        if self.composing() { return false; }
+        let selection = self.selection.clone();
+        if !selection.is_empty() { return self.replace(selection, ""); }
+        let at = projection.view_at(selection.start);
+        let range = if backward { previous_grapheme(&projection.text, at)..at }
+            else { at..next_grapheme(&projection.text, at) };
+        if range.is_empty() { return false; }
+        let exact = projection.source_range(range);
+        self.replace(exact, "")
+    }
+
+    pub fn undo(&mut self, redo: bool) -> bool {
+        if self.composing() { return false; }
+        let Some(edit) = (if redo { self.redo.pop() } else { self.undo.pop() }) else { return false; };
+        let now = if redo { &edit.old } else { &edit.new };
+        let next = if redo { &edit.new } else { &edit.old };
+        if !self.insert(edit.start..edit.start + now.len(), next) { return false; }
+        if redo { self.select(edit.after.clone(), false); self.undo.push(edit); }
+        else { self.select(edit.before.clone(), edit.reversed); self.redo.push(edit); }
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    pub fn mark(&mut self, initial: Range<usize>, value: &str, proposed: Option<Range<usize>>) {
+        if self.composition.is_none() {
+            let Some(original) = self.text.get(initial.clone()).map(str::to_owned) else { return; };
+            self.composition = Some(Composition { range: initial, original, before: self.selection.clone(), reversed: self.reversed() });
+        }
+        let old = self.composition.as_ref().expect("composition").range.clone();
+        if !self.insert(old.clone(), value) { return; }
+        self.composition.as_mut().expect("composition").range = old.start..old.start + value.len();
+        let offsets = proposed.map(|r| bytes_at_utf16(value, r.start)..bytes_at_utf16(value, r.end))
+            .unwrap_or(value.len()..value.len());
+        self.select(old.start + offsets.start..old.start + offsets.end, false);
+    }
+
+    pub fn finish_composition(&mut self, final_text: Option<&str>) -> bool {
+        let Some(mut composing) = self.composition.take() else { return false; };
+        if let Some(value) = final_text {
+            if !self.insert(composing.range.clone(), value) {
+                self.composition = Some(composing);
+                return false;
+            }
+            composing.range.end = composing.range.start + value.len();
+        }
+        let value = self.text[composing.range.clone()].to_owned();
+        let changed = value != composing.original;
+        let at = composing.range.end;
+        self.select(at..at, false);
+        if changed {
+            self.remember(Edit { start: composing.range.start, old: composing.original, new: value,
+                before: composing.before, reversed: composing.reversed, after: self.selection.clone() });
+        }
+        changed
+    }
+
+    pub fn cancel_composition(&mut self) {
+        if let Some(phase) = self.composition.take() {
+            self.insert(phase.range, &phase.original);
+            self.select(phase.before, phase.reversed);
+        }
+    }
+
+    pub fn committed(&self) -> String {
+        let mut text = self.text.clone();
+        if let Some(phase) = &self.composition { text.replace_range(phase.range.clone(), &phase.original); }
+        text
+    }
+}
+
+pub fn char_boundary(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) { offset -= 1; }
+    offset
+}
+
+pub fn previous_grapheme(text: &str, byte: usize) -> usize {
+    text.grapheme_indices(true).take_while(|(n, _)| *n < byte).last().map_or(0, |(n, _)| n)
+}
+pub fn next_grapheme(text: &str, byte: usize) -> usize {
+    text.grapheme_indices(true).find(|(n, _)| *n > byte).map_or(text.len(), |(n, _)| n)
+}
+pub fn bytes_at_utf16(text: &str, target: usize) -> usize {
+    let mut count = 0;
+    for (at, ch) in text.char_indices() {
+        if count == target || count + ch.len_utf16() > target { return at; }
+        count += ch.len_utf16();
+    }
+    text.len()
+}
+pub fn utf16_at_bytes(text: &str, byte: usize) -> usize { text[..char_boundary(text, byte)].encode_utf16().count() }
+
+pub fn label(text: &str, cap: usize) -> String {
+    text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or("")
+        .trim_start_matches(['#', '>', ' ', '\t']).graphemes(true).take(cap)
+        .scan(0usize, |size, piece| { *size += piece.chars().count(); (*size <= cap).then_some(piece) }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn image(text: &str) -> (Projection, Range<usize>) {
+        let projection = Projection::from_source(text, false, None);
+        let range = projection.images().next().unwrap().0.source.clone();
+        (projection, range)
+    }
+
+    #[test]
+    fn selected_and_adjacent_delete_is_one_transaction() {
+        let raw = "甲 ![截图](../assets/a.png) 乙\n\n![再用](../assets/a.png)";
+        for (selected, backward) in [(true,false),(true,true),(false,false),(false,true)] {
+            let mut doc = Document::new(raw.into());
+            let (render, span) = image(raw);
+            let caret = if backward { span.end } else { span.start };
+            if selected { doc.select(span.clone(), false); } else { doc.move_to(caret, false); }
+            assert!(doc.delete(&render, backward));
+            assert_eq!(doc.text(), "甲  乙\n\n![再用](../assets/a.png)");
+            assert!(doc.undo(false));
+            assert_eq!(doc.text(), raw);
+            assert!(doc.undo(true));
+            assert_eq!(doc.text(), "甲  乙\n\n![再用](../assets/a.png)");
+        }
+    }
+
+    #[test]
+    fn quote_code_reference_and_invalid_syntax_do_not_guess() {
+        let raw = "> ![这里][img]\n\n\x60![不是图片](../assets/ignored.png)\x60\n\n[img]: ../assets/a.png\n";
+        let (proj, r) = image(raw);
+        assert_eq!(proj.images().count(), 1);
+        assert_eq!(&raw[r.clone()], "![这里][img]");
+        let mut doc = Document::new(raw.into());
+        doc.select(r, false);
+        assert!(doc.delete(&proj, true));
+        assert!(doc.text().ends_with("[img]: ../assets/a.png\n"));
+        assert!(doc.text().contains("![不是图片]"));
+        assert_eq!(Projection::from_source("![未闭合](../assets", false, None).images().count(), 0);
+    }
+
+    #[test]
+    fn projection_preserves_unicode_and_atomic_selection_across_objects() {
+        let raw = "中 e\u{301} ![A](../assets/1.png) 👩‍💻 尾";
+        let mut doc = Document::new(raw.into());
+        let view = doc.project();
+        let graphic = view.images().next().unwrap().1.clone();
+        let from = view.text.find("e\u{301}").unwrap();
+        let to = view.text.find(" 尾").unwrap();
+        assert!(from < graphic.start && to > graphic.end);
+        doc.select(view.source_range(from..to), false);
+        assert!(doc.delete(&view, true));
+        assert_eq!(doc.text(), "中  尾");
+        assert!(doc.undo(false));
+        let at = doc.text().find(" 👩").unwrap();
+        assert_eq!(utf16_at_bytes(doc.text(), at), doc.text()[..at].encode_utf16().count());
+        assert_eq!(bytes_at_utf16(doc.text(), utf16_at_bytes(doc.text(), at)), at);
+    }
+
+    #[test]
+    fn ime_candidate_does_not_delete_image_or_become_durable_before_commit() {
+        let raw = "![A](../assets/a.png)";
+        let mut doc = Document::new(raw.into());
+        doc.mark(0..0, "ni", None);
+        let view = doc.project();
+        assert!(!doc.delete(&view, true));
+        assert_eq!(doc.committed(), raw);
+        assert!(doc.finish_composition(Some("你")));
+        assert_eq!(doc.text(), format!("你{raw}"));
+        assert!(doc.undo(false));
+        assert_eq!(doc.text(), raw);
+    }
+
+    #[test]
+    fn local_source_escape_preserves_other_image_objects() {
+        let mut doc = Document::new("![A](../assets/a.png)\n![B](../assets/b.png)".into());
+        let projection = doc.project();
+        let literal = projection.images().next().unwrap().0.source.clone();
+        doc.open_literal(literal.clone());
+        assert_eq!(doc.project().images().count(), 1);
+        assert!(doc.project().text.starts_with("![A]"));
+        doc.move_to(doc.text().len(), false);
+        assert_eq!(doc.project().images().count(), 2);
+    }
+}

@@ -1,0 +1,236 @@
+//! The same wrapped lines drive painting, caret, mouse hits, and the TSF text extent.
+use gpui::{fill, point, px, size, App, Bounds, ContentMask, Corners, FontStyle, FontWeight, Hsla,
+    Pixels, Point, TextAlign, TextRun, Window, WrappedLine};
+use std::{ops::Range, rc::Rc};
+use super::{assets::Picture, document::{self, ImageRef, Projection}, workspace::{ImageSize, Meta}};
+
+const ROW: f32 = 21.;
+const INSET: f32 = 9.;
+
+pub struct Layout {
+    pub rows: Vec<Row>,
+    pub height: Pixels,
+    pub width: Pixels,
+    pub revision: u64,
+}
+pub struct Row {
+    pub range: Range<usize>,
+    pub top: Pixels,
+    pub height: Pixels,
+    pub part: Part,
+}
+pub enum Part {
+    Text { shaped: Option<WrappedLine>, line_height: Pixels },
+    Image { image: ImageRef, title: Option<WrappedLine>, mode: ImageSize, aspect: Option<f32> },
+}
+
+#[derive(Clone)]
+pub struct Painted {
+    pub layout: Rc<Layout>,
+    pub area: Bounds<Pixels>,
+    pub scroll: Pixels,
+}
+
+impl Layout {
+    pub fn build(p: &Projection, rev: u64, width: Pixels, meta: &Meta, ink: Hsla,
+        mut dimensions: impl FnMut(&str) -> Option<f32>, win: &Window) -> Self {
+        let available = (width - px(INSET*2.)).max(px(1.));
+        let mut out = Layout { rows: Vec::new(), height: px(INSET), width, revision: rev };
+        let mut cursor = 0;
+        for (image,range) in p.images() {
+            // Each image occupies one scannable row. Surrounding text still has exact adjacent caret stops.
+            if cursor < range.start { out.text(p,cursor..range.start,available,ink,win); }
+            let mode = meta.image_sizes.get(&image.key).copied().unwrap_or_default();
+            let aspect = dimensions(&image.target);
+            let image_width = if mode==ImageSize::Compact { available.min(px(166.)) } else { available };
+            let height = if mode==ImageSize::Title { px(29.) } else {
+                aspect.map_or(px(56.),|a| (image_width / a.max(0.01)).clamp(px(25.),px(232.))) + px(8.)
+            };
+            let label = if image.alt.trim().is_empty() { "图片".to_owned() } else { image.alt.clone() };
+            let label = format!("▧ {}", label.replace(['\n','\r']," "));
+            let run = TextRun { len:label.len(),font:win.text_style().font(),color:ink,background_color:None,underline:None,strikethrough:None };
+            let title = win.text_system().shape_text(label.into(),px(13.),&[run],Some(available),Some(1))
+                .ok().and_then(|lines|lines.into_iter().next());
+            out.rows.push(Row {range:range.clone(),top:out.height,height,
+                part:Part::Image{image:image.clone(),title,mode,aspect}});
+            out.height += height;
+            cursor = range.end;
+        }
+        if cursor < p.text.len() || cursor == 0 || p.text.ends_with('\n') {
+            out.text(p,cursor..p.text.len(),available,ink,win);
+        }
+        out.height += px(INSET);
+        out
+    }
+
+    fn text(&mut self, p: &Projection, range: Range<usize>, width: Pixels, ink: Hsla, win: &Window) {
+        let mut at=range.start;
+        for text in p.text[range].split('\n') {
+            let mut start=at;
+            let end=at+text.len();
+            loop {
+                // Bound a single shaper job even when pasting an extremely long unbroken line.
+                let stop = document::char_boundary(&p.text,(start+6144).min(end));
+                self.one_text(p,start..stop,width,ink,win);
+                if stop>=end { break; }
+                start=stop;
+            }
+            at=end+1;
+        }
+    }
+
+    fn one_text(&mut self,p:&Projection,range:Range<usize>,width:Pixels,ink:Hsla,win:&Window){
+        let mut runs=Vec::new();
+        let mut heading=false;
+        let i=p.pieces.partition_point(|piece|piece.view.end<=range.start);
+        for piece in p.pieces[i..].iter().take_while(|piece|piece.view.start<range.end) {
+            let lo=piece.view.start.max(range.start);
+            let hi=piece.view.end.min(range.end);
+            if lo>=hi { continue; }
+            let kind=piece.style;
+            heading|=kind & document::HEADING != 0;
+            let mut font=win.text_style().font();
+            if kind & document::BOLD != 0 {font.weight=FontWeight::BOLD;}
+            if kind & document::ITALIC != 0 {font.style=FontStyle::Italic;}
+            if kind & (document::TABLE|document::CODE) != 0 {font.family="Consolas".into();}
+            let mut color=ink;
+            if kind & document::LINK != 0 && !super::native::high_contrast(){ color=gpui::rgb(0x185c92).into(); }
+            runs.push(TextRun {len:hi-lo,font,color,background_color:None,underline:None,strikethrough:None});
+        }
+        let font_size=if heading {17.} else {14.};
+        let line_height=px(if heading {26.} else {ROW});
+        let compact=p.text[range.clone()].replace('\r'," ");
+        let shaped=if compact.is_empty(){None}else{
+            win.text_system().shape_text(compact.into(),px(font_size),&runs,Some(width),None)
+                .ok().and_then(|lines|lines.into_iter().next())
+        };
+        let height=shaped.as_ref().map_or(line_height,|line|line.size(line_height).height);
+        self.rows.push(Row{range,top:self.height,height,part:Part::Text{shaped,line_height}});
+        self.height+=height;
+    }
+
+    fn at_view(&self, index: usize) -> Option<&Row> {
+        let i = self.rows.partition_point(|row| row.range.end < index);
+        let row = self.rows.get(i).or_else(||self.rows.last())?;
+        // At an image's left boundary, the preceding text row is a better caret stop.
+        Some(row)
+    }
+    pub fn pos(&self,index:usize)->Option<(Point<Pixels>,Pixels)>{
+        let row=self.at_view(index)?;
+        let local=index.clamp(row.range.start,row.range.end)-row.range.start;
+        match &row.part{
+            Part::Text{shaped,line_height}=>{
+                let point=shaped.as_ref().and_then(|l|l.position_for_index(local,*line_height)).unwrap_or(point(px(0.),px(0.)));
+                Some((gpui::point(px(INSET)+point.x,row.top+point.y),*line_height))
+            }
+            Part::Image{..}=>Some((point(if local==0{px(INSET)}else{(self.width-px(INSET)).max(px(INSET))},row.top+px(3.)),px(21.))),
+        }
+    }
+}
+
+impl Painted {
+    pub fn hit(&self,p:Point<Pixels>)->Option<(usize,Option<ImageRef>)>{
+        let x=p.x-self.area.origin.x-px(INSET);
+        let y=p.y-self.area.origin.y+self.scroll;
+        let i=self.layout.rows.partition_point(|r|r.top+r.height<=y);
+        let row=self.layout.rows.get(i).or_else(||self.layout.rows.last())?;
+        if i>=self.layout.rows.len(){return Some((row.range.end,None));}
+        match &row.part{
+            Part::Image{image,..}=>{
+                let visual=if x>self.area.size.width/2. {row.range.end} else {row.range.start};
+                Some((visual,Some(image.clone())))
+            }
+            Part::Text{shaped,line_height}=>{
+                let offset=shaped.as_ref().map_or(0,|l|
+                    l.closest_index_for_position(point(x,(y-row.top).max(px(0.))),*line_height)
+                        .unwrap_or_else(|v|v));
+                Some((row.range.start+offset.min(row.range.len()),None))
+            }
+        }
+    }
+    pub fn bounds(&self,range:Range<usize>)->Option<Bounds<Pixels>>{
+        let (a,h)=self.layout.pos(range.start)?;
+        let (b,_)=self.layout.pos(range.end)?;
+        let w=if (a.y-b.y).abs()>px(0.5){px(1.)}else{(a.x-b.x).abs().max(px(1.))};
+        Some(Bounds::new(point(self.area.left()+a.x,self.area.top()+a.y-self.scroll),size(w,h)))
+    }
+
+    pub fn visible_images(&self)->impl Iterator<Item=&ImageRef> {
+        let i=self.layout.rows.partition_point(|row|row.top+row.height<=self.scroll);
+        self.layout.rows[i..].iter().take_while(|row|row.top<self.scroll+self.area.size.height)
+            .filter_map(|row|match &row.part {
+                Part::Image{image,mode,..} if *mode!=ImageSize::Title=>Some(image),
+                _=>None,
+            })
+    }
+
+    pub fn object_bounds(&self, id: &Range<usize>) -> Option<Bounds<Pixels>> {
+        let row=self.layout.rows.iter().find(|r|matches!(&r.part,Part::Image{image,..} if &image.source==id))?;
+        let area=Bounds::new(point(self.area.left()+px(INSET),self.area.top()+row.top-self.scroll),
+            size((self.area.size.width-px(2.*INSET)).max(px(1.)),row.height));
+        (area.bottom()>self.area.top() && area.top()<self.area.bottom()).then_some(area)
+    }
+
+    pub fn draw(&self,selected:Range<usize>,marked:Option<Range<usize>>,caret:Option<usize>,
+        theme:(Hsla,Hsla,Hsla),mut image_for:impl FnMut(&str)->Option<Picture>,win:&mut Window,cx:&mut App){
+        let (selection,accent,placeholder)=theme;
+        let clip=self.area.intersect(&win.content_mask().bounds);
+        let first=self.layout.rows.partition_point(|row|row.top+row.height<=self.scroll);
+        win.with_content_mask(Some(ContentMask{bounds:clip}),|win|{
+            for row in self.layout.rows[first..].iter().take_while(|row|row.top<self.scroll+self.area.size.height){
+                let y=self.area.top()+row.top-self.scroll;
+                let x=self.area.left()+px(INSET);
+                let max_w=(self.area.size.width-px(INSET*2.)).max(px(1.));
+                let selected_row=selected.start<row.range.end && row.range.start<selected.end;
+                match &row.part{
+                    Part::Text{shaped,line_height}=>{
+                        if selected_row{
+                            let a=selected.start.max(row.range.start)-row.range.start;
+                            let b=selected.end.min(row.range.end)-row.range.start;
+                            span(win,shaped.as_ref(),a..b,point(x,y),max_w,*line_height,selection,false);
+                        }
+                        if let Some(line)=shaped{let _=line.paint(point(x,y),*line_height,TextAlign::Left,None,win,cx);}
+                        if let Some(marked)=marked.as_ref().filter(|mark|mark.start<row.range.end && row.range.start<mark.end){
+                            let a=marked.start.max(row.range.start)-row.range.start;
+                            let b=marked.end.min(row.range.end)-row.range.start;
+                            span(win,shaped.as_ref(),a..b,point(x,y),max_w,*line_height,accent,true);
+                        }
+                    }
+                    Part::Image{image,title,mode,aspect}=>{
+                        let w=if *mode==ImageSize::Compact{max_w.min(px(166.))}else{max_w};
+                        let outer=Bounds::new(point(x,y+px(2.)),size(w,row.height-px(4.)));
+                        win.paint_quad(fill(outer,if selected_row{selection}else{placeholder}));
+                        if let Some(pic)=(*mode!=ImageSize::Title).then(||image_for(&image.target)).flatten(){
+                            let aspect=aspect.unwrap_or(pic.width as f32 / pic.height.max(1) as f32);
+                            let h=(outer.size.width / aspect.max(0.01)).min((outer.size.height-px(4.)).max(px(1.)));
+                            let w=(h*aspect).min(outer.size.width);
+                            let inside=Bounds::new(point(outer.left()+(outer.size.width-w)/2.,outer.top()+px(2.)),size(w,h));
+                            let _=win.paint_image(inside,inside,Corners::default(),pic.draw,0,false);
+                        }else if let Some(title)=title{
+                            let _=title.paint(point(x+px(7.),y+px(3.)),px(21.),TextAlign::Left,Some(outer),win,cx);
+                        }
+                    }
+                }
+            }
+            if let Some(caret)=caret.and_then(|c|self.bounds(c..c)){
+                win.paint_quad(fill(Bounds::new(caret.origin,size(px(1.5),caret.size.height)),accent));
+            }
+        });
+    }
+}
+
+fn span(win:&mut Window,line:Option<&WrappedLine>,range:Range<usize>,origin:Point<Pixels>,
+    width:Pixels,height:Pixels,color:Hsla,underline:bool){
+    let Some(line)=line else{return;};
+    let Some(a)=line.position_for_index(range.start,height)else{return;};
+    let Some(b)=line.position_for_index(range.end,height)else{return;};
+    let first=(a.y/height).round() as i32;
+    let last=(b.y/height).round() as i32;
+    for row in first..=last{
+        let x1=if row==first{a.x}else{px(0.)};
+        let x2=if row==last{b.x}else{width};
+        let y=origin.y+height * (row as f32)+if underline{height-px(1.)}else{px(1.)};
+        let extent=if underline{px(1.)}else{height-px(2.)};
+        win.paint_quad(fill(Bounds::new(point(origin.x+x1.min(x2),y),size((x2-x1).abs().max(px(1.)),extent)),color));
+    }
+}

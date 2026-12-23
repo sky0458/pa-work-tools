@@ -95,6 +95,9 @@ public static class PaColdPointer {
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point p);
+    [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] private static extern IntPtr WindowFlags(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd, ref Point p);
@@ -157,6 +160,41 @@ public static class PaColdPointer {
             return true;
         },IntPtr.Zero);
         return found;
+    }
+
+    public static IntPtr[] Notes(uint pid) {
+        var found=new System.Collections.Generic.List<IntPtr>();
+        EnumWindows(delegate(IntPtr hwnd, IntPtr ignored) {
+            uint owner;
+            if (GetWindowThreadProcessId(hwnd,out owner)==0 || owner!=pid || !IsWindowVisible(hwnd)) return true;
+            var text=new StringBuilder(160);
+            GetWindowText(hwnd,text,text.Capacity);
+            if(text.ToString()=="PA Work Tools · 独立便签") found.Add(hwnd);
+            return true;
+        },IntPtr.Zero);
+        return found.ToArray();
+    }
+    public static bool Pinned(uint pid, IntPtr hwnd) {
+        OwnerThread(pid,hwnd);
+        return (WindowFlags(hwnd,-20).ToInt64() & 8L)!=0;
+    }
+    public static void NotesClick(uint pid, IntPtr hwnd, int x, int y) {
+        OwnerThread(pid,hwnd);
+        uint dpi=GetDpiForWindow(hwnd);
+        if(dpi==0) throw new InvalidOperationException("Notes DPI unavailable");
+        Rect client;
+        if(!GetClientRect(hwnd,out client)) throw new InvalidOperationException("Notes client unavailable");
+        int scaledX=(int)Math.Round(x*dpi/96.0);
+        Point p=new Point(x<0 ? client.Right+scaledX:scaledX,(int)Math.Round(y*dpi/96.0));
+        if(!ClientToScreen(hwnd,ref p) || WindowFromPoint(p)!=hwnd || Hint(pid,hwnd,p)!=1 || Held())
+            throw new InvalidOperationException("Notes gesture must reach the isolated HWND's client area");
+        Move(p);
+        Thread.Sleep(35);
+        var actual=Cursor();
+        if(WindowFromPoint(actual)!=hwnd || Hint(pid,hwnd,actual)!=1) throw new InvalidOperationException("Notes cursor did not reach its isolated target");
+        bool held=false;
+        try { Button(true);held=true;Thread.Sleep(42);Button(false);held=false; }
+        finally { if(held) Button(false); }
     }
     public static uint OwnerThread(uint expected, IntPtr hwnd) {
         uint owner;
@@ -353,7 +391,7 @@ public static class PaColdPointer {
     public static void Button(bool down) { MouseInput(new Mouse {Flags=down?2u:4u}); }
     public static bool KeyHeld(int key) { return GetAsyncKeyState(key)<0; }
     public static void Key(int key,bool down) {
-        if(key!=0xa0 && key!=0xa2 && key!=0xa4 && key!=0x77)
+        if(key!=0xa0 && key!=0xa2 && key!=0xa4 && key!=0x77 && key!=0x70 && key!=0x2e && key!=0x5a)
             throw new InvalidOperationException("not an isolated test chord");
         if(SendKeyboard(1,new[] {new KeyInput {Type=1,VirtualKey=(ushort)key,Flags=down?0u:2u}},40)!=1)
             throw new InvalidOperationException("SendInput did not enqueue isolated test key (Win32 "+Marshal.GetLastWin32Error()+")");
@@ -707,6 +745,108 @@ function Export-CandidateTrace([uint32]$PidUnderTest,[IntPtr]$Hwnd,[string]$Prof
     $c = $gesture.IndexOf('event=exit-size-move')
     return ($origin -and $a -ge 0 -and $b -gt $a -and $c -gt $b)
 }
+function Test-Notes([string]$Exe) {
+    $notesFixture = New-Fixture 'candidate-notes' $false
+    $dir = Join-Path $notesFixture.folder 'workspace'
+    $drafts = Join-Path $dir 'notes'
+    $files = Join-Path $dir 'assets'
+    $null = New-Item -ItemType Directory -Path $drafts,$files,(Join-Path $dir '.recovery') -Force
+    $ws = '9681a67e-5e0f-4036-b7e6-2f349cb87e17'
+    $fixed = '80935a74-16a0-4e8d-9677-fe6611655cb9'
+    $normal = '9a735032-8389-4a8c-ace0-19a98eebe09a'
+    $marks = @{}
+    $marks[$fixed] = @{ title='Synthetic fixed'; open=$true; pinned=$true }
+    $marks[$normal] = @{ title='Synthetic ordinary'; open=$true; pinned=$false }
+    $index = Join-Path $dir 'workspace.json'
+    @{version=1;id=$ws;name='Isolated Notes';groups=@{};notes=$marks} | ConvertTo-Json -Depth 8 -Compress |
+        Set-Content -LiteralPath $index -Encoding utf8NoBOM
+    $prefs = Join-Path $notesFixture.profile 'notes-prefs.json'
+    @{version=1;enabled=$true;login=$false;hotkey='Shift+F1';opacity=90;current=$ws;workspaces=@(@{id=$ws;path=$dir})} |
+        ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath $prefs -Encoding utf8NoBOM
+    $md = Join-Path $drafts "$fixed.md"
+    $before = "first`n![synthetic](../assets/source.png)`nlast"
+    [IO.File]::WriteAllText($md,$before)
+    [IO.File]::WriteAllText((Join-Path $drafts "$normal.md"),'ordinary')
+    $pic = Join-Path $files 'source.png'
+    [IO.File]::WriteAllBytes($pic,[Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jAFsAAAAASUVORK5CYII='))
+    $hash = (Get-FileHash -LiteralPath $pic -Algorithm SHA256).Hash
+    $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
+    $psi.UseShellExecute=$false
+    $psi.WorkingDirectory=$notesFixture.folder
+    $psi.Environment['LOCALAPPDATA']=$notesFixture.local
+    $psi.Environment['APPDATA']=$notesFixture.roam
+    [void]$psi.Environment.Remove('PA_POINTER_ACTIONS_TOKEN')
+    $app = [Diagnostics.Process]::Start($psi)
+    $cursor = [PaColdPointer]::Cursor()
+    try {
+        if ($app.SessionId -eq 0 -or $app.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { throw 'Notes child not on verified input desktop' }
+        $id=[uint32]$app.Id
+        $workbench=Wait-Owned $app 'PA Work Tools' $false $true
+        $barTitle='PA Work Tools · 便签工具栏'
+        if (@([PaColdPointer]::Notes($id)).Count -ne 0 -or [PaColdPointer]::Find($id,$barTitle,$false,$true) -ne [IntPtr]::Zero){
+            throw 'Saved notes were exposed before the first user action'
+        }
+        [PaColdPointer]::Post($id,$workbench,0x0010)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($workbench) } 'Workbench did not retire to its tray'
+        if ([PaColdPointer]::KeyHeld(0x10) -or [PaColdPointer]::KeyHeld(0x70) -or [PaColdPointer]::KeyHeld(0x11)) {
+            throw 'Notes qualification keys already held'
+        }
+        [PaColdPointer]::Key(0xa0,$true)
+        [PaColdPointer]::Key(0x70,$true)
+        $bar=Wait-Owned $app $barTitle $false $true
+        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 2 } 'Shift+F1 did not open the two saved notes'
+        for ($i=0;$i -lt 3;$i++){
+            [PaColdPointer]::Key(0x70,$true)
+            Start-Sleep -Milliseconds 35
+            if (@([PaColdPointer]::Notes($id)).Count -ne 2 -or ![PaColdPointer]::IsWindowVisible($bar)){
+                throw 'Repeated held Shift+F1 toggled Notes'
+            }
+        }
+        [PaColdPointer]::Key(0x70,$false)
+        [PaColdPointer]::Key(0x70,$true)
+        Confirm-Condition {
+            ![PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 1
+        } 'The hotkey did not collapse ordinary Notes while retaining its fixed reference'
+        $pinned=@([PaColdPointer]::Notes($id))[0]
+        if (![PaColdPointer]::Pinned($id,$pinned) -or [PaColdPointer]::IsWindowVisible($workbench)){
+            throw 'The reference lost native topmost or Notes opened Workbench'
+        }
+        [PaColdPointer]::Key(0x70,$false)
+        [PaColdPointer]::Key(0xa0,$false)
+        [PaColdPointer]::NotesClick($id,$pinned,32,108)
+        Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $pinned } 'The pinned Notes editor failed to get actual mouse focus'
+        [PaColdPointer]::Key(0x2e,$true)
+        [PaColdPointer]::Key(0x2e,$false)
+        Confirm-Condition { [IO.File]::ReadAllText($md) -ceq "first`n`nlast" } 'Delete from the painted image did not remove exactly one complete Markdown reference'
+        [PaColdPointer]::Key(0xa2,$true)
+        [PaColdPointer]::Key(0x5a,$true)
+        [PaColdPointer]::Key(0x5a,$false)
+        [PaColdPointer]::Key(0xa2,$false)
+        Confirm-Condition { [IO.File]::ReadAllText($md) -ceq $before } 'Ctrl+Z did not restore the entire original image reference'
+        if ((Get-FileHash -LiteralPath $pic -Algorithm SHA256).Hash -cne $hash){throw 'Image editing altered the stored source asset'}
+        [PaColdPointer]::NotesClick($id,$pinned,-24,22)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($pinned) } 'The actual note close button did not remove the fixed note'
+        [PaColdPointer]::Key(0xa0,$true)
+        [PaColdPointer]::Key(0x70,$true)
+        [PaColdPointer]::Key(0x70,$false)
+        [PaColdPointer]::Key(0xa0,$false)
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 1 } 'Closed fixed reference revived or ordinary reference did not reopen'
+        $saved = Get-Content -LiteralPath $index -Raw | ConvertFrom-Json -AsHashtable
+        if ($saved.notes[$fixed].open -or !$saved.notes[$fixed].pinned -or [IO.File]::ReadAllText($md) -cne $before){
+            throw 'Closing did not persist state independently of the fixed note text and pin preference'
+        }
+        Note 'NOTES PASS: exact packaged normal entry; no notes on startup, OS-generated Shift+F1 toggled, held key did not repeat, fixed native window remained, a real editor click+Delete+Ctrl+Z restored the original reference and asset, and close did not revive or delete the note.'
+        return $true
+    } finally {
+        foreach ($key in @(0x70,0xa0,0x2e,0x5a,0xa2)){
+            if([PaColdPointer]::KeyHeld($key)){[PaColdPointer]::Key($key,$false)}
+        }
+        [PaColdPointer]::Move($cursor)
+        if (!$app.HasExited){$app.Kill();$null=$app.WaitForExit(3000)}
+        $app.Dispose()
+    }
+}
+
 function Invoke-Case([string]$Exe,[string]$Variant,[string]$Area,[bool]$Background=$false) {
     $custom = $Variant -eq 'candidate'
     $case = "$Variant-$Area" + $(if ($Background) {'-inactive'})
@@ -862,12 +1002,13 @@ try {
     $page = Invoke-Case $candidate 'candidate' 'page-header'
     $controls = Invoke-Case $candidate 'candidate' 'controls'
     $keyboard = Invoke-Case $candidate 'candidate' 'hotkey'
+    $notesPassed = Test-Notes $candidate
     $inactive = $true
     foreach ($area in @('top-caption','page-header','body')) {
         $passed = Invoke-Case $candidate 'candidate' $area $true
         if (!$passed) { $inactive = $false }
     }
-    if (!$system -or !$page -or !$controls -or !$inactive -or !$keyboard) {
+    if (!$system -or !$page -or !$controls -or !$inactive -or !$keyboard -or !$notesPassed) {
         throw 'Real-input Workbench/launcher qualification failed on verified interactive desktop; inspect workbench-input-* evidence.'
     }
     Note 'PASS: custom frame moved on both mouse routes and after tray reopen; tested initial inactive drag and inactive client activation separately.'

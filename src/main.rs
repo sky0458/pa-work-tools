@@ -8,6 +8,7 @@ mod desk;
 mod floating;
 mod home;
 mod migration;
+mod notes;
 mod launcher;
 mod power;
 mod popup;
@@ -96,6 +97,7 @@ fn main()->anyhow::Result<()>{
     app.with_http_client(http).run(move|cx:&mut App|{
         startup_trace::start(version.build, login, &desk.root);
         rolan_ui::bind_default_keys(cx);
+        let notes = notes::start(desk.clone(),cx);
         let screens=monitors::enumerate();
         let options=rolan_ui::panel_window_options(store.settings(),&screens,cx);
         let hotkey_host=desk.clone();
@@ -339,13 +341,14 @@ fn main()->anyhow::Result<()>{
                     h.quit
                 }) else{break};
                 if quitting{
-                    if close_if_durable(main,panel,cx).await{cx.update(|cx|cx.quit());break;}
+                    if notes.flush(cx).await && close_if_durable(main,panel,cx).await{cx.update(|cx|cx.quit());break;}
+                    notes.send(notes::Command::Resume);
                     let _=main.update(cx,|h,_,cx|{
                         h.quit=false;
                         h.restart.store(false,Ordering::Release);
                         // A conflict must never silently discard the user's
                         // data. Notify via the tray, not an unsolicited restore.
-                        h.feedback("暂不能安全退出。请结束正在进行的操作，或在启动台检查保存冲突后再试。",cx);
+                        h.feedback("暂不能安全退出。请结束正在进行的操作，或在启动台与便签检查保存状态后再试。",cx);
                     });
                     continue;
                 }
@@ -410,10 +413,17 @@ fn main()->anyhow::Result<()>{
                     // parked; redraw the visible grid, not that hidden HWND.
                     if parked_grid_changed && h.shown && h.check_page()=="launcher"{cx.notify();}
                     for command in commands{
+                        match command{
+                            TrayCommand::Notes=>{notes.send(notes::Command::Show);continue;}
+                            TrayCommand::HideNotes=>{notes.send(notes::Command::HideAll);continue;}
+                            TrayCommand::Refresh=>notes.send(notes::Command::Topology),
+                            _=>{}
+                        }
                         if command==TrayCommand::Host{if let Some(d)=deck.as_mut(){floating::Deck::collapse(d);}}
                         h.tray(command,w,cx);
                     }
                     for action in actions {
+                        if action==notes::prefs::ACTION{notes.send(notes::Command::Toggle);continue;}
                         if action=="host"{if let Some(d)=deck.as_mut(){d.collapse();}}
                         h.global_hotkey(&action,w,cx);
                     }

@@ -15,6 +15,8 @@ pub enum TrayCommand {
     Workbench, Controller, Host, Power, Wheel, Refresh,
     OpenSettings,
     OpenDataFolder,
+    Notes,
+    HideNotes,
     Restart,
     Quit,
 }
@@ -25,6 +27,7 @@ impl TrayCommand {
         TrayCommand::Workbench, TrayCommand::Toggle, TrayCommand::Controller, TrayCommand::Host,
         TrayCommand::Power, TrayCommand::Wheel, TrayCommand::OpenSettings,
         TrayCommand::OpenDataFolder,
+        TrayCommand::Notes, TrayCommand::HideNotes,
         TrayCommand::Restart,
         TrayCommand::Quit,
     ];
@@ -42,6 +45,8 @@ impl TrayCommand {
             TrayCommand::Refresh => "刷新工作区",
             TrayCommand::OpenSettings => "设置",
             TrayCommand::OpenDataFolder => "打开数据目录",
+            TrayCommand::Notes => "便签 · 显示",
+            TrayCommand::HideNotes => "便签 · 隐藏全部（含固定）",
             TrayCommand::Restart => "重启",
             TrayCommand::Quit => "退出",
         }

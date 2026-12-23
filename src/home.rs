@@ -353,6 +353,8 @@ impl Home {
             },
             TrayCommand::Toggle=>"launcher",TrayCommand::Workbench=>"home",TrayCommand::Controller=>"controller",
             TrayCommand::Host=>"host",TrayCommand::Power=>"power-toggle",TrayCommand::Wheel=>"wheel",TrayCommand::OpenSettings=>"settings",
+            // These two entries are consumed by the independent notes controller.
+            TrayCommand::Notes | TrayCommand::HideNotes => return,
             TrayCommand::Refresh=>{self.pending_refresh=true;self.display_changed=true;return;}
             TrayCommand::OpenDataFolder=>{let _=self.panel.update(cx,|p,_,_|p.open_data_folder());return;}
             TrayCommand::Restart|TrayCommand::Quit=>{

@@ -21,6 +21,9 @@ pub struct Desk {
 #[derive(Default)]
 pub struct Runtime {
     pub prefs: Settings,
+    pub notes_prefs: crate::notes::prefs::Prefs,
+    pub notes_settings_error: Option<String>,
+    pub notes_opened_manually: bool,
     pub login_only: bool,
     pub revision: u64,
     pub bound: Bindings,
@@ -81,6 +84,12 @@ fn commit(
     Ok(())
 }
 
+fn configured_keys(host: &Settings, notes: &crate::notes::prefs::Prefs, login_only: bool, notes_manual: bool) -> Result<Bindings> {
+    let mut keys = shortcuts::bindings(host, login_only)?;
+    notes.add_binding(&mut keys, login_only && !notes_manual)?;
+    Ok(keys)
+}
+
 impl Desk {
     pub fn locked(&self) -> std::sync::MutexGuard<'_, Runtime> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
@@ -98,6 +107,10 @@ impl Desk {
                     "配置异常，旧文件已保留。请先还原上一份配置。原因：{e}"
                 ));
             }
+        }
+        match crate::notes::prefs::Prefs::load(&root) {
+            Ok(prefs) => state.notes_prefs = prefs,
+            Err(_) => state.notes_settings_error = Some("便签偏好文件不可读，已保留原文件".into()),
         }
         Self {
             hotkeys: Mutex::new(WindowsHotkeyManager::new()),
@@ -120,7 +133,10 @@ impl Desk {
         let login = s.login_only;
         let mut problems = Vec::new();
         if !s.capturing { match shortcuts::bindings(&s.prefs, login) {
-            Ok(next) => {
+            Ok(mut next) => {
+                if let Err(error) = s.notes_prefs.add_binding(&mut next, login && !s.notes_opened_manually) {
+                    problems.push(error.to_string());
+                }
                 // Startup is best-effort per shortcut: one global conflict must not hide others.
                 for (id, (key, action)) in next {
                     if s.bound.contains_key(&id) {
@@ -171,7 +187,8 @@ impl Desk {
         let mut state = self.locked();
         if !std::mem::take(&mut state.capturing) { return Ok(()); }
         let mut manager = self.hotkeys.lock().unwrap();
-        let desired=shortcuts::bindings(&state.prefs,state.login_only).unwrap_or_default();
+        let desired=configured_keys(&state.prefs,&state.notes_prefs,state.login_only,state.notes_opened_manually)
+            .unwrap_or_else(|_| shortcuts::bindings(&state.prefs,state.login_only).unwrap_or_default());
         let keep=std::mem::take(&mut state.bound);
         let mut errors=Vec::new();
         for (id,(key,action)) in keep {
@@ -200,7 +217,7 @@ impl Desk {
             ensure!(allowed == next.library, "请先解锁启动台");
         }
         next.validate()?;
-        let keys = shortcuts::bindings(&next, s.login_only)?;
+        let keys = configured_keys(&next, &s.notes_prefs, s.login_only, s.notes_opened_manually)?;
         let start_power = next.active("power", s.login_only)
             && (!s.prefs.active("power", s.login_only) || next.plan != s.prefs.plan);
         let start_wheel = next.active("wheel", s.login_only);
@@ -218,15 +235,12 @@ impl Desk {
         } else {
             None
         };
-        let touch_login = sync_login || s.prefs.login() != next.login();
-        let old_login = if touch_login {
-            login_enabled()
-        } else {
-            next.login()
-        };
+        let next_login = next.login() || s.notes_prefs.logon();
+        let touch_login = sync_login || (s.prefs.login() || s.notes_prefs.logon()) != next_login;
+        let old_login = if touch_login { login_enabled() } else { next_login };
         commit(
             old_login,
-            next.login(),
+            next_login,
             |apply| {
                 if apply {
                     rebind(&mut *self.hotkeys.lock().unwrap(), &s.bound, &keys)
@@ -262,6 +276,45 @@ impl Desk {
         s.error = None;
         Ok(())
     }
+    /// A notes-only update cannot reconfigure remote, power, wheel, or the host's settings file.
+    pub fn set_notes_prefs(&self, next: crate::notes::prefs::Prefs, manual: bool) -> Result<()> {
+        let mut s = self.locked();
+        ensure!(s.notes_settings_error.is_none(), "便签偏好文件不可写，请先保留并还原");
+        ensure!(!s.capturing, "请先结束当前快捷键录制");
+        next.validate()?;
+        let opened_manually = s.notes_opened_manually || manual;
+        let binding_changed = (next.enabled, next.login, &next.hotkey)
+            != (s.notes_prefs.enabled, s.notes_prefs.login, &s.notes_prefs.hotkey)
+            || s.login_only && opened_manually != s.notes_opened_manually;
+        if !binding_changed {
+            if next != s.notes_prefs { next.save(&self.root)?; }
+            s.notes_prefs = next;
+            s.notes_opened_manually = opened_manually;
+            return Ok(());
+        }
+        let mut keys = s.bound.clone();
+        keys.retain(|_, (_, action)| action != crate::notes::prefs::ACTION);
+        // Validate against every configured module, including those not started at login.
+        configured_keys(&s.prefs, &next, false, true)?;
+        next.add_binding(&mut keys, s.login_only && !opened_manually)?;
+        let next_login = s.prefs.login() || next.logon();
+        let before_login = s.prefs.login() || s.notes_prefs.logon();
+        let old_login = if next_login != before_login { login_enabled() } else { next_login };
+        let before = s.bound.clone();
+        let write = next != s.notes_prefs;
+        commit(
+            old_login, next_login,
+            |apply| if apply { rebind(&mut *self.hotkeys.lock().unwrap(), &before, &keys) }
+                      else { rebind(&mut *self.hotkeys.lock().unwrap(), &keys, &before) },
+            set_login,
+            || if write { next.save(&self.root) } else { Ok(()) },
+        )?;
+        s.bound = keys;
+        s.notes_opened_manually = opened_manually;
+        s.notes_prefs = next;
+        Ok(())
+    }
+
     pub fn set_tray_left_click(&self, choice: TrayLeftClick, revision: u64) -> Result<()> {
         let mut state = self.locked();
         ensure!(revision == state.revision, "设置已改变，请刷新后重试");

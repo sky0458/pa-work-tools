@@ -3355,6 +3355,7 @@ dependencies = [
  "image",
  "pa-wheel",
  "png 0.17.16",
+ "pulldown-cmark",
  "raw-window-handle",
  "rfd",
  "rolan-core",
@@ -3365,6 +3366,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tracing",
+ "unicode-segmentation",
  "url",
  "uuid",
  "windows 0.62.2",
@@ -3638,6 +3640,17 @@ checksum = "4488a4a36b9a4ba6b9334a32a39971f77c1436ec82c38707bce707699cc3bbcb"
 dependencies = [
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
 ]
 
 [[package]]
@@ -4976,6 +4989,12 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "unicase"
+version = "2.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dbc4bc3a9f746d862c45cb89d705aa10f187bb96c76001afab07a0d35ce60142"
 
 [[package]]
 name = "unicode-bidi"
