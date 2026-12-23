@@ -121,6 +121,7 @@ pub struct Flyout {
     pub hwnd:u64,
     pub serial:u64,
     hub:bool,
+    fixture:bool,
     handle:Handle,
     focus:FocusHandle,
     search:Entity<Field>,
@@ -164,7 +165,7 @@ impl Flyout{
         }).detach();
         let data=state.read(cx).clone();
         let index=Index::build(data.catalog.as_deref());
-        let mut this=Self{hwnd,serial:0,hub:hwnd==0,handle,focus:cx.focus_handle(),search,
+        let mut this=Self{hwnd,serial:0,hub:hwnd==0,fixture:hwnd!=0 && native::fixture_opt_in(),handle,focus:cx.focus_handle(),search,
             field:cx.new(|c|Field::new("例：Shift+F1",String::new(),c)),
             edit:cx.new(|c|Field::new("名称",String::new(),c)),
             pane:if hwnd==0{Pane::Manage}else{Pane::View},filter:Filter::All,groups_at:0,rows_at:0,
@@ -429,11 +430,13 @@ impl Flyout{
                     .child(button("show-note",Self::title(note),c,move|s,w,c|s.open_row(id,w,c))))
             }).collect::<Vec<_>>()
         })).track_scroll(&self.row_scroll).flex_1().min_h_0();
-        let right=div().flex_1().min_w_0().flex().flex_col().gap_1().min_h_0()
-            .child(if count==0{div().child("此分组没有便签")}else{div().flex_1().min_h_0().child(sub)})
-            .child(button("notes-new-in-group","在此组新建",cx,|s,_,_|{
-                s.close_menu(false);s.handle.send(Command::New(s.ws(),s.group()));
-            }));
+        // The virtual list must receive the finite available height from
+        // the column, rather than being measured inside a heightless block.
+        let right=div().flex_1().min_w_0().flex().flex_col().gap_1().min_h_0();
+        let right=if count==0{right.child(div().flex_1().child("此分组没有便签"))}else{right.child(sub)};
+        let right=right.child(button("notes-new-in-group","在此组新建",cx,|s,_,_|{
+            s.close_menu(false);s.handle.send(Command::New(s.ws(),s.group()));
+        }));
         if self.flip{out=out.child(right).child(left);}else{out=out.child(left).child(right);}
         out
     }
@@ -521,6 +524,11 @@ fn folder_label(path:&PathBuf)->String{
 }
 impl Render for Flyout{
     fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        if self.fixture{
+            let page=match self.pane{Pane::File=>1,Pane::View=>2,Pane::Settings=>3,Pane::Manage=>4};
+            let snapshot=page | (u32::from(self.opened_group)<<4) | ((self.matches.len() as u32)<<8);
+            native::publish_fixture(self.hwnd,snapshot);
+        }
         let mut root=div().id(if self.hub{"notes-workbench-hub"}else{"notes-owned-menu"}).tab_group().track_focus(&self.focus)
             .size_full().flex().flex_col().min_h_0().gap_2().p_2().bg(rgb(0xf3f6fc)).text_color(rgb(0x18263a))
             .text_sm().on_key_down(cx.listener(Self::key));

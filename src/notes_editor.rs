@@ -143,6 +143,12 @@ impl NoteView {
         if held && self.doc.composing(){self.doc.cancel_composition();self.reproject(cx);}
         cx.notify();
     }
+    fn accepts_text_input(&self,win:&Window)->bool{
+        // A hidden paper or one restored while the bar has foreground must
+        // never accept a late composition notification from its old focus.
+        self.visible && self.can_edit() && self.focus.is_focused(win) &&
+            (self.doc.composing() || native::foreground(self.raw_hwnd))
+    }
     fn can_edit(&self)->bool{!self.read_only && !self.edits_held}
     pub fn terminal_ready(&self)->bool {
         !self.saving && (self.changed_since.is_none() || self.recoverable)
@@ -258,6 +264,11 @@ impl NoteView {
         let epoch=self.doc.content_epoch;
         let mut exact_changed=false;
         if self.parsed_epoch!=epoch {
+            if let (Some(image),Some(delta))=(self.typed_image.as_mut(),self.doc.last_delta.as_ref()){
+                if delta.old.start>=image.start && delta.old.end<=image.end{
+                    image.end=image.end-delta.old.len()+delta.inserted;
+                }else{self.typed_image=None;}
+            }
             if self.doc.text().len()<=INLINE_PARSE_LIMIT && !self.doc.composing() {
                 self.parsed=Parsed::parse(self.doc.text());self.exact_parse=true;exact_changed=true;
             }else{
@@ -773,10 +784,11 @@ impl EntityInputHandler for NoteView{
         Some(document::utf16_at_bytes(self.doc.text(),marked.start)..document::utf16_at_bytes(self.doc.text(),marked.end))
     }
     fn unmark_text(&mut self,win:&mut Window,cx:&mut Context<Self>){
+        if !self.visible || !self.doc.composing(){return;}
         let changed=self.doc.finish_composition(None); self.sync(changed,win,cx);
     }
     fn replace_text_in_range(&mut self,range:Option<Range<usize>>,text:&str,win:&mut Window,cx:&mut Context<Self>){
-        if !self.can_edit(){return;}
+        if !self.accepts_text_input(win){return;}
         self.editing=true;
         let source=range.map(|r|document::bytes_at_utf16(self.doc.text(),r.start)..
             document::bytes_at_utf16(self.doc.text(),r.end)).unwrap_or_else(||self.doc.selection.clone());
@@ -785,7 +797,7 @@ impl EntityInputHandler for NoteView{
     }
     fn replace_and_mark_text_in_range(&mut self,range:Option<Range<usize>>,text:&str,
         selected:Option<Range<usize>>,win:&mut Window,cx:&mut Context<Self>){
-        if !self.can_edit(){return;}
+        if !self.accepts_text_input(win){return;}
         self.editing=true;
         let source=range.map(|r|document::bytes_at_utf16(self.doc.text(),r.start)..
             document::bytes_at_utf16(self.doc.text(),r.end)).unwrap_or_else(||self.doc.selection.clone());

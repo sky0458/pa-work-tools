@@ -1157,6 +1157,18 @@ function Find-AccessibleControl([IntPtr]$Hwnd,[string]$Name,[bool]$Prefix=$false
         }
     }catch{}
 }
+function Get-NotesMenuEvidence([uint32]$Id,[IntPtr]$Popup) {
+    $labels=@()
+    try{
+        $root=[Windows.Automation.AutomationElement]::FromHandle($Popup)
+        foreach($el in $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)){
+            $name=$el.Current.Name
+            if($name){$labels+=$name}
+        }
+    }catch{}
+    $bits=Notes-State $Id $Popup
+    Note "NOTES MENU: owned-visible=$([PaColdPointer]::IsWindowVisible($Popup)) foreground=$([PaColdPointer]::GetForegroundWindow() -eq $Popup) painted-pane=$($bits -band 15) expanded=$([bool]($bits -band 16)) semantic-rows=$($bits -shr 8) frame=$([PaColdPointer]::Frame($Popup)) accessible-fixture=$($labels -join '|')"
+}
 function Click-AccessibleControl([uint32]$Id,[IntPtr]$Hwnd,[string]$Name,[bool]$Prefix=$false) {
     Confirm-Condition {
         $control=Find-AccessibleControl $Hwnd $Name $Prefix
@@ -1315,13 +1327,28 @@ build(96,64,[211,67,131],sys.argv[2])
             Note ('NOTES COMPOSITED: cold sampled {0:N1} ms; warm P50/P95 {1:N1}/{2:N1} ms; no physical or first-edit claim' -f $coldPixels,$values[14],$values[28])
         }else{Note "NOTES COMPOSITED: $($pixels.Count)/30 samples; no percentile claim"}
 
+        $reference=(@($all | ForEach-Object {$_.ToInt64()} | Sort-Object) -join ',')
+        $handlesStart=$app.HandleCount
+        for($extra=30;$extra -lt 100;$extra++){
+            Notes-Hotkey
+            Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 0 -and ![PaColdPointer]::IsWindowVisible($bar) } '100-round hide retained a paper'
+            Notes-Hotkey
+            Confirm-Condition {
+                ((@([PaColdPointer]::Notes($id) | ForEach-Object {$_.ToInt64()} | Sort-Object)) -join ',') -eq $reference -and
+                    [PaColdPointer]::IsWindowVisible($bar) -and [PaColdPointer]::Pinned($id,$fixedH)
+            } '100-round show changed an HWND or its restored pin'
+        }
+        $app.Refresh()
+        Note "NOTES STABILITY: 100 all-hide/show cycles preserved the same three paper HWNDs, fixed topmost, and the same bar; process handles after round 30/100 = $handlesStart/$($app.HandleCount)"
         foreach($place in @('left','center','right')){ [PaColdPointer]::DragBar($id,$bar,$place) }
         $frame=[PaColdPointer]::Frame($bar).ToString()
         Click-AccessibleControl $id $bar '查看便签'
         $popup=Wait-Owned $app $popupTitle $false $true
         if ([PaColdPointer]::Frame($bar).ToString() -cne $frame){throw 'View expanded or moved the bar instead of an independent popup'}
         Click-AccessibleControl $id $popup 'Fixture Group' $true
-        Confirm-Condition { $null -ne (Find-AccessibleControl $popup 'Synthetic ordinary' $true) } 'Second menu level did not show the selected group'
+        try{
+            Confirm-Condition { $null -ne (Find-AccessibleControl $popup 'Synthetic ordinary' $true) } 'Second menu level did not show the selected group'
+        }catch{Get-NotesMenuEvidence $id $popup;throw}
         if ($null -ne (Find-AccessibleControl $popup 'Synthetic second ordinary' $true)){throw 'Other groups leaked into the submenu'}
         Click-AccessibleControl $id $popup 'Synthetic ordinary' $true
         Confirm-Condition { ![PaColdPointer]::IsWindowVisible($popup) -and [PaColdPointer]::GetForegroundWindow() -eq $ordinary } 'Clicking a note submenu row did not focus the same note'
@@ -1355,11 +1382,17 @@ build(96,64,[211,67,131],sys.argv[2])
         Confirm-Condition { [IO.File]::ReadAllText($md) -ceq $before } 'Undo did not restore the original image reference'
         if ((Get-FileHash -LiteralPath $pic -Algorithm SHA256).Hash -cne $hash){throw 'Image editing modified the original asset'}
 
+        Notes-Hotkey
+        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 0 } 'Could not begin separate hot edit probe in fully hidden state'
+        $editClock=[Diagnostics.Stopwatch]::StartNew()
+        Notes-Hotkey
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($fixedH) } 'Original fixed paper did not return for editing'
         [PaColdPointer]::NotesClick($id,$fixedH,24,59)
         [PaColdPointer]::Key(0xa2,$true);[PaColdPointer]::Key(0x23,$true);[PaColdPointer]::Key(0x23,$false);[PaColdPointer]::Key(0xa2,$false)
         [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
         [PaColdPointer]::TypeNotesWitness($id,$fixedH)
         Confirm-Condition { ((Notes-State $id $fixedH) -band 0x700) -eq 0x700 } 'Completing Markdown hid syntax while the caret was in the edited source node'
+        Note ('NOTES EDIT PROBE: first verified typed Markdown paint after a warm reveal {0:N1} ms, includes synthetic mouse/key workflow and observer; not physical first-frame latency' -f $editClock.Elapsed.TotalMilliseconds)
         Confirm-Condition { [IO.File]::ReadAllText($md).EndsWith("last`n**BoldProbe**") } 'Typed Markdown was not persisted verbatim'
         [PaColdPointer]::NotesClick($id,$fixedH,28,56)
         Confirm-Condition { ((Notes-State $id $fixedH) -band 0x700) -eq 0x500 } 'Leaving the active node did not render its formatting'

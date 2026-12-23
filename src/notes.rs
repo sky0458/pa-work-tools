@@ -689,6 +689,7 @@ impl Controller{
             Command::MenuLayout(serial)=>self.layout_menu(serial,&rolan_platform_windows::monitors::enumerate(),cx),
             Command::DismissMenu(serial,focus)=>self.dismiss_menu(serial,focus,cx),
             Command::ManageInWorkbench=>{
+                if !self.eager(){return Ok(());}
                 self.dismiss_menu(0,false,cx);
                 if let Some(home)=self.data.host.get(){let _=home.update(cx,|root,w,c|root.command("notes",w,c));}
             }
