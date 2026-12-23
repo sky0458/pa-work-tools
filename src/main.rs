@@ -13,6 +13,7 @@ mod launcher;
 mod power;
 mod popup;
 mod qualify_rolan;
+mod qualify_wake;
 mod qualify_tray;
 mod remote;
 mod rolan_badge;
@@ -317,7 +318,7 @@ fn main()->anyhow::Result<()>{
                 report.push_str("\nRolan R: real Win32 clicks open only the focused, searchable quick-launch HWND; hidden and visible Workbench page/placement/activation untouched");
                 report.push_str("\nRolan context menu: actual right-click and release, isolated remove confirmation/cancel, stale confirmation rejected, Browse/Search, source sentinels and reopened data");
                 report.push_str("\nRolan feedback: actual drop and removal toasts clear on idle; close/reopen drops transient feedback");
-                report.push_str("\nRolan Alt reorder: synthetic GPUI drop persisted; native Alt release and cancellation, focus loss and reopen checked");
+                report.push_str("\nRolan Alt reorder: GPUI fixture with owner-thread capture and release scope persisted a drop; native Alt release, cancellation, focus loss and reopen checked");
                 report.push_str("\nRolan pin: actual toolbar click; native topmost, real focus transfer, explicit close, and automatic edge/blur after unpin");
                 report.push_str("\nRolan Ctrl hold/release; same native badge drag/right menu; FileDrop after keyboard in empty+populated, duplicate skipped, durable config, no launch");
                 report.push_str("\nGPUI desktop lifecycle completed; no 17763, visual or true input latency claim\n");
@@ -329,18 +330,150 @@ fn main()->anyhow::Result<()>{
             let mut badge_failed=false;
             let mut edge_deadline=None;
             let mut ctrl_deadline=None;
+            let home_id=gpui::AnyWindowHandle::from(main).window_id();
+            let panel_id=gpui::AnyWindowHandle::from(panel).window_id();
+            cx.update(|app|{
+                let on_quit=wake.clone();
+                app.on_app_quit(move |_|{on_quit.close();std::future::ready(())}).detach();
+                let on_close=wake.clone();
+                app.on_window_closed(move |_,id|{
+                    if id==home_id || id==panel_id {on_close.close();}
+                }).detach();
+            });
+            qualify_wake::install(main,panel,cx,hwnd,desk.clone());
             rolan_platform_windows::wake();
-            while wake.recv().await.is_ok(){
-                let Ok(commands)=panel.update(cx,|p,_,_|p.services.tray.poll_commands()) else{break};
-                let floating_events=floating::collect();
-                // Quit wins the entire wake (including a pending restore, a
-                // failed icon re-registration, a hotkey or a late ball click).
-                let terminal=exit_request(&commands,&floating_events);
-                let Ok(quitting)=main.update(cx,|h,w,cx|{
-                    if let Some(request)=terminal {h.tray(request,w,cx);}
-                    h.quit
-                }) else{break};
-                if quitting{
+            'dispatch: while wake.recv().await.is_ok(){
+                // One GPUI borrow covers both windows. Neither the tray,
+                // floating events nor hotkey queues are drained until both
+                // windows are accessible. An error in AsyncApp's try_borrow_mut
+                // during a Win32 modal loop does not close either window.
+                let mut retry=WakeBackoff::default();
+                let outcome=loop{
+                    if wake.is_closed(){break 'dispatch;}
+                    let update=main.update(cx,|h,w,cx|->anyhow::Result<_>{
+                        let already_quitting=h.quit;
+                        let (commands,floating_events,terminal,panel_updates)=panel.update(cx,|p,w,cx|{
+                            let commands=p.services.tray.poll_commands();
+                            let floating_events=floating::collect();
+                            let terminal=exit_request(&commands,&floating_events);
+                            // Quit wins over all pending restore, launch and
+                            // ball clicks, even when this wake was deferred.
+                            if already_quitting || terminal.is_some(){
+                                return (commands,floating_events,terminal,None);
+                            }
+                            let projection=|p:&RolanApp|(p.store.revision(),p.restricted(),p.grid_icon_revision());
+                            let before=projection(p);
+                            let mut dirty=p.finish_work();
+                            dirty|=p.settle_interrupted_layout();
+                            let now=std::time::Instant::now();
+                            if p.waiting_for_ctrl_release() && ctrl_deadline.is_none_or(|at|now>=at){
+                                ctrl_deadline=None;
+                                let active=p.activation_now(w);
+                                dirty|=p.tick_ctrl_release(active,now);
+                                if p.waiting_for_ctrl_release(){
+                                    let delay=std::time::Duration::from_millis(24);
+                                    ctrl_deadline=Some(now+delay);
+                                    let timer=cx.background_executor().timer(delay);
+                                    cx.background_executor().spawn(async move{timer.await;rolan_platform_windows::wake();}).detach();
+                                }
+                            }
+                            if p.jobs.enabled && p.store.settings().summon.edge_dock.enabled {
+                                if !p.dock.is_docked(){
+                                    if let Some(edge)=p.store.settings().summon.edge_dock.docked_edge{p.dock_current_panel(edge);}
+                                }
+                                if p.needs_edge_tick(){
+                                    let now=std::time::Instant::now();
+                                    if edge_deadline.is_none_or(|deadline|now>=deadline){
+                                        dirty|=p.tick_edge_dock(now);
+                                        let delay=std::time::Duration::from_millis(32);
+                                        edge_deadline=Some(now+delay);
+                                        let timer=cx.background_executor().timer(delay);
+                                        cx.background_executor().spawn(async move{timer.await;rolan_platform_windows::wake();}).detach();
+                                    }
+                                }else{edge_deadline=None;}
+                            }
+                            for event in p.services.hotkeys.poll_events(){
+                                match event.binding {
+                                    HotkeyBinding::Summon=>{
+                                        p.toggle_from_hotkey(w,cx);
+                                        continue;
+                                    }
+                                    HotkeyBinding::Search=>{
+                                        p.summon_from_hotkey(w,cx);
+                                        continue;
+                                    }
+                                    HotkeyBinding::Item(id)=>{
+                                        if p.restricted(){p.show_panel(None);}
+                                        else if p.jobs.pending.is_none(){p.activate_item(&id);if p.jobs.pending.is_some(){p.show_panel(None);}}
+                                    }
+                                }
+                                if p.session.is_visible(){p.focus_panel(w,cx);}
+                                dirty=true;
+                            }
+                            if dirty{p.save_if_changed(false);if p.session.is_visible(){cx.notify();}}
+                            let updates=(std::mem::take(&mut p.jobs.choose_summon),
+                                !p.session.is_visible() && projection(p)!=before);
+                            (commands,floating_events,terminal,Some(updates))
+                        })?;
+                        if let Some(request)=terminal{h.tray(request,w,cx);}
+                        let Some((choose_summon,parked_grid_changed))=panel_updates else{return Ok(None);};
+                        let actions=desk.events();
+                        if choose_summon{h.command("choose-summon",w,cx);}
+                        // Busy shell icons still complete while the panel is
+                        // parked; redraw the visible grid, not that hidden HWND.
+                        if parked_grid_changed && h.shown && h.check_page()=="launcher"{cx.notify();}
+                        for command in commands{
+                            match command{
+                                TrayCommand::Notes=>{notes.send(notes::Command::Show);continue;}
+                                TrayCommand::HideNotes=>{notes.send(notes::Command::HideAll);continue;}
+                                TrayCommand::Refresh=>notes.send(notes::Command::Topology),
+                                _=>{}
+                            }
+                            if command==TrayCommand::Host{if let Some(d)=deck.as_mut(){floating::Deck::collapse(d);}}
+                            h.tray(command,w,cx);
+                        }
+                        for action in actions {
+                            if action==notes::prefs::ACTION{notes.send(notes::Command::Toggle);continue;}
+                            if action=="host"{if let Some(d)=deck.as_mut(){d.collapse();}}
+                            if action=="launcher"{startup_trace::mark("rolan-registered-hotkey-dispatch");}
+                            h.global_hotkey(&action,w,cx);
+                        }
+                        if let Some(d)=deck.as_mut(){
+                            use floating::Action;
+                            for a in floating_events{
+                                match d.react(a){
+                                    Some(Action::Pick(key))=>h.command(&key,w,cx),
+                                    Some(Action::Open(target))=>h.controller_click(target,w,cx),
+                                    Some(Action::Home)=>h.show(w,cx),Some(Action::Host)=>h.command("host",w,cx),
+                                    Some(Action::Close)=>h.command("controller",w,cx),Some(Action::Quit)=>h.tray(TrayCommand::Quit,w,cx),
+                                    Some(Action::Position(p))=>h.moved(p,cx),
+                                    _=>{}
+                                }
+                            }
+                        }
+                        let refresh=std::mem::take(&mut h.display_changed);
+                        if h.pending_refresh || workbench_caption::style_changed(){h.reconfigure(w,cx);}
+                        if HOME_REFRESH.swap(false,Ordering::Relaxed){h.refresh_status(cx);}
+                        Ok(Some((h.active("remote")&&h.prefs.floating,h.prefs.controller.clone(),refresh)))
+                    });
+                    match update.and_then(|work|work){
+                        Ok(outcome)=>{
+                            if retry.delayed(){startup_trace::mark("desktop-wake-recovered");}
+                            break outcome;
+                        }
+                        Err(error)=>{
+                            if !retry.delayed(){
+                                startup_trace::mark(if error.is::<std::cell::BorrowMutError>(){
+                                    "desktop-wake-deferred-borrow"
+                                }else{"desktop-wake-deferred-window"});
+                            }
+                            // Back off only while this undelivered wake is
+                            // pending. No timer, retry or key polling at idle.
+                            cx.background_executor().timer(retry.next()).await;
+                        }
+                    }
+                };
+                let Some((enabled,config,refresh))=outcome else{
                     if notes.flush(cx).await && close_if_durable(main,panel,cx).await{cx.update(|cx|cx.quit());break;}
                     notes.send(notes::Command::Resume);
                     let _=main.update(cx,|h,_,cx|{
@@ -351,100 +484,7 @@ fn main()->anyhow::Result<()>{
                         h.feedback("暂不能安全退出。请结束正在进行的操作，或在启动台与便签检查保存状态后再试。",cx);
                     });
                     continue;
-                }
-                let Ok((choose_summon,parked_grid_changed))=panel.update(cx,|p,w,cx|{
-                    let projection=|p:&RolanApp|(p.store.revision(),p.restricted(),p.grid_icon_revision());
-                    let before=projection(p);
-                    let mut dirty=p.finish_work();
-                    dirty|=p.settle_interrupted_layout();
-                    let now=std::time::Instant::now();
-                    if p.waiting_for_ctrl_release() && ctrl_deadline.is_none_or(|at|now>=at){
-                        ctrl_deadline=None;
-                        let active=p.activation_now(w);
-                        dirty|=p.tick_ctrl_release(active,now);
-                        if p.waiting_for_ctrl_release(){
-                            let delay=std::time::Duration::from_millis(24);
-                            ctrl_deadline=Some(now+delay);
-                            let timer=cx.background_executor().timer(delay);
-                            cx.background_executor().spawn(async move{timer.await;rolan_platform_windows::wake();}).detach();
-                        }
-                    }
-                    if p.jobs.enabled && p.store.settings().summon.edge_dock.enabled {
-                        if !p.dock.is_docked(){
-                            if let Some(edge)=p.store.settings().summon.edge_dock.docked_edge{p.dock_current_panel(edge);}
-                        }
-                        if p.needs_edge_tick(){
-                            let now=std::time::Instant::now();
-                            if edge_deadline.is_none_or(|deadline|now>=deadline){
-                                dirty|=p.tick_edge_dock(now);
-                                let delay=std::time::Duration::from_millis(32);
-                                edge_deadline=Some(now+delay);
-                                let timer=cx.background_executor().timer(delay);
-                                cx.background_executor().spawn(async move{timer.await;rolan_platform_windows::wake();}).detach();
-                            }
-                        }else{edge_deadline=None;}
-                    }
-                    for event in p.services.hotkeys.poll_events(){
-                        match event.binding {
-                            HotkeyBinding::Summon=>{
-                                p.toggle_from_hotkey(w,cx);
-                                continue;
-                            }
-                            HotkeyBinding::Search=>{
-                                p.summon_from_hotkey(w,cx);
-                                continue;
-                            }
-                            HotkeyBinding::Item(id)=>{
-                                if p.restricted(){p.show_panel(None);}
-                                else if p.jobs.pending.is_none(){p.activate_item(&id);if p.jobs.pending.is_some(){p.show_panel(None);}}
-                            }
-                        }
-                        if p.session.is_visible(){p.focus_panel(w,cx);}
-                        dirty=true;
-                    }
-                    if dirty{p.save_if_changed(false);if p.session.is_visible(){cx.notify();}}
-                    (std::mem::take(&mut p.jobs.choose_summon),
-                        !p.session.is_visible() && projection(p)!=before)
-                })else{break};
-                let actions=desk.events();
-                let Ok((enabled,config,refresh))=main.update(cx,|h,w,cx|{
-                    if choose_summon{h.command("choose-summon",w,cx);}
-                    // Busy shell icons still complete while the panel is
-                    // parked; redraw the visible grid, not that hidden HWND.
-                    if parked_grid_changed && h.shown && h.check_page()=="launcher"{cx.notify();}
-                    for command in commands{
-                        match command{
-                            TrayCommand::Notes=>{notes.send(notes::Command::Show);continue;}
-                            TrayCommand::HideNotes=>{notes.send(notes::Command::HideAll);continue;}
-                            TrayCommand::Refresh=>notes.send(notes::Command::Topology),
-                            _=>{}
-                        }
-                        if command==TrayCommand::Host{if let Some(d)=deck.as_mut(){floating::Deck::collapse(d);}}
-                        h.tray(command,w,cx);
-                    }
-                    for action in actions {
-                        if action==notes::prefs::ACTION{notes.send(notes::Command::Toggle);continue;}
-                        if action=="host"{if let Some(d)=deck.as_mut(){d.collapse();}}
-                        h.global_hotkey(&action,w,cx);
-                    }
-                    if let Some(d)=deck.as_mut(){
-                        use floating::Action;
-                        for a in floating_events{
-                            match d.react(a){
-                                Some(Action::Pick(key))=>h.command(&key,w,cx),
-                                Some(Action::Open(target))=>h.controller_click(target,w,cx),
-                                Some(Action::Home)=>h.show(w,cx),Some(Action::Host)=>h.command("host",w,cx),
-                                Some(Action::Close)=>h.command("controller",w,cx),Some(Action::Quit)=>h.tray(TrayCommand::Quit,w,cx),
-                                Some(Action::Position(p))=>h.moved(p,cx),
-                                _=>{}
-                            }
-                        }
-                    }
-                    let refresh=std::mem::take(&mut h.display_changed);
-                    if h.pending_refresh || workbench_caption::style_changed(){h.reconfigure(w,cx);}
-                    if HOME_REFRESH.swap(false,Ordering::Relaxed){h.refresh_status(cx);}
-                    (h.active("remote")&&h.prefs.floating,h.prefs.controller.clone(),refresh)
-                })else{break};
+                };
                 if refresh{
                     let _=panel.update(cx,|p,_,cx|{
                         p.refresh_monitors();if !p.dock.is_docked(){p.restore_position(false);}
@@ -547,6 +587,17 @@ async fn check_field_input(main:gpui::WindowHandle<home::Home>,cx:&mut gpui::Asy
     Ok(())
 }
 
+#[derive(Default)]
+struct WakeBackoff(u32);
+impl WakeBackoff {
+    fn delayed(&self)->bool{self.0!=0}
+    fn next(&mut self)->std::time::Duration{
+        let delay=std::time::Duration::from_millis(8 << self.0.min(4));
+        self.0=self.0.saturating_add(1);
+        delay
+    }
+}
+
 fn exit_request(commands:&[TrayCommand],events:&[floating::Action])->Option<TrayCommand> {
     if commands.contains(&TrayCommand::Quit) || events.contains(&floating::Action::Quit) {
         Some(TrayCommand::Quit)
@@ -596,6 +647,16 @@ async fn close_if_durable(main:gpui::WindowHandle<home::Home>,panel:home::Panel,
 #[cfg(test)]
 mod exit_tests {
     use super::*;
+    #[test]
+    fn pending_wake_backoff_is_bounded_and_resets_after_a_delivery(){
+        let mut retry=WakeBackoff::default();
+        assert!(!retry.delayed());
+        let samples=(0..8).map(|_|retry.next().as_millis()).collect::<Vec<_>>();
+        assert_eq!(samples,[8,16,32,64,128,128,128,128]);
+        assert!(retry.delayed());
+        assert_eq!(WakeBackoff::default().next().as_millis(),8);
+    }
+
     #[test]
     fn quit_dominates_stale_restore_clicks_restart_and_controller() {
         use TrayCommand::*;

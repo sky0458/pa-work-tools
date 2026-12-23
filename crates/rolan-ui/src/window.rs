@@ -117,29 +117,173 @@ pub fn clear_caption(hwnd: u64) {
     });
 }
 
-// One launcher per UI thread. WM_CAPTURECHANGED may be delivered *inside*
-// GPUI's normal button-up. Queue a cancellation on the current gesture only;
-// a synchronous successful commit or a new press invalidates this signal.
+// Win32 capture and GPUI dispatch are synchronous on the owner thread.
+// A tile down owns one epoch; neither a Move nor a late Up can create one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReorderPress {
+    hwnd: u64,
+    epoch: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ReorderInput {
+    watch: Option<u64>,
+    next_epoch: u64,
+    press: Option<ReorderPress>,
+    dropping: Option<ReorderPress>,
+    capture_is_ours: bool,
+    interrupted: bool,
+}
+
+impl ReorderInput {
+    fn begin(&mut self, hwnd: u64) -> Option<ReorderPress> {
+        if self.watch != Some(hwnd) || self.interrupted || self.press.is_some() {
+            return None;
+        }
+        self.next_epoch = self.next_epoch.wrapping_add(1);
+        let press = ReorderPress { hwnd, epoch: self.next_epoch };
+        self.press = Some(press);
+        self.capture_is_ours = true;
+        Some(press)
+    }
+
+    fn valid(&self, press: ReorderPress) -> bool {
+        self.watch == Some(press.hwnd) && self.press == Some(press) && !self.interrupted
+    }
+
+    fn interrupt(&mut self, hwnd: u64) -> bool {
+        if self.watch != Some(hwnd) || self.interrupted {
+            return false;
+        }
+        self.interrupted = true;
+        true
+    }
+
+    fn new_left_down(&mut self, hwnd: u64) -> bool {
+        if !self.press.is_some_and(|press| press.hwnd == hwnd) { return false; }
+        // If an unexpected subsequent Down arrives, GPUI will SetCapture
+        // again for it. Do not release that new capture while retiring the old one.
+        self.capture_is_ours = false;
+        self.interrupt(hwnd)
+    }
+
+    fn start_drop(&mut self, hwnd: u64, owns_capture: bool) -> Option<ReorderPress> {
+        let press = self.press.filter(|p| p.hwnd == hwnd && self.valid(*p))?;
+        if !owns_capture || !self.capture_is_ours || self.dropping.is_some() { return None; }
+        self.dropping = Some(press);
+        Some(press)
+    }
+
+    fn capture_changed(&mut self, hwnd: u64, new_owner: u64) -> bool {
+        if self.watch != Some(hwnd) || self.press.is_none() {
+            return false;
+        }
+        self.capture_is_ours = false;
+        // Current GPUI releases capture *before* forwarding the client Up.
+        // Only the null-target notification inside that exact owner's Up
+        // scope is expected. Transfer to any HWND is always interruption.
+        if new_owner == 0 && self.dropping == self.press && !self.interrupted {
+            return false;
+        }
+        self.interrupt(hwnd)
+    }
+
+    fn finish_drop(&mut self, press: ReorderPress) -> bool {
+        if self.dropping != Some(press) { return false; }
+        self.dropping = None;
+        // A mouse-up outside the rendered grid (or consumed by a different
+        // view) never reaches the commit path. Retire it on the UI wake.
+        self.press == Some(press) && self.interrupt(press.hwnd)
+    }
+
+    fn retire(&mut self, hwnd: u64, press: Option<ReorderPress>) -> bool {
+        if self.watch != Some(hwnd) { return false; }
+        let release = press.is_some() && self.press == press && self.capture_is_ours;
+        *self = Self { next_epoch: self.next_epoch, ..Self::default() };
+        release
+    }
+}
+
 thread_local! {
-    static REORDER: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+    static REORDER: std::cell::Cell<ReorderInput> = const {
+        std::cell::Cell::new(ReorderInput {
+            watch: None, next_epoch: 0, press: None, dropping: None,
+            capture_is_ours: false, interrupted: false,
+        })
+    };
 }
 
-pub(crate) fn watch_reorder(hwnd: Option<u64>) {
-    REORDER.set(hwnd.map(|raw| (raw, false)));
+fn edit_reorder<R>(edit: impl FnOnce(&mut ReorderInput) -> R) -> R {
+    REORDER.with(|slot| {
+        let mut state = slot.get();
+        let result = edit(&mut state);
+        slot.set(state);
+        result
+    })
 }
 
-#[doc(hidden)]
-pub fn interrupt_reorder(raw: u64) {
-    let _ = REORDER.try_with(|state| {
-        if state.get() == Some((raw, false)) {
-            state.set(Some((raw, true)));
-            rolan_platform_windows::wake();
+pub(crate) fn watch_reorder(hwnd: u64) {
+    edit_reorder(|state| {
+        if state.watch != Some(hwnd) {
+            *state = ReorderInput { watch: Some(hwnd), next_epoch: state.next_epoch, ..Default::default() };
         }
     });
 }
 
+pub(crate) fn begin_reorder_press(hwnd: u64) -> Option<ReorderPress> {
+    if !rolan_platform_windows::window_control::launcher_owns_capture(hwnd) { return None; }
+    edit_reorder(|state| state.begin(hwnd))
+}
+
+pub(crate) fn reorder_press_live(press: ReorderPress) -> bool {
+    REORDER.get().valid(press)
+}
+
+pub(crate) fn may_drop(press: ReorderPress) -> bool {
+    let state = REORDER.get();
+    state.valid(press) && state.dropping == Some(press)
+}
+
+pub(crate) fn retire_reorder(hwnd: u64, press: Option<ReorderPress>) -> bool {
+    edit_reorder(|state| state.retire(hwnd, press))
+}
+
+#[doc(hidden)]
+pub fn interrupt_reorder(raw: u64) -> bool {
+    let changed = REORDER.try_with(|_| edit_reorder(|state| state.interrupt(raw))).unwrap_or(false);
+    if changed { rolan_platform_windows::wake(); }
+    changed
+}
+
+#[doc(hidden)]
+pub fn launcher_left_down(raw: u64) {
+    if edit_reorder(|state| state.new_left_down(raw)) { rolan_platform_windows::wake(); }
+}
+
+#[doc(hidden)]
+pub fn reorder_capture_changed(raw: u64, new_owner: u64) -> bool {
+    let changed = REORDER.try_with(|_| edit_reorder(|state| state.capture_changed(raw, new_owner))).unwrap_or(false);
+    if changed { rolan_platform_windows::wake(); }
+    changed
+}
+
+#[doc(hidden)]
+pub fn dispatch_launcher_left_up<T>(raw: u64, route: impl FnOnce() -> T) -> T {
+    let owns_capture = rolan_platform_windows::window_control::launcher_owns_capture(raw);
+    let dropping = edit_reorder(|state| state.start_drop(raw, owns_capture));
+    if !owns_capture && REORDER.get().press.is_some_and(|press| press.hwnd == raw) {
+        reorder_capture_changed(raw, 0);
+    }
+    let result = route();
+    if dropping.is_some_and(|press| edit_reorder(|state| state.finish_drop(press))) {
+        rolan_platform_windows::wake();
+    }
+    result
+}
+
 pub(crate) fn interrupted(hwnd: Option<u64>) -> bool {
-    hwnd.is_some_and(|raw| REORDER.get() == Some((raw, true)))
+    let state = REORDER.get();
+    hwnd.is_some() && state.watch == hwnd && state.interrupted
 }
 
 /// 由持久化几何推导窗口 bounds。
@@ -288,17 +432,58 @@ mod tests {
         }
     }
 
+    fn watch(hwnd: u64) -> ReorderInput {
+        ReorderInput { watch: Some(hwnd), ..Default::default() }
+    }
+
     #[test]
-    fn interruption_is_owned_and_cannot_cancel_a_new_gesture() {
-        watch_reorder(Some(11));
-        interrupt_reorder(12);
-        assert!(!interrupted(Some(11)));
-        interrupt_reorder(11);
-        assert!(interrupted(Some(11)));
-        watch_reorder(None);
-        watch_reorder(Some(11));
-        assert!(!interrupted(Some(11)));
-        watch_reorder(None);
+    fn alt_up_and_capture_loss_permanently_fence_the_current_press() {
+        for signal in [ReorderInput::interrupt as fn(&mut ReorderInput, u64) -> bool, |s, h| s.capture_changed(h, 0)] {
+            let mut state = watch(11);
+            let old = state.begin(11).unwrap();
+            assert!(!signal(&mut state, 12));
+            assert!(state.valid(old));
+            assert!(signal(&mut state, 11));
+            assert!(!state.valid(old));
+            assert!(state.start_drop(11, true).is_none());
+            assert!(state.begin(11).is_none());
+            state.retire(11, Some(old));
+            state.watch = Some(11);
+            let fresh = state.begin(11).unwrap();
+            assert_ne!(old, fresh);
+            assert!(state.valid(fresh));
+            assert!(!state.finish_drop(old));
+        }
+    }
+
+    #[test]
+    fn normal_up_releases_first_without_cancel_but_foreign_transfer_is_not_normal() {
+        let mut state = watch(11);
+        let press = state.begin(11).unwrap();
+        assert!(state.start_drop(11, false).is_none());
+        assert_eq!(state.start_drop(11, true), Some(press));
+        assert!(!state.capture_changed(11, 0));
+        assert!(state.valid(press));
+        assert_eq!(state.dropping, Some(press));
+        assert!(!state.retire(11, Some(press)), "normal Up already released capture");
+        assert!(!state.finish_drop(press), "completed Up cannot cancel a later state");
+
+        state.watch = Some(11);
+        let press = state.begin(11).unwrap();
+        assert_eq!(state.start_drop(11, true), Some(press));
+        assert!(state.capture_changed(11, 12));
+        assert!(!state.valid(press));
+        assert!(!state.retire(11, Some(press)), "must not release replacement capture");
+    }
+
+    #[test]
+    fn unhandled_mouse_up_cannot_leave_a_reorder_frozen() {
+        let mut state = watch(11);
+        let press = state.begin(11).unwrap();
+        assert_eq!(state.start_drop(11, true), Some(press));
+        assert!(!state.capture_changed(11, 0));
+        assert!(state.finish_drop(press));
+        assert!(!state.valid(press));
     }
 
     #[test]

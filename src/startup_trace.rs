@@ -454,6 +454,10 @@ pub fn export_text() -> String {
     TRACE.with_borrow(|slot| slot.as_ref().map(Trace::report).unwrap_or_default())
 }
 
+pub fn ci_enabled() -> bool {
+    TRACE.with_borrow(|slot| slot.as_ref().is_some_and(|trace| trace.ci_target.is_some()))
+}
+
 pub fn ci_write_report() -> bool {
     let data = TRACE.with_borrow(|slot| {
         let trace = slot.as_ref()?;

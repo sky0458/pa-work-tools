@@ -6,7 +6,7 @@ use windows_sys::Win32::{
     Graphics::Gdi::ScreenToClient,
     System::Threading::GetCurrentThreadId,
     UI::{Controls::WM_MOUSELEAVE,HiDpi::GetDpiForWindow,
-         Input::KeyboardAndMouse::{TrackMouseEvent, TRACKMOUSEEVENT, TME_CANCEL, TME_LEAVE}, Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
+         Input::KeyboardAndMouse::{TrackMouseEvent, TRACKMOUSEEVENT, TME_CANCEL, TME_LEAVE, VK_MENU, VK_LMENU, VK_RMENU}, Shell::{DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass},
          WindowsAndMessaging::*},
 };
 
@@ -49,7 +49,10 @@ unsafe extern "system" fn popup_proc(hwnd:HWND,msg:u32,w:usize,l:isize,id:usize,
     // heap/ref data is stored in the subclass, so WM_NCDESTROY cannot race it.
     unsafe{
         if msg==WM_NCDESTROY{
-            if role==Role::Launcher as usize{rolan_ui::window::clear_caption(hwnd as u64);}
+            if role==Role::Launcher as usize{
+                rolan_ui::window::clear_caption(hwnd as u64);
+                rolan_ui::window::interrupt_reorder(hwnd as u64);
+            }
             RemoveWindowSubclass(hwnd,Some(popup_proc),id);
         }else if role==Role::Launcher as usize{
             match msg {
@@ -59,11 +62,35 @@ unsafe extern "system" fn popup_proc(hwnd:HWND,msg:u32,w:usize,l:isize,id:usize,
                     rolan_ui::window::interrupt_reorder(hwnd as u64);
                     return 0;
                 }
-                WM_SYSKEYUP | WM_KEYUP if w == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MENU as usize => {
-                    rolan_ui::window::interrupt_reorder(hwnd as u64);
+                WM_SYSKEYUP | WM_KEYUP if matches!(w as u16, VK_MENU | VK_LMENU | VK_RMENU) => {
+                    if rolan_ui::window::interrupt_reorder(hwnd as u64) {
+                        crate::startup_trace::mark("rolan-cancel-alt-up");
+                    }
                 }
-                WM_CANCELMODE | WM_CAPTURECHANGED | WM_KILLFOCUS => {
-                    rolan_ui::window::interrupt_reorder(hwnd as u64);
+                WM_CAPTURECHANGED => {
+                    if rolan_ui::window::reorder_capture_changed(hwnd as u64, l as u64) {
+                        crate::startup_trace::mark("rolan-cancel-capture-changed");
+                    }
+                }
+                WM_CANCELMODE | WM_KILLFOCUS | WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
+                    if rolan_ui::window::interrupt_reorder(hwnd as u64) {
+                        crate::startup_trace::mark("rolan-cancel-window-interruption");
+                    }
+                }
+                crate::qualify_wake::RELEASE_CAPTURE if w == 0 && l == 0 && crate::startup_trace::ci_enabled() => {
+                    if rolan_platform_windows::window_control::launcher_owns_capture(hwnd as u64) {
+                        rolan_platform_windows::window_control::release_launcher_capture(hwnd as u64);
+                        return 1;
+                    }
+                }
+                WM_SHOWWINDOW => {
+                    if w == 0 { rolan_ui::window::interrupt_reorder(hwnd as u64); }
+                    crate::startup_trace::mark(if w == 0 { "rolan-native-hide" } else { "rolan-native-show" });
+                }
+                WM_LBUTTONDOWN => rolan_ui::window::launcher_left_down(hwnd as u64),
+                WM_LBUTTONUP => {
+                    return rolan_ui::window::dispatch_launcher_left_up(hwnd as u64,
+                        || DefSubclassProc(hwnd, msg, w, l));
                 }
                 // WS_THICKFRAME is required by USER32 for native sizing.
                 // Preserve the borderless client geometry and draw it in GPUI.

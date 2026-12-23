@@ -713,12 +713,20 @@ async fn check_reorder(badge:&mut Badge,panel:Panel,cx:&mut AsyncApp,raw:u64,pee
     let modifiers=Modifiers{alt:true,..Default::default()};
     let any:gpui::AnyWindowHandle=panel.into();
     any.update(cx,|_,w,cx|{
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetCapture, ReleaseCapture};
         w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent{position:start,pressed_button:None,modifiers}),cx);
+        // Structural fixture: GPUI events, actual owner-thread capture and
+        // synchronous release scope. The separate normal EXE lane uses SendInput.
+        unsafe { SetCapture(raw as _); }
+        assert!(rolan_platform_windows::window_control::launcher_owns_capture(raw));
         w.dispatch_event(PlatformInput::MouseDown(MouseDownEvent{
             button:MouseButton::Left,position:start,modifiers,first_mouse:false,click_count:1,
         }),cx);
         w.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent{position:to,pressed_button:Some(MouseButton::Left),modifiers}),cx);
-        w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent{position:to,button:MouseButton::Left,modifiers,click_count:1}),cx);
+        rolan_ui::window::dispatch_launcher_left_up(raw, ||{
+            unsafe { ReleaseCapture(); }
+            w.dispatch_event(PlatformInput::MouseUp(MouseUpEvent{position:to,button:MouseButton::Left,modifiers,click_count:1}),cx);
+        });
     })?;
     let settled=|p:&rolan_ui::RolanApp|!p.reorder_mod_held && p.session.reorder.is_none()
         && p.drag_hover_group.is_none() && p.session.mode()==rolan_core::session::PanelMode::Browse

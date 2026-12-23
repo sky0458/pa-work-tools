@@ -299,6 +299,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize, 
             WM_NCRBUTTONDOWN | WM_NCRBUTTONUP if w == HTCAPTION as usize => {
                 return DefWindowProcW(hwnd, msg, w, l);
             }
+            crate::qualify_wake::REQUEST if l == 0 => {
+                if crate::qualify_wake::request(w) { return 1; }
+            }
             startup_trace::CI_EXPORT if w == 0 && l == 0 => {
                 if startup_trace::ci_write_report() { return 1; }
             }

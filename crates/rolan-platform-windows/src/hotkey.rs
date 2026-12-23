@@ -107,6 +107,13 @@ impl WindowsHotkeyManager {
         }
     }
 
+    /// A read-only observation in the hosted reentrancy fixture. The
+    /// production consumer, registration and event queue are unchanged.
+    #[doc(hidden)]
+    pub fn received_for_fixture(&self) -> bool {
+        self.shared.events.lock().is_ok_and(|events| !events.is_empty())
+    }
+
     /// CI only: one notification to this manager's owned HWND for a chord
     /// USER32 has actually registered. Never synthesize system-wide input.
     #[doc(hidden)]

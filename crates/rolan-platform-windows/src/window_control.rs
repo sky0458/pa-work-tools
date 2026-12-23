@@ -15,13 +15,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowPos, ShowWindow,
 };
 
+/// Compare the actual capture of the calling UI thread; never take capture here.
+pub fn launcher_owns_capture(raw: u64) -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+    // SAFETY: a read-only USER32 query confined to the calling thread's input queue.
+    raw != 0 && unsafe { GetCapture() == WindowsWindowControl::hwnd(raw) }
+}
+
 /// Release only a gesture still captured by our exact launcher, never a
 /// foreign HWND (including a modal dialog or another one of our surfaces).
 pub fn release_launcher_capture(raw: u64) {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+    use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
     // SAFETY: GetCapture is specific to the calling UI thread.
     unsafe {
-        if raw != 0 && GetCapture() == WindowsWindowControl::hwnd(raw) {
+        if launcher_owns_capture(raw) {
             let _ = ReleaseCapture();
         }
     }

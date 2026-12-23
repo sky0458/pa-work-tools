@@ -180,6 +180,7 @@ pub struct RolanApp {
     // GPUI may synthesize Click after Up or after Alt has already been
     // released. The press, not the current modifier, owns that click.
     reorder_press: bool,
+    layout_press: Option<crate::window::ReorderPress>,
     pub(crate) search_line: crate::textline::LineSlot,
     pub(crate) search_gesture: crate::textline::SelectionDrag,
     blur_hold: crate::blur_hold::BlurHold,
@@ -258,6 +259,7 @@ impl RolanApp {
             installed_apps: Vec::new(),
             reorder_mod_held: false,
             reorder_press: false,
+            layout_press: None,
             search_line: Default::default(),
             search_gesture: Default::default(),
             blur_hold:crate::blur_hold::BlurHold::Off,
@@ -938,41 +940,41 @@ impl RolanApp {
         }
     }
 
-    /// 从修饰键更新排序模式。返回是否需要重绘。
+    /// 从修饰键更新排序模式。真正的拖拽只能由有捕获的格子按下开始。
     pub fn apply_reorder_modifiers(&mut self, mods: &Modifiers) -> bool {
+        let interrupted = self.settle_interrupted_layout();
         let held = reorder_modifier_held(mods.alt, mods.platform, is_mac_host());
-        if !held || self.store.settings().general.layout_locked || self.restricted()
-            || self.screen != Screen::Panel || self.session.mode() == PanelMode::Search {
-            return self.end_layout_gesture();
+        if !held || !self.session.is_visible() || self.store.settings().general.layout_locked
+            || self.restricted() || self.screen != Screen::Panel || self.session.mode() == PanelMode::Search {
+            return self.end_layout_gesture() || interrupted;
         }
         let changed = self.session.set_reorder_mode(true);
         if !self.reorder_mod_held && self.session.mode() == PanelMode::Reorder {
             self.reorder_mod_held = true;
-            crate::window::watch_reorder(self.native_window);
+            if let Some(raw) = self.native_window { crate::window::watch_reorder(raw); }
         }
-        changed
+        changed || interrupted
     }
 
     pub fn settle_interrupted_layout(&mut self) -> bool {
         crate::window::interrupted(self.native_window) && self.end_layout_gesture()
     }
 
-    /// A single end path owns every reorder-only bit. Do not touch a Ctrl
-    /// drop hold, a pin, or a search. A successful drop retires the gesture
-    /// even when Alt-up subsequently goes to another application.
+    /// Retire before ReleaseCapture can synchronously reenter the subclass.
+    /// Keep the click fence until the next tile down; a release after hide,
+    /// cancellation or reopen must not launch an item. Pin and Ctrl are separate.
     pub fn end_layout_gesture(&mut self) -> bool {
-        if !self.reorder_mod_held && self.session.reorder.is_none()
+        let press = self.layout_press.take();
+        if !self.reorder_mod_held && self.session.reorder.is_none() && press.is_none()
             && self.session.mode() != PanelMode::Reorder && self.drag_hover_group.is_none() {
             return false;
         }
-        crate::window::watch_reorder(None);
         self.reorder_mod_held = false;
         self.drag_hover_group = None;
-        let dragging = self.session.reorder.is_some();
         self.session.set_reorder_mode(false);
         self.session.cancel_reorder();
-        if dragging {
-            if let Some(raw) = self.native_window {
+        if let Some(raw) = self.native_window {
+            if crate::window::retire_reorder(raw, press) {
                 rolan_platform_windows::window_control::release_launcher_capture(raw);
             }
         }
@@ -1710,9 +1712,12 @@ impl RolanApp {
             self.session.select_only(index);
         }
         // 排序模式下按下即准备拖动（PRD §5.1.3b）
-        if self.session.mode() == PanelMode::Reorder {
-            let point = self.to_grid_point(event.position);
-            self.session.begin_reorder(index, point);
+        if self.reorder_press {
+            self.layout_press = self.native_window.and_then(crate::window::begin_reorder_press);
+            if self.layout_press.is_some() {
+                let point=self.to_grid_point(event.position);
+                self.session.begin_reorder(index, point);
+            }
         }
         cx.notify();
     }
@@ -1729,29 +1734,15 @@ impl RolanApp {
         let point = self.to_grid_point(event.position);
         let metrics = self.grid_metrics();
         let count = self.cell_count();
-        let mut dirty = false;
-        if event.pressed_button == Some(MouseButton::Left) {
-            // 拖动过程中实时复核：漏掉 modifiers_changed 也能起拖
-            if self.session.reorder.is_none()
-                && !self.store.settings().general.layout_locked
-                && reorder_modifier_held(
-                    event.modifiers.alt,
-                    event.modifiers.platform,
-                    is_mac_host(),
-                )
-            {
-                if let Some(index) = metrics.hit_test(point, count) {
-                    self.apply_reorder_modifiers(&event.modifiers);
-                    if self.session.mode() == PanelMode::Reorder {
-                        self.reorder_press = true;
-                        self.session.begin_reorder(index, point);
-                        dirty = true;
-                    }
-                }
-            }
-            if self.session.reorder.is_some() {
+        let mut dirty = self.settle_interrupted_layout();
+        let left = event.pressed_button == Some(MouseButton::Left);
+        let alt = reorder_modifier_held(event.modifiers.alt, event.modifiers.platform, is_mac_host());
+        if self.layout_press.is_some_and(|press| !left || !alt || !crate::window::reorder_press_live(press)) {
+            dirty |= self.end_layout_gesture();
+        }
+        if left {
+            if self.layout_press.is_some() {
                 dirty |= self.session.update_reorder(point, &metrics, count);
-                // 组签命中高亮
                 let hover = self.hit_test_group_tab(event.position);
                 if hover != self.drag_hover_group {
                     self.drag_hover_group = hover;
@@ -1787,53 +1778,37 @@ impl RolanApp {
         }
     }
 
-    pub fn on_grid_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
-        let mut dirty = false;
+    pub fn on_grid_mouse_up(&mut self, event: &MouseUpEvent, inside_grid: bool, cx: &mut Context<Self>) {
+        if event.button != MouseButton::Left { return; }
+        let mut dirty = self.settle_interrupted_layout();
         if let Some(snapshot) = self.session.reorder.clone() {
-            if snapshot.started {
-                // 拖到其它组签 → 整批移组
-                let target_group = self.hit_test_group_tab(event.position);
+            // GetKeyState backs the GPUI modifiers for *this message*. Do not
+            // read asynchronous Alt here: the next queued Alt-up must not
+            // invalidate a mouse-up that Windows delivered first.
+            let may_commit = snapshot.started
+                && reorder_modifier_held(event.modifiers.alt, event.modifiers.platform, is_mac_host())
+                && self.layout_press.is_some_and(crate::window::may_drop);
+            // Retire the input epoch before model mutation and the save job.
+            dirty |= self.end_layout_gesture();
+            if may_commit {
                 let current = self.store.selected_group_id();
-                if let (Some(target), Some(current_id)) = (target_group, current.clone()) {
-                    if target != current_id {
-                        let ids: Vec<Id> = snapshot
-                            .selection
-                            .iter()
-                            .filter_map(|i| self.panel_id_at(*i))
-                            .collect();
-                        let ids = if ids.is_empty() {
-                            self.panel_id_at(snapshot.from).into_iter().collect()
-                        } else {
-                            ids
-                        };
-                        let n = self.store.move_items_to_group(&ids, &target);
-                        if n > 0 {
-                            self.info(format!("已移动 {n} 项到目标分组"));
-                        }
-                        self.end_layout_gesture();
-                        self.session.clear_selection();
-                        self.save_if_changed(false);
-                        cx.notify();
-                        return;
-                    }
-                }
-                // 组内排序
-                if let Some(group_id) = current {
+                let other = self.hit_test_group_tab(event.position)
+                    .filter(|target| current.as_ref().is_some_and(|id| id != target));
+                if let Some(target) = other {
+                    let ids: Vec<Id> = snapshot.selection.iter().filter_map(|i| self.panel_id_at(*i)).collect();
+                    let ids = if ids.is_empty() { self.panel_id_at(snapshot.from).into_iter().collect() } else { ids };
+                    let n = self.store.move_items_to_group(&ids, &target);
+                    if n > 0 { self.info(format!("已移动 {n} 项到目标分组")); }
+                    self.session.clear_selection();
+                } else if let Some(group_id) = current.filter(|_| inside_grid) {
                     if snapshot.is_multi() {
-                        self.store.move_items_within_group(
-                            &group_id,
-                            &snapshot.selection,
-                            snapshot.to,
-                        );
+                        self.store.move_items_within_group(&group_id, &snapshot.selection, snapshot.to);
                     } else {
-                        self.store
-                            .move_item_within_group(&group_id, snapshot.from, snapshot.to);
+                        self.store.move_item_within_group(&group_id, snapshot.from, snapshot.to);
                     }
                 }
+                self.save_if_changed(false);
             }
-            self.end_layout_gesture();
-            self.save_if_changed(false);
-            dirty = true;
         }
         if self.session.marquee.is_some() {
             self.session.end_marquee();

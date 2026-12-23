@@ -55,6 +55,12 @@ public static class PaColdPointer {
         [FieldOffset(8)] public ushort VirtualKey;
         [FieldOffset(12)] public uint Flags;
     }
+    [StructLayout(LayoutKind.Explicit, Size=40)] private struct ReleaseInput {
+        [FieldOffset(0)] public uint Type;
+        [FieldOffset(8)] public ushort VirtualKey;
+        [FieldOffset(12)] public uint KeyFlags;
+        [FieldOffset(20)] public uint MouseFlags;
+    }
     [StructLayout(LayoutKind.Sequential)] private struct Msg {
         public IntPtr Hwnd;
         public uint Message;
@@ -109,6 +115,18 @@ public static class PaColdPointer {
     private static extern uint SendInput(uint count, Input[] inputs, int bytes);
     [DllImport("user32.dll", EntryPoint="SendInput", SetLastError=true)]
     private static extern uint SendKeyboard(uint count, KeyInput[] inputs, int bytes);
+    [DllImport("user32.dll", EntryPoint="SendInput", SetLastError=true)]
+    private static extern uint SendReleaseSequence(uint count, ReleaseInput[] inputs, int bytes);
+    [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr window);
+    [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr window, IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern uint GetPixel(IntPtr dc, int x, int y);
+    [StructLayout(LayoutKind.Sequential)] private struct ProcessMemoryEx2 {
+        public uint Size, Faults;
+        public UIntPtr Peak, Resident, PagedPeak, Paged, NonPagedPeak, NonPaged, PageFile, PageFilePeak, Commit, PrivateResident;
+        public ulong SharedCommit;
+    }
+    [DllImport("kernel32.dll", EntryPoint="K32GetProcessMemoryInfo")]
+    private static extern bool GetProcessMemoryInfo(IntPtr process, ref ProcessMemoryEx2 info, uint size);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern uint RegisterWindowMessage(string name);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
     private static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint msg, UIntPtr w, IntPtr l, uint flags, uint millis, out UIntPtr answer);
@@ -238,11 +256,51 @@ public static class PaColdPointer {
         return gui;
     }
     public static UIntPtr Request(uint pid, IntPtr hwnd, uint msg, IntPtr l) {
+        return RequestWith(pid,hwnd,msg,0,l);
+    }
+    public static UIntPtr RequestWith(uint pid, IntPtr hwnd, uint msg, ulong w, IntPtr l) {
         OwnerThread(pid,hwnd);
         UIntPtr answer;
-        if (SendMessageTimeout(hwnd,msg,UIntPtr.Zero,l,0x0002,900,out answer)==IntPtr.Zero)
+        if (SendMessageTimeout(hwnd,msg,(UIntPtr)w,l,0x0002,900,out answer)==IntPtr.Zero)
             throw new InvalidOperationException("bounded message to owned GUI did not complete");
         return answer;
+    }
+    public static Point ClientPoint(uint pid, IntPtr hwnd, int x, int y) {
+        OwnerThread(pid,hwnd);
+        Point p=new Point(x,y);
+        Rect client;
+        if (!GetClientRect(hwnd,out client) || x<0 || y<0 || x>=client.Right || y>=client.Bottom ||
+            !ClientToScreen(hwnd,ref p))
+            throw new InvalidOperationException("synthetic client point outside its owned window");
+        return p;
+    }
+    public static void ReleaseInOrder(bool altFirst) {
+        if (!Held() || !KeyHeld(0xa4)) throw new InvalidOperationException("expected both fixture inputs held");
+        var alt=new ReleaseInput{Type=1,VirtualKey=0xa4,KeyFlags=2};
+        var up=new ReleaseInput{Type=0,MouseFlags=4};
+        if (SendReleaseSequence(2,altFirst ? new[]{alt,up} : new[]{up,alt},Marshal.SizeOf<ReleaseInput>())!=2)
+            throw new InvalidOperationException("batched releases were not accepted");
+    }
+    public static bool OwnedPixel(uint pid, IntPtr hwnd, int x, int y, int red, int green, int blue) {
+        uint dpi=GetDpiForWindow(hwnd);
+        if (!IsWindowVisible(hwnd) || dpi==0) return false;
+        var p=ClientPoint(pid,hwnd,(int)Math.Round(x*dpi/96.0),(int)Math.Round(y*dpi/96.0));
+        if (WindowFromPoint(p)!=hwnd) return false;
+        var dc=GetDC(IntPtr.Zero);
+        if (dc==IntPtr.Zero) return false;
+        uint c;
+        try { c=GetPixel(dc,p.X,p.Y); }
+        finally { ReleaseDC(IntPtr.Zero,dc); }
+        return c!=UInt32.MaxValue && WindowFromPoint(p)==hwnd &&
+            Math.Abs((int)(c&255)-red)<=7 && Math.Abs((int)((c>>8)&255)-green)<=7 &&
+            Math.Abs((int)((c>>16)&255)-blue)<=7;
+    }
+    public static long PrivateWorkingSet(IntPtr process) {
+        var len=(uint)Marshal.SizeOf<ProcessMemoryEx2>();
+        var stats=new ProcessMemoryEx2{Size=len};
+        return GetProcessMemoryInfo(process,ref stats,len) && stats.Size>=len &&
+            stats.PrivateResident.ToUInt64()>0 && stats.PrivateResident.ToUInt64()<=stats.Resident.ToUInt64()
+            ? (long)stats.PrivateResident.ToUInt64() : -1;
     }
     public static void Post(uint pid, IntPtr hwnd, uint msg) {
         OwnerThread(pid,hwnd);
@@ -744,6 +802,260 @@ function Test-LauncherHotkey([uint32]$Id,[IntPtr]$WorkbenchWindow,[IntPtr]$Launc
     }
 }
 
+function Get-RolanFixtureState([uint32]$Id,[IntPtr]$HomeWindow,[string]$Profile) {
+    $report=Join-Path $Profile 'launcher-fixture.json'
+    if (Test-Path -LiteralPath $report) { Remove-Item -LiteralPath $report }
+    if ([PaColdPointer]::RequestWith($Id,$HomeWindow,0x83d1,1,[IntPtr]::Zero).ToUInt64() -ne 1) {
+        throw 'Owned launcher fixture snapshot request was not accepted'
+    }
+    Confirm-Condition { Test-Path -LiteralPath $report } 'GPUI did not return the requested launcher fixture state'
+    return (Get-Content -LiteralPath $report -Raw | ConvertFrom-Json -AsHashtable)
+}
+function Invoke-DefaultRolanChord([IntPtr]$ExpectedForeground) {
+    if ([PaColdPointer]::GetForegroundWindow() -ne $ExpectedForeground -or [PaColdPointer]::KeyHeld(0x20)) {
+        throw 'Unsafe or unexpected foreground for isolated Rolan keyboard input'
+    }
+    $setAlt=![PaColdPointer]::KeyHeld(0xa4)
+    if ($setAlt) { [PaColdPointer]::Key(0xa4,$true) }
+    try{
+        [PaColdPointer]::Key(0x20,$true)
+        [PaColdPointer]::Key(0x20,$false)
+    }finally{if ($setAlt) { [PaColdPointer]::Key(0xa4,$false) }}
+}
+function Start-RolanReorder([uint32]$Id,[IntPtr]$Work,[IntPtr]$Rolan,[uint32]$Thread,[string]$Profile) {
+    if ([PaColdPointer]::GetForegroundWindow() -ne $Rolan -or [PaColdPointer]::Held() -or [PaColdPointer]::KeyHeld(0x12)) {
+        throw 'Launcher drag must begin with foreground and both inputs released'
+    }
+    Confirm-Condition {
+        $ready=Get-RolanFixtureState $Id $Work $Profile
+        $ready.settled -and $null -ne $ready.cells
+    } 'Launcher did not render its normal Browse grid before the next press'
+    $state=Get-RolanFixtureState $Id $Work $Profile
+    if (!$state.cells -or !$state.pinned -or !$state.settled) { throw 'Pinned Rolan was not ready in Browse before fresh Down' }
+    $a=[PaColdPointer]::ClientPoint($Id,$Rolan,$state.cells[0][0],$state.cells[0][1])
+    $b=[PaColdPointer]::ClientPoint($Id,$Rolan,$state.cells[1][0],$state.cells[1][1])
+    if ([PaColdPointer]::WindowFromPoint($a) -ne $Rolan -or [PaColdPointer]::WindowFromPoint($b) -ne $Rolan -or
+        [PaColdPointer]::Hint($Id,$Rolan,$a) -ne 1 -or [PaColdPointer]::Hint($Id,$Rolan,$b) -ne 1) {
+        throw 'Painted tile coordinates are not owned client hits'
+    }
+    [PaColdPointer]::Move($a)
+    if ([PaColdPointer]::WindowFromPoint([PaColdPointer]::Cursor()) -ne $Rolan) { throw 'Mouse moved off the isolated fixture' }
+    [PaColdPointer]::Key(0xa4,$true)
+    [PaColdPointer]::Button($true)
+    Confirm-Condition { ([PaColdPointer]::Queue($Thread)).Capture -eq $Rolan } 'Actual tile down did not take its own Win32 capture'
+    [PaColdPointer]::Move($b)
+    Confirm-Condition { (Get-RolanFixtureState $Id $Work $Profile).dragging } 'Actual Alt+mouse move did not start a drag at the painted tile'
+    Note 'ROLAN INPUT: active real Alt tile drag with Win32 capture on the same launcher HWND'
+    return $a
+}
+function Confirm-RolanSettled([uint32]$Id,[IntPtr]$Work,[IntPtr]$Rolan,[uint32]$Thread,[string]$Profile) {
+    Confirm-Condition {
+        $end=Get-RolanFixtureState $Id $Work $Profile
+        $end.settled -and !$end.dragging -and $end.pinned -and !$end.launch_pending -and
+            ([PaColdPointer]::Queue($Thread)).Capture -eq [IntPtr]::Zero
+    } 'The old press left the launcher frozen, lost its pin, launched a tile or retained capture'
+}
+function Read-RolanOrder([string]$File) {
+    return (((Get-Content -LiteralPath $File -Raw | ConvertFrom-Json).groups[0].items | ForEach-Object { $_.id }) -join ',')
+}
+function Test-RolanGesture([string]$Exe) {
+    $fixture=New-Fixture 'candidate-rolan-alt' $false
+    $hostFile=Join-Path $fixture.profile 'settings.json'
+    $hostPrefs=Get-Content -LiteralPath $hostFile -Raw | ConvertFrom-Json -AsHashtable
+    $hostPrefs.keys.launcher='Alt+Space'
+    $hostPrefs | ConvertTo-Json -Depth 9 -Compress | Set-Content -LiteralPath $hostFile -Encoding utf8NoBOM
+    $file=Join-Path $fixture.profile 'Launcher/data.json'
+    $database=Get-Content -LiteralPath $file -Raw | ConvertFrom-Json -AsHashtable
+    $database.settings.summon.pinned=$true
+    $database.settings.summon.alwaysOnTop=$false
+    $database.settings.summon.desktopEntry=$false
+    $database.groups[0].items=@(
+        @{id='fixture-a'; name='Fixture A';kind='file';target=(Join-Path $fixture.folder 'missing-a')},
+        @{id='fixture-b'; name='Fixture B';kind='file';target=(Join-Path $fixture.folder 'missing-b')},
+        @{id='fixture-c'; name='Fixture C';kind='file';target=(Join-Path $fixture.folder 'missing-c')}
+    )
+    $database | ConvertTo-Json -Depth 12 -Compress | Set-Content -LiteralPath $file -Encoding utf8NoBOM
+    $old='fixture-a,fixture-b,fixture-c'
+    $committed='fixture-b,fixture-a,fixture-c'
+    $psi=[Diagnostics.ProcessStartInfo]::new($Exe)
+    $psi.UseShellExecute=$false
+    $psi.WorkingDirectory=$fixture.folder
+    $psi.Environment['LOCALAPPDATA']=$fixture.local
+    $psi.Environment['APPDATA']=$fixture.roam
+    $psi.Environment['PA_CI_STARTUP_TRACE']='1'
+    [void]$psi.Environment.Remove('PA_POINTER_ACTIONS_TOKEN')
+    $app=[Diagnostics.Process]::Start($psi)
+    $saved=[PaColdPointer]::Cursor()
+    $peer=$null
+    $work=[IntPtr]::Zero
+    try{
+        if ($app.SessionId -eq 0 -or $app.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { throw 'Launcher child not on verified input desktop' }
+        $id=[uint32]$app.Id
+        $work=Wait-Owned $app 'PA Work Tools' $false $true
+        $rolan=Wait-Owned $app 'Rolan · 快速启动台' $false $false
+        $thread=[PaColdPointer]::OwnerThread($id,$rolan)
+        $peer=[PaColdPointer+Peer]::new([PaColdPointer]::Frame($work))
+        [PaColdPointer]::Post($id,$work,0x0010)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($work) -and ![PaColdPointer]::IsWindowVisible($rolan) -and
+            [PaColdPointer]::GetForegroundWindow() -eq $peer.Hwnd } 'Normal-entry fixture did not start in the tray'
+        Invoke-DefaultRolanChord $peer.Hwnd
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($rolan) -and [PaColdPointer]::GetForegroundWindow() -eq $rolan -and
+            [PaColdPointer]::Pinned($id,$rolan) } 'Default Alt+Space did not show the pinned independent launcher'
+
+        $null=Start-RolanReorder $id $work $rolan $thread $fixture.profile
+        [PaColdPointer]::ReleaseInOrder($true)
+        Confirm-RolanSettled $id $work $rolan $thread $fixture.profile
+        if ((Read-RolanOrder $file) -cne $old) { throw 'Alt-up before button-up changed the stored layout' }
+        Note 'ROLAN INPUT: actual Alt-up then mouse-up in one USER32 batch, no commit'
+
+        $null=Start-RolanReorder $id $work $rolan $thread $fixture.profile
+        if ([PaColdPointer]::Request($id,$rolan,0x83d2,[IntPtr]::Zero).ToUInt64() -ne 1) {
+            throw 'The held fixture capture was not actually released by its owner thread'
+        }
+        Confirm-RolanSettled $id $work $rolan $thread $fixture.profile
+        if (![PaColdPointer]::Held() -or ![PaColdPointer]::KeyHeld(0xa4)) {
+            throw 'Lost-capture test must keep both real inputs held'
+        }
+        $state=Get-RolanFixtureState $id $work $fixture.profile
+        $spot=[PaColdPointer]::ClientPoint($id,$rolan,$state.cells[0][0],$state.cells[0][1])
+        [PaColdPointer]::Move($spot)
+        Confirm-RolanSettled $id $work $rolan $thread $fixture.profile
+        [PaColdPointer]::ReleaseInOrder($false)
+        Confirm-RolanSettled $id $work $rolan $thread $fixture.profile
+        if ((Read-RolanOrder $file) -cne $old) { throw 'Lost-capture following move/up changed the layout' }
+        Note 'ROLAN INPUT: actual owner ReleaseCapture/WM_CAPTURECHANGED while left and Alt held, move did not rearm or commit'
+
+        $null=Start-RolanReorder $id $work $rolan $thread $fixture.profile
+        Invoke-DefaultRolanChord $rolan
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($rolan) -and ![PaColdPointer]::IsWindowVisible($work) -and
+            ([PaColdPointer]::Queue($thread)).Capture -eq [IntPtr]::Zero -and [PaColdPointer]::GetForegroundWindow() -eq $peer.Hwnd } 'Registered hotkey did not hide the active pinned drag and release its native capture'
+        if (![PaColdPointer]::Held() -or ![PaColdPointer]::KeyHeld(0xa4)) { throw 'The hotkey was not tested mid-gesture' }
+        Invoke-DefaultRolanChord $peer.Hwnd
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($rolan) -and [PaColdPointer]::GetForegroundWindow() -eq $rolan -and
+            ![PaColdPointer]::IsWindowVisible($work) -and [PaColdPointer]::Pinned($id,$rolan) } 'Second registered hotkey did not reopen the same launcher while the old left press was held'
+        [PaColdPointer]::Move($spot)
+        if ((Get-RolanFixtureState $id $work $fixture.profile).dragging) { throw 'Late move rebuilt the cancelled drag after reopen' }
+        [PaColdPointer]::ReleaseInOrder($false)
+        Confirm-RolanSettled $id $work $rolan $thread $fixture.profile
+        if ((Read-RolanOrder $file) -cne $old) { throw 'Late mouse-up committed a drag invalidated by the hotkey' }
+        Note 'ROLAN INPUT: real registered Alt+Space hid+reopened the same pinned HWND while old left stayed held; no Workbench restore or late commit'
+
+        $null=Start-RolanReorder $id $work $rolan $thread $fixture.profile
+        [PaColdPointer]::ReleaseInOrder($false)
+        Confirm-RolanSettled $id $work $rolan $thread $fixture.profile
+        Confirm-Condition { (Read-RolanOrder $file) -ceq $committed } 'Valid mouse-up before Alt-up did not persist exactly the expected order'
+        for ($i=0;$i -lt 3;$i++){
+            Invoke-DefaultRolanChord $rolan
+            Confirm-Condition { ![PaColdPointer]::IsWindowVisible($rolan) -and [PaColdPointer]::GetForegroundWindow() -eq $peer.Hwnd } 'A later fresh hotkey did not hide after a valid drop'
+            Invoke-DefaultRolanChord $peer.Hwnd
+            Confirm-Condition { [PaColdPointer]::IsWindowVisible($rolan) -and [PaColdPointer]::GetForegroundWindow() -eq $rolan } 'A later fresh hotkey did not reopen after a valid drop'
+        }
+        Note 'ROLAN INPUT: actual mouse-up then Alt-up in the same batch committed once; 3 fresh hide/show cycles succeeded'
+
+        Invoke-DefaultRolanChord $rolan
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($rolan) -and [PaColdPointer]::GetForegroundWindow() -eq $peer.Hwnd } 'Could not park launcher before reentrant modal'
+        Note 'ROLAN GESTURE PASS: explicit real-input paths keep pin, release capture and commit only a valid drop'
+        return $true
+    }finally{
+        if ($work -ne [IntPtr]::Zero -and !$app.HasExited){
+            try{ $null=Export-CandidateTrace ([uint32]$app.Id) $work $fixture.profile 'candidate-rolan-alt' $false 0 }
+            catch { Note "ROLAN trace archive unavailable: $($_.Exception.Message)" }
+        }
+        if ([PaColdPointer]::Held()){[PaColdPointer]::Button($false)}
+        foreach ($key in @(0x20,0xa4,0x1b)){if ([PaColdPointer]::KeyHeld($key)){[PaColdPointer]::Key($key,$false)}}
+        if ($peer){$peer.Dispose()}
+        [PaColdPointer]::Move($saved)
+        if (!$app.HasExited){$app.Kill();$null=$app.WaitForExit(3000)}
+        $app.Dispose()
+    }
+}
+function Invoke-WakeFixtureChord([IntPtr]$ExpectedForeground) {
+    if ([PaColdPointer]::GetForegroundWindow() -ne $ExpectedForeground -or
+        @(@(0x11,0x10,0x77) | Where-Object { [PaColdPointer]::KeyHeld($_) }).Count -ne 0) {
+        throw 'Unexpected foreground or key state in the native menu fixture'
+    }
+    try {
+        foreach ($k in @(0xa2,0xa0,0x77)){ [PaColdPointer]::Key($k,$true) }
+    }finally{
+        foreach ($k in @(0x77,0xa0,0xa2)){ if ([PaColdPointer]::KeyHeld($k)){ [PaColdPointer]::Key($k,$false) } }
+    }
+}
+function Test-DesktopWakeReentrant([string]$Exe) {
+    # Use a configured non-Alt chord, so the native SYSTEMMENU stays open
+    # until the test's Escape, not until a mnemonic/Alt release.
+    $fixture=New-Fixture 'candidate-rolan-reentry' $false
+    $hostFile=Join-Path $fixture.profile 'settings.json'
+    $prefs=Get-Content -LiteralPath $hostFile -Raw | ConvertFrom-Json -AsHashtable
+    $prefs.keys.launcher='Ctrl+Shift+F8'
+    $prefs | ConvertTo-Json -Depth 9 -Compress | Set-Content -LiteralPath $hostFile -Encoding utf8NoBOM
+    $psi=[Diagnostics.ProcessStartInfo]::new($Exe)
+    $psi.UseShellExecute=$false
+    $psi.WorkingDirectory=$fixture.folder
+    $psi.Environment['LOCALAPPDATA']=$fixture.local
+    $psi.Environment['APPDATA']=$fixture.roam
+    $psi.Environment['PA_CI_STARTUP_TRACE']='1'
+    [void]$psi.Environment.Remove('PA_POINTER_ACTIONS_TOKEN')
+    $app=[Diagnostics.Process]::Start($psi)
+    $work=[IntPtr]::Zero
+    try{
+        if ($app.SessionId -eq 0 -or $app.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { throw 'Modal fixture is not on the verified input desktop' }
+        $id=[uint32]$app.Id
+        $work=Wait-Owned $app 'PA Work Tools' $false $true
+        $rolan=Wait-Owned $app 'Rolan · 快速启动台' $false $false
+        $thread=[PaColdPointer]::OwnerThread($id,$work)
+        # First prove the chord is registered and the pump works outside the modal loop.
+        Invoke-WakeFixtureChord $work
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($rolan) -and [PaColdPointer]::GetForegroundWindow() -eq $rolan } 'Reentry fixture chord was not registered in the normal entry'
+        Invoke-WakeFixtureChord $rolan
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($rolan) -and [PaColdPointer]::GetForegroundWindow() -eq $work } 'Could not park launcher before reentrant modal'
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($work) -and [PaColdPointer]::GetForegroundWindow() -eq $work } 'Could not restore the owned Workbench for its menu fixture'
+        if ([PaColdPointer]::RequestWith($id,$work,0x83d1,2,[IntPtr]::Zero).ToUInt64() -ne 1) {
+            throw 'Reentrant system menu fixture was not accepted'
+        }
+        Confirm-Condition { (([PaColdPointer]::Queue($thread)).Flags -band 0x1c) -ne 0 } 'The real USER32 system menu never entered its nested loop'
+        Invoke-WakeFixtureChord $work
+        $tracePath=Join-Path $fixture.profile 'workbench-input-ci.txt'
+        try{
+            Confirm-Condition {
+                $null=[PaColdPointer]::Request($id,$work,0x83d0,[IntPtr]::Zero)
+                (Get-Content -LiteralPath $tracePath -Raw).Contains('stage=desktop-wake-deferred-borrow')
+            } 'No actual GPUI AsyncApp borrow conflict occurred inside the native loop'
+            if ([PaColdPointer]::IsWindowVisible($rolan) -or (([PaColdPointer]::Queue($thread)).Flags -band 0x1c) -eq 0) {
+                throw 'Modal test did not defer the registered launcher action while borrowed'
+            }
+        }finally{
+            if ([PaColdPointer]::GetForegroundWindow() -eq $work) {
+                [PaColdPointer]::Key(0x1b,$true); [PaColdPointer]::Key(0x1b,$false)
+            }
+        }
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($rolan) -and [PaColdPointer]::GetForegroundWindow() -eq $rolan } 'Queued WM_HOTKEY lost its delivery when the borrow conflict ended'
+        $null=[PaColdPointer]::Request($id,$work,0x83d0,[IntPtr]::Zero)
+        $report=Get-Content -LiteralPath $tracePath -Raw
+        $begin=$report.LastIndexOf('stage=fixture-menu-enter')
+        $deferred=$report.LastIndexOf('stage=desktop-wake-deferred-borrow')
+        $pending=$report.LastIndexOf('stage=fixture-wm-hotkey-pending-before-unwind')
+        $unwind=$report.LastIndexOf('stage=fixture-menu-returned')
+        $dispatch=$report.LastIndexOf('stage=rolan-registered-hotkey-dispatch')
+        $recovered=$report.LastIndexOf('stage=desktop-wake-recovered')
+        if ($begin -lt 0 -or $deferred -le $begin -or $pending -le $deferred -or $unwind -le $pending -or
+            $dispatch -le $unwind -or $recovered -le $dispatch -or
+            ([regex]::Matches($report.Substring($unwind),'stage=rolan-registered-hotkey-dispatch')).Count -ne 1) {
+            throw 'Missing native menu → borrow conflict → queued WM_HOTKEY → one recovered dispatch order'
+        }
+        Invoke-WakeFixtureChord $rolan
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($rolan) -and [PaColdPointer]::GetForegroundWindow() -eq $work } 'No second toggle after genuine busy-pump recovery'
+        Note 'ROLAN PUMP PASS: a USER32-registered keyboard event queued while the App borrow was held, then delivered once after the real menu returned; second toggle succeeded'
+        return $true
+    }finally{
+        if ($work -ne [IntPtr]::Zero -and !$app.HasExited){
+            try{ $null=Export-CandidateTrace ([uint32]$app.Id) $work $fixture.profile 'candidate-rolan-reentry' $false 0 }
+            catch { Note "ROLAN pump trace archive unavailable: $($_.Exception.Message)" }
+        }
+        foreach ($key in @(0x77,0xa0,0xa2,0x1b)){if ([PaColdPointer]::KeyHeld($key)){[PaColdPointer]::Key($key,$false)}}
+        if (!$app.HasExited){$app.Kill();$null=$app.WaitForExit(3000)}
+        $app.Dispose()
+    }
+}
 function Export-CandidateTrace([uint32]$PidUnderTest,[IntPtr]$Hwnd,[string]$Profile,[string]$Case,
                                [bool]$NativePassed,[int]$MinimumGestures) {
     if ([PaColdPointer]::Request($PidUnderTest,$Hwnd,0x83d0,[IntPtr]::Zero).ToUInt64() -ne 1) {
@@ -770,6 +1082,55 @@ function Export-CandidateTrace([uint32]$PidUnderTest,[IntPtr]$Hwnd,[string]$Prof
     $c = $gesture.IndexOf('event=exit-size-move')
     return ($origin -and $a -ge 0 -and $b -gt $a -and $c -gt $b)
 }
+function Measure-NotesFixedImage($app,[uint32]$Id,[IntPtr]$Bar,[IntPtr]$Fixed,[IntPtr]$Ordinary,$ColdContent,[double]$ColdVisible,[Int64]$BeforeWS) {
+    $imageVisible={ [PaColdPointer]::OwnedPixel($Id,$Fixed,32,108,83,129,197) }
+    $ordinaryContent={ [PaColdPointer]::OwnedPixel($Id,$Ordinary,32,95,211,67,131) }
+    $fixedPixels=$false
+    try { Confirm-Condition $imageVisible 'The pinned 4K picture sample did not become observable'; $fixedPixels=$true }
+    catch { Note 'NOTES CONTENT NOT MEASURED: the hosted compositor pixel check was unavailable for the pinned image.' }
+    $watchContent=$false
+    try { Confirm-Condition $ordinaryContent 'The ordinary image sample did not become observable'; $watchContent=$true }
+    catch { Note 'NOTES CONTENT NOT MEASURED: the ordinary composed pixel sample was unavailable.' }
+    $normalHWND=[PaColdPointer]::IsWindowVisible($Ordinary)
+    if (!$normalHWND -or ![PaColdPointer]::Pinned($Id,$Fixed)){throw 'The measurement must begin expanded with the fixed reference pinned'}
+    $warm=[Collections.Generic.List[double]]::new()
+    $content=[Collections.Generic.List[double]]::new()
+    for ($cycle=0;$cycle -lt 30;$cycle++){
+        [PaColdPointer]::Key(0xa0,$true)
+        try{
+            [PaColdPointer]::Key(0x70,$true)
+            [PaColdPointer]::Key(0x70,$false)
+            Confirm-Condition { ![PaColdPointer]::IsWindowVisible($Bar) -and @([PaColdPointer]::Notes($Id)).Count -eq 1 -and
+                [PaColdPointer]::IsWindowVisible($Fixed) -and [PaColdPointer]::Pinned($Id,$Fixed) } 'Reference-on collapse hid the fixed UHD note'
+            if ($fixedPixels -and !(& $imageVisible)) { throw 'The fixed reference image disappeared from its owned screen point on collapse' }
+            $clock=[Diagnostics.Stopwatch]::StartNew()
+            [PaColdPointer]::Key(0x70,$true)
+            [PaColdPointer]::Key(0x70,$false)
+            Confirm-Condition { [PaColdPointer]::IsWindowVisible($Bar) -and @([PaColdPointer]::Notes($Id)).Count -eq 3 -and
+                [PaColdPointer]::IsWindowVisible($Fixed) -and [PaColdPointer]::IsWindowVisible($Ordinary) } 'Reference-on restore lost a note or recreated the sampled ordinary HWND'
+            $warm.Add($clock.Elapsed.TotalMilliseconds)
+            if ($watchContent){
+                try{
+                    Confirm-Condition $ordinaryContent 'The ordinary composed sample did not return'
+                    $content.Add($clock.Elapsed.TotalMilliseconds)
+                }catch{ Note "NOTES CONTENT: composed pixel unavailable on warm cycle $cycle"; $watchContent=$false }
+            }
+            if ($fixedPixels -and !(& $imageVisible)) { throw 'Restore occluded the already-visible 4K picture sample' }
+        }finally{ [PaColdPointer]::Key(0xa0,$false) }
+    }
+    $ordered=@($warm | Sort-Object)
+    $app.Refresh()
+    $afterWS=[PaColdPointer]::PrivateWorkingSet($app.Handle)
+    $beforePrivate=if ($BeforeWS -lt 0){'unavailable'}else{'{0:N2}' -f ($BeforeWS/1MB)}
+    $afterPrivate=if ($afterWS -lt 0){'unavailable'}else{'{0:N2}' -f ($afterWS/1MB)}
+    Note ("NOTES FIXED 4K (500 index / 3 open / fixed native topmost through all 30 cycles): visibility cold-ms={0:N1} warm-p50-ms={1:N1} warm-p95-ms={2:N1}; pinned-pixel-verified={3}; process-private-working-set-before-first-MiB={4} after-expanded-MiB={5}; separate private-commit-after-MiB={6:N2}" -f
+        $ColdVisible,$ordered[14],$ordered[28],$fixedPixels,$beforePrivate,$afterPrivate,($app.PrivateMemorySize64/1MB))
+    if ($null -ne $coldContent){ Note ('NOTES COMPOSITED first sampled ordinary content: {0:N1} ms; not first physical/interactive frame' -f $coldContent) }
+    if ($content.Count -eq 30){
+        $observed=@($content | Sort-Object)
+        Note ('NOTES COMPOSITED sampled ordinary content thereafter: 30 cycles, P50={0:N1} ms P95={1:N1} ms from injected input; conservative screen-pixel observation, not interaction/display latency' -f $observed[14],$observed[28])
+    }else{ Note "NOTES COMPOSITED warm observation incomplete: $($content.Count)/30 samples; no percentile claim" }
+}
 function Test-Notes([string]$Exe) {
     $notesFixture = New-Fixture 'candidate-notes' $false
     $dir = Join-Path $notesFixture.folder 'workspace'
@@ -793,12 +1154,17 @@ function Test-Notes([string]$Exe) {
     @{version=1;id=$ws;name='Isolated Notes';groups=@{};notes=$marks} | ConvertTo-Json -Depth 8 -Compress |
         Set-Content -LiteralPath $index -Encoding utf8NoBOM
     $prefs = Join-Path $notesFixture.profile 'notes-prefs.json'
-    @{version=1;enabled=$true;login=$false;hotkey='Shift+F1';opacity=90;current=$ws;workspaces=@(@{id=$ws;path=$dir})} |
+    $frames=@{}
+    $frames[$ws]=@{}
+    $frames[$ws][$fixed]=@{monitor='fixture-primary-fallback';x=22;y=96;width=310;height=250}
+    $frames[$ws][$normal]=@{monitor='fixture-primary-fallback';x=367;y=96;width=302;height=244}
+    $frames[$ws][$third]=@{monitor='fixture-primary-fallback';x=378;y=370;width=296;height=225}
+    @{version=1;enabled=$true;login=$false;hotkey='Shift+F1';opacity=90;current=$ws;workspaces=@(@{id=$ws;path=$dir});note_frames=$frames} |
         ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath $prefs -Encoding utf8NoBOM
     $md = Join-Path $drafts "$fixed.md"
     $before = "first`n![synthetic](../assets/source.png)`nlast"
     [IO.File]::WriteAllText($md,$before)
-    [IO.File]::WriteAllText((Join-Path $drafts "$normal.md"),'ordinary')
+    [IO.File]::WriteAllText((Join-Path $drafts "$normal.md"),"first`n![witness](../assets/witness.png)`nlast")
     [IO.File]::WriteAllText((Join-Path $drafts "$third.md"),'second ordinary')
     $pic = Join-Path $files 'source.png'
     # Synthetic 4K pixels; no capture and no user data.
@@ -806,13 +1172,15 @@ function Test-Notes([string]$Exe) {
 import pathlib, struct, sys, zlib
 def chunk(kind, payload):
     return struct.pack(">I", len(payload))+kind+payload+struct.pack(">I", zlib.crc32(kind+payload))
-w,h=3840,2160
-pixels=(bytes([0])+bytes([83,129,197])*w)*h
-png=bytes([137,80,78,71,13,10,26,10])+chunk(b"IHDR",struct.pack(">IIBBBBB",w,h,8,2,0,0,0))
-png+=chunk(b"IDAT",zlib.compress(pixels))+chunk(b"IEND",b"")
-pathlib.Path(sys.argv[1]).write_bytes(png)
+def build(w,h,rgb,path):
+    pixels=(bytes([0])+bytes(rgb)*w)*h
+    png=bytes([137,80,78,71,13,10,26,10])+chunk(b"IHDR",struct.pack(">IIBBBBB",w,h,8,2,0,0,0))
+    png+=chunk(b"IDAT",zlib.compress(pixels))+chunk(b"IEND",b"")
+    pathlib.Path(path).write_bytes(png)
+build(3840,2160,[83,129,197],sys.argv[1])
+build(96,64,[211,67,131],sys.argv[2])
 '@
-    & python -c $makeSyntheticPng $pic
+    & python -c $makeSyntheticPng $pic (Join-Path $files 'witness.png')
     if ($LASTEXITCODE -ne 0) { throw 'Could not generate the synthetic 4K image' }
     $hash = (Get-FileHash -LiteralPath $pic -Algorithm SHA256).Hash
     $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
@@ -830,6 +1198,7 @@ pathlib.Path(sys.argv[1]).write_bytes(png)
         $barTitle='PA Work Tools · 便签工具栏'
         $app.Refresh()
         $privateCommitBefore=$app.PrivateMemorySize64
+        $beforeWS=[PaColdPointer]::PrivateWorkingSet($app.Handle)
         $coldClock=[Diagnostics.Stopwatch]::StartNew()
         $coldClock.Stop()
 
@@ -847,6 +1216,14 @@ pathlib.Path(sys.argv[1]).write_bytes(png)
         $bar=Wait-Owned $app $barTitle $false $true
         Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 3 } 'Shift+F1 did not open the three saved notes'
         $coldBothVisible=$coldClock.Elapsed.TotalMilliseconds
+        $sampleNote=@([PaColdPointer]::Notes($id) | Where-Object { ![PaColdPointer]::Pinned($id,$_) } |
+            Sort-Object { ([PaColdPointer]::Frame($_)).Top })[0]
+        $coldContentMs=$null
+        try{
+            Confirm-Condition { [PaColdPointer]::OwnedPixel($id,$sampleNote,32,95,211,67,131) } 'Cold pixel witness unavailable'
+            $coldClock.Stop()
+            $coldContentMs=$coldClock.Elapsed.TotalMilliseconds
+        }catch{ Note 'NOTES COMPOSITED cold content time unavailable on this runner.' }
 
         for ($i=0;$i -lt 3;$i++){
             [PaColdPointer]::Key(0x70,$true)
@@ -866,6 +1243,19 @@ pathlib.Path(sys.argv[1]).write_bytes(png)
         }
         [PaColdPointer]::Key(0x70,$false)
         [PaColdPointer]::Key(0xa0,$false)
+        # Restore both ordinary notes for an independent fixed-image
+        # measurement phase, BEFORE closing the fixed 4K window.
+        [PaColdPointer]::Key(0xa0,$true)
+        [PaColdPointer]::Key(0x70,$true)
+        [PaColdPointer]::Key(0x70,$false)
+        [PaColdPointer]::Key(0xa0,$false)
+        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 3 } 'Reference-on measurement could not expand Notes'
+        Measure-NotesFixedImage $app $id $bar $pinned $sampleNote $coldContentMs $coldBothVisible $beforeWS
+        [PaColdPointer]::Key(0xa0,$true)
+        [PaColdPointer]::Key(0x70,$true)
+        [PaColdPointer]::Key(0x70,$false)
+        [PaColdPointer]::Key(0xa0,$false)
+        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 1 } 'Reference-on measurement did not finish collapsed'
         [PaColdPointer]::NotesDrag($id,$pinned)
         [PaColdPointer]::NotesClick($id,$pinned,32,108)
         Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $pinned } 'The pinned Notes editor failed to get actual mouse focus'
@@ -905,7 +1295,7 @@ pathlib.Path(sys.argv[1]).write_bytes(png)
         }
         $ordered=@($warm | Sort-Object)
         $app.Refresh()
-        Note ("NOTES OBSERVED (500-index / 3-open / synthetic 4K): synth keyboard to checked native visibility, no physical presentation claim; cold-group-ms={0:N1}, warm-30-p50-ms={1:N1}, warm-30-p95-ms={2:N1}, private-commit-before-MiB={3:N2}, private-commit-after-warm-MiB={4:N2}" -f
+        Note ("NOTES POST-CLOSE CONTROL (500-index / 2 ordinary open / fixed 4K already closed during warm samples): visibility only; cold-group-ms={0:N1}, warm-30-p50-ms={1:N1}, warm-30-p95-ms={2:N1}, private-commit-before-MiB={3:N2}, private-commit-after-warm-MiB={4:N2}" -f
             $coldBothVisible,$ordered[14],$ordered[28],($privateCommitBefore/1MB),($app.PrivateMemorySize64/1MB))
         Note 'NOTES PASS: native caption mouse movement; exact packaged normal entry; no notes on startup, OS-generated Shift+F1 toggled, held key did not repeat, fixed native window remained, a real editor click+Delete+Ctrl+Z restored the original reference and asset, and close did not revive or delete the note.'
         return $true
@@ -1074,6 +1464,10 @@ try {
     $page = Invoke-Case $candidate 'candidate' 'page-header'
     $controls = Invoke-Case $candidate 'candidate' 'controls'
     $keyboard = Invoke-Case $candidate 'candidate' 'hotkey'
+    $rolanPassed = $false
+    try { $rolanPassed = Test-RolanGesture $candidate } catch { Note "ROLAN GESTURE FAIL: $($_.Exception.Message)" }
+    $pumpPassed = $false
+    try { $pumpPassed = Test-DesktopWakeReentrant $candidate } catch { Note "ROLAN PUMP FAIL: $($_.Exception.Message)" }
     $notesPassed = $false
     try { $notesPassed = Test-Notes $candidate } catch { Note "NOTES FAIL: $($_.Exception.Message)" }
     $inactive = $true
@@ -1081,7 +1475,7 @@ try {
         $passed = Invoke-Case $candidate 'candidate' $area $true
         if (!$passed) { $inactive = $false }
     }
-    if (!$system -or !$page -or !$controls -or !$inactive -or !$keyboard -or !$notesPassed) {
+    if (!$system -or !$page -or !$controls -or !$inactive -or !$keyboard -or !$notesPassed -or !$rolanPassed -or !$pumpPassed) {
         throw 'Real-input Workbench/launcher qualification failed on verified interactive desktop; inspect workbench-input-* evidence.'
     }
     Note 'PASS: custom frame moved on both mouse routes and after tray reopen; tested initial inactive drag and inactive client activation separately.'

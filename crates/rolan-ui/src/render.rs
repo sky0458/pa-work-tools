@@ -936,7 +936,11 @@ impl RolanApp {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, event, _window, cx| this.on_grid_mouse_up(event, cx)),
+                cx.listener(|this, event, _window, cx| this.on_grid_mouse_up(event, true, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, event, _window, cx| this.on_grid_mouse_up(event, false, cx)),
             )
             .on_scroll(cx.listener(move |this, event: &ScrollEvent, _window, cx| {
                 let delta = wheel_delta_y(event) * 40.0;
