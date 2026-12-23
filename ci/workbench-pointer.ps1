@@ -125,6 +125,21 @@ public static class PaColdPointer {
     [DllImport("user32.dll")] private static extern bool ValidateRect(IntPtr hwnd, IntPtr area);
     [DllImport("gdi32.dll")] private static extern IntPtr CreateSolidBrush(uint rgb);
     [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr brush);
+    [StructLayout(LayoutKind.Sequential)] private struct ObserveBitmap {
+        public uint HeaderSize;
+        public int Width,Height;
+        public ushort Planes,Bits;
+        public uint Compression,SizeImage;
+        public int X,Y;
+        public uint Used,Important,Colour;
+    }
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateDIBSection(IntPtr dc,ref ObserveBitmap info,uint usage,out IntPtr bits,IntPtr section,uint offset);
+    [DllImport("gdi32.dll")] private static extern IntPtr SelectObject(IntPtr dc,IntPtr item);
+    [DllImport("gdi32.dll")] private static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr dest,int x,int y,int w,int h,IntPtr src,int sx,int sy,uint mode);
+    [DllImport("gdi32.dll")] private static extern bool GdiFlush();
+
     [DllImport("user32.dll",SetLastError=true)] private static extern bool OpenClipboard(IntPtr hwnd);
     [DllImport("user32.dll",SetLastError=true)] private static extern bool EmptyClipboard();
     [DllImport("user32.dll",SetLastError=true)] private static extern bool CloseClipboard();
@@ -367,18 +382,59 @@ public static class PaColdPointer {
         OwnerThread(pid,hwnd);
         if(!IsWindowVisible(hwnd)) return false;
         Rect rect;
-        if(!GetClientRect(hwnd,out rect)) return false;
-        IntPtr dc=GetDC(IntPtr.Zero);
-        if(dc==IntPtr.Zero) return false;
-        uint rgb=(uint)(r+(g<<8)+(b<<16));
+        var screenOrigin=new Point(0,0);
+        if(!GetClientRect(hwnd,out rect) || !ClientToScreen(hwnd,ref screenOrigin) ||
+            rect.Width<40 || rect.Height<65 || rect.Width>1536 || rect.Height>1536) return false;
+        var witness=new Point(screenOrigin.X+20,screenOrigin.Y+52);
+        if(WindowFromPoint(witness)!=hwnd) return false;
+        var screen=GetDC(IntPtr.Zero);
+        if(screen==IntPtr.Zero) return false;
+        IntPtr dc=IntPtr.Zero,bitmap=IntPtr.Zero,previous=IntPtr.Zero;
         try{
+            dc=CreateCompatibleDC(screen);
+            if(dc==IntPtr.Zero) return false;
+            var info=new ObserveBitmap{HeaderSize=40,Width=rect.Width,Height=-rect.Height,Planes=1,Bits=32};
+            IntPtr bits;
+            bitmap=CreateDIBSection(dc,ref info,0,out bits,IntPtr.Zero,0);
+            if(bitmap==IntPtr.Zero || bits==IntPtr.Zero) return false;
+            previous=SelectObject(dc,bitmap);
+            if(previous==IntPtr.Zero || previous==new IntPtr(-1)) return false;
+            // One bounded screen read, then in-memory samples. The previous
+            // hundreds of serial GetPixel calls distorted first-paint timing.
+            if(!BitBlt(dc,0,0,rect.Width,rect.Height,screen,screenOrigin.X,screenOrigin.Y,0x40cc0020) || !GdiFlush())
+                return false;
+            int rgb=(r<<16)|(g<<8)|b;
             for(int y=52;y<rect.Bottom-10;y+=11)
-                for(int x=20;x<rect.Right-12;x+=13){
-                    var p=new Point(x,y);
-                    if(ClientToScreen(hwnd,ref p) && WindowFromPoint(p)==hwnd && GetPixel(dc,p.X,p.Y)==rgb) return true;
-                }
+                for(int x=20;x<rect.Right-12;x+=13)
+                    if((Marshal.ReadInt32(bits,(y*rect.Width+x)*4)&0x00ffffff)==rgb &&
+                        WindowFromPoint(new Point(screenOrigin.X+x,screenOrigin.Y+y))==hwnd) return true;
             return false;
-        } finally{ ReleaseDC(IntPtr.Zero,dc); }
+        } finally{
+            if(previous!=IntPtr.Zero && previous!=new IntPtr(-1)) SelectObject(dc,previous);
+            if(bitmap!=IntPtr.Zero) DeleteObject(bitmap);
+            if(dc!=IntPtr.Zero) DeleteDC(dc);
+            ReleaseDC(IntPtr.Zero,screen);
+        }
+    }
+    public static void PasteInOwnedNote(uint pid,IntPtr note) {
+        OwnerThread(pid,note);
+        if(GetForegroundWindow()!=note || Held() || KeyHeld(0x11) || KeyHeld(0x23) || KeyHeld(0x56))
+            throw new InvalidOperationException("owned Notes clipboard action did not start from neutral focused input");
+        var sequence=new[]{
+            new KeyInput{Type=1,VirtualKey=0xa2},
+            new KeyInput{Type=1,VirtualKey=0x23},
+            new KeyInput{Type=1,VirtualKey=0x23,Flags=2},
+            new KeyInput{Type=1,VirtualKey=0x56},
+            new KeyInput{Type=1,VirtualKey=0x56,Flags=2},
+            new KeyInput{Type=1,VirtualKey=0xa2,Flags=2},
+        };
+        if(SendKeyboard((uint)sequence.Length,sequence,40)==sequence.Length) return;
+        SendKeyboard(3,new[]{
+            new KeyInput{Type=1,VirtualKey=0x56,Flags=2},
+            new KeyInput{Type=1,VirtualKey=0x23,Flags=2},
+            new KeyInput{Type=1,VirtualKey=0xa2,Flags=2},
+        },40);
+        throw new InvalidOperationException("Notes Ctrl+V SendInput failed on its owned HWND");
     }
     private static void ClipboardChunk(uint format,byte[] bytes) {
         IntPtr block=GlobalAlloc(2,(UIntPtr)bytes.Length);
@@ -1597,11 +1653,7 @@ function Notes-CaptureReferences([string]$Doc) {
 function Notes-PasteAtEnd([uint32]$Id,[IntPtr]$Paper) {
     [PaColdPointer]::NotesClick($Id,$Paper,31,62)
     Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $Paper } 'Image paste did not get focus in its own note'
-    [PaColdPointer]::Key(0xa2,$true)
-    try {
-        [PaColdPointer]::Key(0x23,$true);[PaColdPointer]::Key(0x23,$false)
-        [PaColdPointer]::Key(0x56,$true);[PaColdPointer]::Key(0x56,$false)
-    }finally{ [PaColdPointer]::Key(0xa2,$false) }
+    [PaColdPointer]::PasteInOwnedNote($Id,$Paper)
 }
 function New-NotesSelection([Diagnostics.Process]$App,[IntPtr]$Paper,[PaColdPointer+Point]$Point){
     $pidUnderTest=[uint32]$App.Id
@@ -1683,6 +1735,7 @@ make(3840,2160,[33,172,217,255],sys.argv[2])
         $timer=[Diagnostics.Stopwatch]::StartNew()
         [PaColdPointer]::Button($false)
         Confirm-Condition { ![PaColdPointer]::IsWindowVisible($overlay) -and [PaColdPointer]::IsWindowVisible($paper) } 'A completed screen selection did not restore its original paper'
+        $restoreTime=$timer.Elapsed.TotalMilliseconds
         Confirm-Condition { [PaColdPointer]::PaperColour($id,$paper,72,119,201) } 'The screenshot did not actually paint its captured source colour on the same paper'
         $smallPaint=$timer.Elapsed.TotalMilliseconds
         Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 1 } 'Completed real screen selection did not persist one image'
@@ -1691,7 +1744,7 @@ make(3840,2160,[33,172,217,255],sys.argv[2])
         & python (Join-Path $PSScriptRoot 'screenshot-pixels.py') (Join-Path $assets $clip) $w $h 12 12 72 119 201 255 ($w-12) 12 206 90 38 255 12 ($h-12) 112 213 59 255 ($w-12) ($h-12) 155 78 181 255
         if ($LASTEXITCODE -ne 0) { throw 'Stored rectangle pixels do not match the owned desktop source' }
         if (![PaColdPointer]::Pinned($id,$paper) -or [PaColdPointer]::Frame($paper).ToString() -ne $frame) { throw 'Screenshot changed paper position, size, or topmost' }
-        Note ('SCREEN REGION: normal EXE, owned real mouse selection {0}x{1}; 4 stored source quadrants & opaque screen alpha verified; framed paper unchanged; one mouse-up to composed thumbnail {2:N1} ms' -f $w,$h,$smallPaint)
+        Note ('SCREEN REGION: normal EXE, owned real mouse selection {0}x{1}; 4 stored source quadrants & opaque screen alpha verified; framed paper unchanged; mouse-up to native restoration {2:N1} ms and sampled composition {3:N1} ms' -f $w,$h,$restoreTime,$smallPaint)
 
         foreach($mode in @('escape','lost-capture','global-hide')){
             $before=[IO.File]::ReadAllText($doc)
@@ -1783,7 +1836,7 @@ make(3840,2160,[33,172,217,255],sys.argv[2])
         return $true
     }finally{
         if([PaColdPointer]::Held()){[PaColdPointer]::Button($false)}
-        foreach($k in @(0x1b,0xa2,0x23,0x56)){if([PaColdPointer]::KeyHeld($k)){[PaColdPointer]::Key($k,$false)}}
+        foreach($k in @(0x1b,0xa2,0x23)){if([PaColdPointer]::KeyHeld($k)){[PaColdPointer]::Key($k,$false)}}
         if($pattern){
             try{[PaColdPointer]::ProvideClipboard($pattern.Hwnd,'clear',$null,'')}catch{}
             $pattern.Dispose()
