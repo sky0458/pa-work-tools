@@ -768,7 +768,7 @@ function Test-Notes([string]$Exe) {
     [IO.File]::WriteAllText($md,$before)
     [IO.File]::WriteAllText((Join-Path $drafts "$normal.md"),'ordinary')
     $pic = Join-Path $files 'source.png'
-    [IO.File]::WriteAllBytes($pic,[Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jAFsAAAAASUVORK5CYII='))
+    [IO.File]::WriteAllBytes($pic,[Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGMIbjxKEmIY1TCqYfhqAAD9r5kQSWt3vwAAAABJRU5ErkJggg=='))
     $hash = (Get-FileHash -LiteralPath $pic -Algorithm SHA256).Hash
     $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
     $psi.UseShellExecute=$false

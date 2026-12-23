@@ -395,6 +395,14 @@ impl Document {
         let selection = self.selection.clone();
         if !selection.is_empty() { return self.replace(selection, ""); }
         let at = projection.view_at(selection.start);
+        if let Some((image,_)) = projection.images().find(|(image, span)| {
+            if backward { at == span.end && selection.start >= image.source.end }
+            else { at == span.start && selection.start <= image.source.start }
+        }) {
+            // A following combining mark must not be joined to the projected U+FFFC.
+            // Delete exactly the source of the adjacent image, not its neighboring text.
+            return self.replace(image.source.clone(), "");
+        }
         let range = if backward { previous_grapheme(&projection.text, at)..at }
             else { at..next_grapheme(&projection.text, at) };
         if range.is_empty() { return false; }
@@ -467,11 +475,18 @@ pub fn char_boundary(text: &str, mut offset: usize) -> usize {
     offset
 }
 
+pub fn grapheme_boundary(text: &str, byte: usize) -> bool {
+    let at = char_boundary(text,byte);
+    at==byte && unicode_segmentation::GraphemeCursor::new(at,text.len(),true)
+        .is_boundary(text,0).unwrap_or(false)
+}
 pub fn previous_grapheme(text: &str, byte: usize) -> usize {
-    text.grapheme_indices(true).take_while(|(n, _)| *n < byte).last().map_or(0, |(n, _)| n)
+    unicode_segmentation::GraphemeCursor::new(char_boundary(text,byte),text.len(),true)
+        .prev_boundary(text,0).ok().flatten().unwrap_or(0)
 }
 pub fn next_grapheme(text: &str, byte: usize) -> usize {
-    text.grapheme_indices(true).find(|(n, _)| *n > byte).map_or(text.len(), |(n, _)| n)
+    unicode_segmentation::GraphemeCursor::new(char_boundary(text,byte),text.len(),true)
+        .next_boundary(text,0).ok().flatten().unwrap_or(text.len())
 }
 pub fn bytes_at_utf16(text: &str, target: usize) -> usize {
     let mut count = 0;
@@ -514,6 +529,18 @@ mod tests {
             assert!(doc.undo(true));
             assert_eq!(doc.text(), "甲  乙\n\n![再用](../assets/a.png)");
         }
+    }
+
+    #[test]
+    fn next_to_an_image_does_not_delete_a_neighboring_combining_character() {
+        let source = "甲![图](../assets/fig.png)\u{0301}乙";
+        let (view,span) = image(source);
+        let mut doc = Document::new(source.into());
+        doc.move_to(span.start,false);
+        assert!(doc.delete(&view,false));
+        assert_eq!(doc.text(),"甲\u{0301}乙");
+        assert!(doc.undo(false));
+        assert_eq!(doc.text(),source);
     }
 
     #[test]

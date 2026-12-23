@@ -17,13 +17,13 @@ pub(crate) mod prefs;
 mod workspace;
 
 use anyhow::{anyhow, ensure, Result};
-use gpui::{px,size,App,AsyncApp,Bounds,WindowHandle};
+use gpui::{px,size,App,AppContext,AsyncApp,Bounds,WindowHandle};
 use std::{cell::RefCell,collections::{BTreeMap,BTreeSet},path::PathBuf,rc::Rc,
     sync::{Arc,atomic::{AtomicU64,Ordering}},time::{Duration,Instant}};
 use uuid::Uuid;
 use crate::desk::Desk;
 use self::{bar::{Bar,Data},editor::NoteView,prefs::{Frame,Location,Prefs},
-    workspace::{Catalog,ImageSize,Paper,Visibility,Workspace,MAX_VISIBLE}};
+    workspace::{Catalog,ImageSize,Meta,Paper,Visibility,Workspace,MAX_VISIBLE}};
 
 #[derive(Clone,Copy)]
 pub enum Picker { Create, Open, Backup }
@@ -184,7 +184,7 @@ impl Controller{
             let api=self.handle.clone();
             let bar=cx.open_window(native::options(initial,native::Role::Bar),move|win,cx|{
                 win.set_window_title("PA Work Tools · 便签工具栏");
-                cx.new(|cx|{
+                cx.new(|cx:&mut gpui::Context<Bar>|{
                     let hwnd=native::raw(win).unwrap_or_default();
                     let notify=api.clone();
                     let ready=native::install(hwnd,native::Role::Bar,move|frame|notify.send(Command::BarFrame(frame))).is_ok()
@@ -324,7 +324,7 @@ impl Controller{
         let alpha=self.preview.unwrap_or(self.prefs.opacity);
         let opened=cx.open_window(native::options(initial,native::Role::Note),move|win,cx|{
             win.set_window_title("PA Work Tools · 独立便签");
-            cx.new(|cx|{
+            cx.new(|cx:&mut gpui::Context<NoteView>|{
                 let raw=native::raw(win).unwrap_or_default();
                 let move_api=api.clone();
                 let ready=native::install(raw,native::Role::Note,move|frame|move_api.send(Command::NoteFrame(ws,id,frame))).is_ok()
@@ -364,9 +364,10 @@ impl Controller{
             if !self.eager(){break;}
             let alpha=self.preview.unwrap_or(self.prefs.opacity);
             let _=window.update(cx,|note,win,cx|{
+                let adjust_z=note.meta.pinned!=meta.pinned || !note.visible;
                 note.apply_meta(meta.clone(),cx);
                 note.set_opacity(alpha,cx);
-                native::top(note.raw_hwnd,meta.pinned);
+                if adjust_z{native::top(note.raw_hwnd,meta.pinned);}
                 let requested=focus==Some(id);
                 if !note.visible || requested{
                     note.visible=true;
@@ -575,6 +576,8 @@ impl Controller{
                 self.resize_bar(cx,true);
                 let screens=rolan_platform_windows::monitors::enumerate();
                 let opacity=self.preview.unwrap_or(self.prefs.opacity);
+                let contrast=native::high_contrast();
+                let alpha=native::transparency();
                 let current=self.ws.as_ref().map(|ws|ws.catalog.id);
                 for (index,(id,window)) in self.windows.iter().enumerate(){
                     let saved=current.and_then(|w|self.prefs.note_frames.get(&w)).and_then(|map|map.get(id));
@@ -586,8 +589,7 @@ impl Controller{
                         if offscreen { if let Some(rect)=native::place_note(&screens,saved,index,self.bar_screen.as_deref()){
                             native::set_bounds(note.raw_hwnd,rect);
                         }}
-                        w.set_background_appearance(if native::transparency(){gpui::WindowBackgroundAppearance::Transparent}
-                            else{gpui::WindowBackgroundAppearance::Opaque});
+                        note.appearance(contrast,alpha,w,c);
                         note.set_opacity(opacity,c);c.notify();
                     });
                 }

@@ -32,14 +32,14 @@ pub struct Painted {
 }
 
 impl Layout {
-    pub fn build(p: &Projection, rev: u64, width: Pixels, meta: &Meta, ink: Hsla,
+    pub fn build(p: &Projection, rev: u64, width: Pixels, meta: &Meta, ink: Hsla, high: bool,
         mut dimensions: impl FnMut(&str) -> Option<f32>, win: &Window) -> Self {
         let available = (width - px(INSET*2.)).max(px(1.));
         let mut out = Layout { rows: Vec::new(), height: px(INSET), width, revision: rev };
         let mut cursor = 0;
         for (image,range) in p.images() {
             // Each image occupies one scannable row. Surrounding text still has exact adjacent caret stops.
-            if cursor < range.start { out.text(p,cursor..range.start,available,ink,win); }
+            if cursor < range.start { out.text(p,cursor..range.start,available,ink,high,win); }
             let mode = meta.image_sizes.get(&image.key).copied().unwrap_or_default();
             let aspect = dimensions(&image.target);
             let image_width = if mode==ImageSize::Compact { available.min(px(166.)) } else { available };
@@ -57,13 +57,13 @@ impl Layout {
             cursor = range.end;
         }
         if cursor < p.text.len() || cursor == 0 || p.text.ends_with('\n') {
-            out.text(p,cursor..p.text.len(),available,ink,win);
+            out.text(p,cursor..p.text.len(),available,ink,high,win);
         }
         out.height += px(INSET);
         out
     }
 
-    fn text(&mut self, p: &Projection, range: Range<usize>, width: Pixels, ink: Hsla, win: &Window) {
+    fn text(&mut self, p: &Projection, range: Range<usize>, width: Pixels, ink: Hsla, high: bool, win: &Window) {
         let mut at=range.start;
         for text in p.text[range].split('\n') {
             let mut start=at;
@@ -71,7 +71,7 @@ impl Layout {
             loop {
                 // Bound a single shaper job even when pasting an extremely long unbroken line.
                 let stop = document::char_boundary(&p.text,(start+6144).min(end));
-                self.one_text(p,start..stop,width,ink,win);
+                self.one_text(p,start..stop,width,ink,high,win);
                 if stop>=end { break; }
                 start=stop;
             }
@@ -79,7 +79,7 @@ impl Layout {
         }
     }
 
-    fn one_text(&mut self,p:&Projection,range:Range<usize>,width:Pixels,ink:Hsla,win:&Window){
+    fn one_text(&mut self,p:&Projection,range:Range<usize>,width:Pixels,ink:Hsla,high:bool,win:&Window){
         let mut runs=Vec::new();
         let mut heading=false;
         let i=p.pieces.partition_point(|piece|piece.view.end<=range.start);
@@ -94,7 +94,7 @@ impl Layout {
             if kind & document::ITALIC != 0 {font.style=FontStyle::Italic;}
             if kind & (document::TABLE|document::CODE) != 0 {font.family="Consolas".into();}
             let mut color=ink;
-            if kind & document::LINK != 0 && !super::native::high_contrast(){ color=gpui::rgb(0x185c92).into(); }
+            if kind & document::LINK != 0 && !high{ color=gpui::rgb(0x185c92).into(); }
             runs.push(TextRun {len:hi-lo,font,color,background_color:None,underline:None,strikethrough:None});
         }
         let font_size=if heading {17.} else {14.};

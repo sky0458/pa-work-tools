@@ -31,12 +31,13 @@ thread_local! {
 fn screen_coords(l: isize) -> (i32, i32) { (l as i16 as i32, (l >> 16) as i16 as i32) }
 
 pub fn high_contrast() -> bool {
-    let mut mode = HIGHCONTRASTW { cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
-        dwFlags: 0, lpszDefaultScheme: std::ptr::null_mut() };
-    unsafe {
-        SystemParametersInfoW(SPI_GETHIGHCONTRAST, mode.cbSize, (&mut mode as *mut HIGHCONTRASTW).cast(), 0) != 0 &&
-            mode.dwFlags & HCF_HIGHCONTRASTON != 0
-    }
+    // Mirror the read-only HIGHCONTRASTW layout already used by the native host.
+    #[repr(C)]
+    struct Contrast { size: u32, flags: u32, scheme: *mut u16 }
+    let mut mode = Contrast {size: std::mem::size_of::<Contrast>() as u32,
+        flags: 0, scheme: std::ptr::null_mut()};
+    unsafe {SystemParametersInfoW(SPI_GETHIGHCONTRAST,mode.size,std::ptr::from_mut(&mut mode).cast(),0)!=0
+        && mode.flags & 1 != 0}
 }
 pub fn transparency() -> bool {
     let mut composed = 0;

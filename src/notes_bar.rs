@@ -140,6 +140,7 @@ impl Bar {
     fn key(&mut self,event:&KeyDownEvent,win:&mut Window,cx:&mut Context<Self>){
         match (event.keystroke.modifiers.control,event.keystroke.key.as_str()){
             (true,"n")=>self.handle.send(Command::New(self.group())),
+            (_,"tab")=>if event.keystroke.modifiers.shift{win.focus_prev(cx);}else{win.focus_next(cx);},
             (false,"escape") if self.form.is_some()=>{self.form=None;cx.notify();},
             (false,"escape") if self.pane!=Pane::Closed=>self.set_pane(Pane::Closed,win,cx),
             (false,"escape")=>self.handle.send(Command::Collapse),
@@ -168,7 +169,7 @@ impl Bar {
             let label=if Some(id)==self.data.prefs.current{
                 self.data.catalog.as_ref().map(|c|c.name.clone()).unwrap_or_else(||folder_label(&loc.path))
             }else{folder_label(&loc.path)};
-            list=list.child(div().id(("notes-location",gpui::SharedString::from(id.to_string()))).child(
+            list=list.child(div().id(gpui::SharedString::from(format!("notes-location-{id}"))).child(
                 button("notes-change-ws",label,cx,move|s,_,_|s.handle.send(Command::Switch(id)))));
         }
         div().flex_1().min_h_0().flex().flex_col().gap_2()
@@ -217,7 +218,7 @@ impl Bar {
         if let Some(ws)=&self.data.catalog{
             for (&id,name) in &ws.groups{
                 let label=if self.filter==Filter::Group(id){format!("▸ {name}")}else{name.clone()};
-                groups=groups.child(div().id(("notes-filter-group",gpui::SharedString::from(id.to_string()))).flex_none()
+                groups=groups.child(div().id(gpui::SharedString::from(format!("notes-filter-group-{id}"))).flex_none()
                     .child(button("notes-filter",label,cx,move|s,_,c|s.filter(Filter::Group(id),c))));
             }
         }
@@ -279,7 +280,7 @@ impl Bar {
         let mut groups=div().id("notes-move-groups").flex().overflow_x_scroll().h(px(27.)).gap_1();
         if let Some(ws)=self.data.catalog.as_ref(){
             for (&group,label) in &ws.groups{
-                groups=groups.child(div().id(("move-group",gpui::SharedString::from(group.to_string()))).flex_none()
+                groups=groups.child(div().id(gpui::SharedString::from(format!("move-group-{group}"))).flex_none()
                     .child(button("notes-move-selected",format!("移到 {label}"),cx,move|s,_,_|{
                         if let Some(ws)=s.ws(){s.handle.send(Command::Mutate(ws,id,Mutation::Group(Some(group))));}
                     })));

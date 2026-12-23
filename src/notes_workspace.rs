@@ -139,7 +139,11 @@ fn local_root(path: &Path) -> Result<()> {
     {
         use std::os::windows::ffi::OsStrExt;
         use std::path::Prefix;
-        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, DRIVE_FIXED, DRIVE_REMOVABLE};
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        // GetDriveTypeW return values from winbase.h; don't import the unrelated
+        // WindowsProgramming module into the shipping Windows feature set.
+        const DRIVE_FIXED: u32 = 3;
+        const DRIVE_REMOVABLE: u32 = 2;
         let Some(Component::Prefix(prefix)) = path.components().next() else {
             bail!("不支持网络工作区");
         };

@@ -6,7 +6,6 @@ use gpui::{canvas, div, img, point, prelude::*, px, rgb, Bounds, ClipboardEntry,
 use std::{cell::{Cell, RefCell}, collections::BTreeSet, ops::Range, path::PathBuf, rc::Rc,
     sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 use uuid::Uuid;
-use unicode_segmentation::UnicodeSegmentation;
 
 use super::{assets::{self, Picture}, document::{self, Document, ImageRef, Projection},
     layout::{Layout, Painted}, native, prefs::OPACITY_MIN, workspace::{self, ImageSize, Meta, Paper},
@@ -24,6 +23,8 @@ pub struct NoteView {
     pub read_only: bool,
     pub visible: bool,
     pub opacity: u8,
+    high_contrast: bool,
+    paper_alpha: bool,
     doc: Document,
     persisted: String,
     projection: Rc<Projection>,
@@ -54,6 +55,7 @@ impl NoteView {
         let projection=Rc::new(doc.project());
         let recovery=recovery.filter(|draft|draft!=&text);
         Self{ws,id,root,app_root,commands,io,meta,raw_hwnd,read_only,visible:false,opacity,
+            high_contrast:native::high_contrast(),paper_alpha:native::transparency(),
             doc,persisted:text,projection,shape_epoch:1,painted:Rc::new(RefCell::new(None)),
             scroll:Rc::new(Cell::new(px(0.))),follow:Rc::new(Cell::new(false)),focus:cx.focus_handle(),
             drag:false,hover:None,preview:None,requested:BTreeSet::new(),generation:Arc::new(AtomicU64::new(1)),
@@ -69,6 +71,14 @@ impl NoteView {
     }
     pub fn set_opacity(&mut self,opacity:u8,cx:&mut Context<Self>){
         if self.opacity!=opacity{self.opacity=opacity;cx.notify();}
+    }
+    pub fn appearance(&mut self, high:bool, alpha:bool, win:&mut Window, cx:&mut Context<Self>){
+        if (high,alpha)==(self.high_contrast,self.paper_alpha){return;}
+        self.high_contrast=high;
+        self.paper_alpha=alpha;
+        self.shape_epoch=self.shape_epoch.wrapping_add(1);
+        win.set_background_appearance(if alpha{WindowBackgroundAppearance::Transparent}else{WindowBackgroundAppearance::Opaque});
+        cx.notify();
     }
     pub fn hide(&mut self,cx:&mut Context<Self>){
         if self.visible{
@@ -194,7 +204,7 @@ impl NoteView {
         let index=document::char_boundary(&self.projection.text,index);
         let left=document::previous_grapheme(&self.projection.text,index);
         let right=document::next_grapheme(&self.projection.text,index);
-        let take=if self.projection.text.grapheme_indices(true).any(|(n,_)|n==index) || index==self.projection.text.len(){index}
+        let take=if document::grapheme_boundary(&self.projection.text,index){index}
             else{[left,right].into_iter().min_by(|a,b|{
                 let score=|i|paint.bounds(i..i).map_or(f32::INFINITY,|r|f32::from(r.origin.x-p.x).abs()+f32::from(r.origin.y-p.y).abs());
                 score(*a).total_cmp(&score(*b))
@@ -331,11 +341,13 @@ impl NoteView {
 
     fn save_as(&self,cx:&mut Context<Self>){
         let text=self.doc.committed();
+        let revision=self.doc.revision;
         cx.spawn(async move|editor,cx|{
             let Some(file)=rfd::AsyncFileDialog::new().set_file_name("便签恢复稿.md").add_filter("Markdown",&["md"]).save_file().await else{return;};
             let path=file.path().to_owned();
             let result=cx.background_executor().spawn(async move{crate::store::atomic_new(&path,text.as_bytes())}).await;
             let _=editor.update(cx,|note,cx|{
+                if result.is_ok() && note.doc.revision==revision{note.recoverable=true;}
                 note.problem=Some(if result.is_ok(){"已另存 Markdown 原文。"}else{"另存失败，未覆盖已有文件。"}.into());
                 cx.notify();
             });
@@ -346,7 +358,12 @@ impl NoteView {
         let key=event.keystroke.key.as_str();
         let mods=event.keystroke.modifiers;
         if key=="escape" && self.preview.take().is_some(){self.focus(win,cx);cx.notify();cx.stop_propagation();return;}
-        if !self.focus.is_focused(win) || self.doc.composing(){return;}
+        if self.doc.composing(){return;}
+        if key=="tab"{
+            if mods.shift{win.focus_prev(cx);}else{win.focus_next(cx);}
+            cx.stop_propagation();return;
+        }
+        if !self.focus.is_focused(win){return;}
         let old_literal=self.doc.literal.clone();
         let mut changed=false;
         match (mods.control,key){
@@ -407,14 +424,14 @@ impl NoteView {
     }
 
     fn theme(&self)->(Hsla,Hsla,Hsla,Hsla,Hsla) {
-        if native::high_contrast(){
-            return (rgb(0xffffff).into(),rgb(0x000000).into(),rgb(0x000000).into(),rgb(0x9ed3ff).into(),rgb(0xe6e6e6).into());
+        if self.high_contrast{
+            return (rgb(0xffffff).into(),rgb(0xffffff).into(),rgb(0x000000).into(),rgb(0x9ed3ff).into(),rgb(0xe6e6e6).into());
         }
         let (paper,strip)=match self.meta.paper{
             Paper::Yellow=>(0xfff6cf,0xf2dea0),Paper::Blue=>(0xeaf4ff,0xc8deef),Paper::Green=>(0xf0f8d7,0xd9e9b9),
             Paper::Rose=>(0xffedf0,0xf0cdd5),Paper::Plain=>(0xf8f7f4,0xe2ddd2),
         };
-        let alpha=if native::transparency(){f32::from(self.opacity.clamp(OPACITY_MIN,100))/100.}else{1.};
+        let alpha=if self.paper_alpha{f32::from(self.opacity.clamp(OPACITY_MIN,100))/100.}else{1.};
         (rgb(paper).opacity(alpha).into(),rgb(strip).into(),rgb(0x282519).into(),
             rgb(0xabc9ee).into(),rgb(0xeee6cc).into())
     }
@@ -450,7 +467,7 @@ impl Render for NoteView{
         let previous=self.painted.clone();
         let scroll=self.scroll.clone();
         let follow=self.follow.clone();
-        let mut body=div().id("notes-editor").track_focus(&focus).relative().flex_1().min_h_0().w_full()
+        let mut body=div().id("notes-editor").tab_index(0).track_focus(&focus).relative().flex_1().min_h_0().w_full()
             .overflow_hidden().cursor(gpui::CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left,cx.listener(Self::pointer_down))
             .on_mouse_move(cx.listener(Self::pointer_move))
@@ -468,7 +485,7 @@ impl Render for NoteView{
                     let cached=previous.borrow();
                     let prior=cached.as_ref().filter(|old|old.layout.width==bounds.size.width && old.layout.revision==note.shape_epoch);
                     let layout=prior.map(|old|old.layout.clone()).unwrap_or_else(||Rc::new(Layout::build(
-                        &note.projection,note.shape_epoch,bounds.size.width,&note.meta,ink,
+                        &note.projection,note.shape_epoch,bounds.size.width,&note.meta,ink,note.high_contrast,
                         |target|note.io.get(note.ws,target).flatten().map(|i|i.width as f32/i.height.max(1) as f32),win)));
                     let max=(layout.height-bounds.size.height).max(px(0.));
                     let mut offset=scroll.get().clamp(px(0.),max);
@@ -483,19 +500,23 @@ impl Render for NoteView{
                     Painted{layout,area:bounds,scroll:offset}
                 },
                 move |bounds,frame,win,app|{
-                    let note=painter.read(app);
-                    let active=note.focus.is_focused(win);
-                    let selected=if active||note.hover.is_some(){note.projection.view_range(note.doc.selection.clone())}else{0..0};
-                    let marked=note.doc.marked().map(|range|note.projection.view_range(range));
-                    let caret=(active && selected.is_empty() && note.preview.is_none()).then(||note.projection.view_at(note.doc.cursor()));
-                    frame.draw(selected,marked,caret,(selection,ink,placeholder),|asset|note.io.get(note.ws,asset).flatten(),win,app);
-                    let targets: Vec<_>=frame.visible_images().filter(|img|!note.requested.contains(&img.target)&&note.io.get(note.ws,&img.target).is_none())
-                        .map(|img|img.target.clone()).take(4).collect();
+                    let (selected,marked,caret,targets,focus,io,workspace)={
+                        let note=painter.read(app);
+                        let active=note.focus.is_focused(win);
+                        let selected=if active||note.hover.is_some(){note.projection.view_range(note.doc.selection.clone())}else{0..0};
+                        let marked=note.doc.marked().map(|range|note.projection.view_range(range));
+                        let caret=(active && selected.is_empty() && note.preview.is_none()).then(||note.projection.view_at(note.doc.cursor()));
+                        let targets:Vec<_>=frame.visible_images()
+                            .filter(|img|!note.requested.contains(&img.target)&&note.io.get(note.ws,&img.target).is_none())
+                            .map(|img|img.target.clone()).take(4).collect();
+                        (selected,marked,caret,targets,note.focus.clone(),note.io.clone(),note.ws)
+                    };
+                    frame.draw(selected,marked,caret,(selection,ink,placeholder),|asset|io.get(workspace,asset).flatten(),win,app);
                     if !targets.is_empty(){
                         let weak=painter.downgrade();
                         app.defer(move|app|{let _=weak.update(app,|note,cx|for target in targets{note.request_image(target,cx);});});
                     }
-                    win.handle_input(&note.focus,ElementInputHandler::new(bounds,painter.clone()),app);
+                    win.handle_input(&focus,ElementInputHandler::new(bounds,painter.clone()),app);
                     *computed.borrow_mut()=Some(frame);
                 }
             ).size_full());
