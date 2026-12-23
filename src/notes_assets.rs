@@ -101,3 +101,22 @@ pub fn imports(root: &Path, paths: Vec<PathBuf>) -> (Vec<String>, usize) {
     }
     (references,failed)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn smaller_preview_and_exact_original_copy() {
+        let scratch=tempfile::tempdir().unwrap();
+        let workspace=super::super::workspace::Workspace::create(scratch.path().join("images")).unwrap();
+        let mut png=Cursor::new(Vec::new());
+        DynamicImage::new_rgba8(96,48).write_to(&mut png,ImageFormat::Png).unwrap();
+        let original_bytes=png.into_inner();
+        let relative=import_bytes(&workspace.root,&original_bytes).unwrap();
+        assert!(relative.starts_with("../assets/"));
+        let thumb=thumbnail(&workspace.root,&relative,32).unwrap();
+        assert_eq!((thumb.width,thumb.height),(32,16));
+        assert_eq!(original(&workspace.root,&relative).unwrap().bytes,original_bytes);
+        assert!(thumbnail(&workspace.root,"https://example.invalid/not-a-local.png",32).is_err());
+    }
+}

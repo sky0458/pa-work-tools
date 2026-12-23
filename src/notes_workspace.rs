@@ -459,6 +459,23 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn exclusive_editor_lock_preserves_original_and_can_leave_recovery() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let scratch=tempfile::tempdir().unwrap();
+        let mut workspace=Workspace::create(scratch.path().join("locked")).unwrap();
+        let id=workspace.new_note(None).unwrap();
+        save_note(&workspace.root,id,"","original").unwrap();
+        let path=note_path(&workspace.root,id).unwrap();
+        let held=OpenOptions::new().read(true).share_mode(0).open(path).unwrap();
+        assert!(save_note(&workspace.root,id,"original","draft").is_err());
+        save_recovery(scratch.path(),workspace.catalog.id,id,"draft").unwrap();
+        drop(held);
+        assert_eq!(read_note(&workspace.root,id).unwrap(),"original");
+        assert_eq!(pending_recovery(scratch.path(),workspace.catalog.id,id).unwrap().as_deref(),Some("draft"));
+    }
+
+    #[test]
     fn no_silent_reinitialization_or_escaping_asset() {
         let temp = tempfile::tempdir().unwrap();
         let mut ws = Workspace::create(temp.path().join("test")).unwrap();

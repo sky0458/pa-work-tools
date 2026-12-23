@@ -36,10 +36,19 @@ pub struct Runtime {
     pub wheel: Option<crate::wheel::Wheel>,
 }
 
-fn rebind(manager: &mut dyn HotkeyManager, before: &Bindings, after: &Bindings) -> Result<()> {
+fn register_for(manager:&mut WindowsHotkeyManager,binding:HotkeyBinding,key:rolan_core::model::Hotkey,
+    action:&str)->Result<(),rolan_platform::HotkeyError>{
+    if action==crate::notes::prefs::ACTION {manager.register_notes(binding,key)}
+    else{manager.register(binding,key)}
+}
+
+fn rebind(manager: &mut WindowsHotkeyManager, before: &Bindings, after: &Bindings) -> Result<()> {
     shortcuts::replace(before, after, |add, key| {
-        let binding = HotkeyBinding::Item(rolan_core::model::Id::from_raw(key.display()));
-        if add { manager.register(binding,key)?; } else { manager.unregister(&binding); }
+        let binding=HotkeyBinding::Item(rolan_core::model::Id::from_raw(key.display()));
+        let id=key.modifiers<<16|key.vk_code;
+        // A rollback acquire is also validated in its original action's scope.
+        let action=after.get(&id).or_else(||before.get(&id)).map_or("",|(_,action)|action.as_str());
+        if add{register_for(manager,binding,key,action)?;}else{manager.unregister(&binding);}
         Ok(())
     })
 }
@@ -142,7 +151,7 @@ impl Desk {
                     if s.bound.contains_key(&id) {
                         continue;
                     }
-                    if let Err(e) = self.hotkeys.lock().unwrap().register(HotkeyBinding::Item(rolan_core::model::Id::from_raw(key.display())),key) {
+                    if let Err(e) = register_for(&mut *self.hotkeys.lock().unwrap(),HotkeyBinding::Item(rolan_core::model::Id::from_raw(key.display())),key,&action) {
                         problems.push(format!("{action} 快捷键未注册：{e}"));
                     } else {
                         s.bound.insert(id, (key, action));
@@ -194,7 +203,7 @@ impl Desk {
         for (id,(key,action)) in keep {
             if desired.get(&id)!=Some(&(key,action.clone())) {continue;}
             let binding=HotkeyBinding::Item(rolan_core::model::Id::from_raw(key.display()));
-            if let Err(e)=manager.register(binding,key){errors.push(format!("{action}：{e}"));}
+            if let Err(e)=register_for(&mut *manager,binding,key,&action){errors.push(format!("{action}：{e}"));}
             else{state.bound.insert(id,(key,action));}
         }
         ensure!(errors.is_empty(),"部分原快捷键被占用，未改配置：{}",errors.join("；"));
@@ -509,6 +518,43 @@ mod tests {
         assert!(d.save(changed,0,false).is_err(),"real RegisterHotKey conflict must reject save");
         assert_eq!(d.hotkeys.lock().unwrap().active_bindings()[0].1,original);
         assert_eq!(Settings::load(dir.path()).unwrap(),first);
+    }
+
+    #[test]
+    fn notes_can_rebind_and_restart_without_changing_host_settings() {
+        use crate::notes::prefs::Prefs;
+        let fixture=tempfile::tempdir().unwrap();
+        let mut host=Settings::default();
+        host.keys.clear();
+        host.save(fixture.path()).unwrap();
+        let host_bytes=std::fs::read(fixture.path().join("settings.json")).unwrap();
+        let first=shortcuts::parse("Ctrl+Alt+Shift+F6").unwrap();
+        let second=shortcuts::parse("Ctrl+Alt+Shift+F7").unwrap();
+        let mut peer=WindowsHotkeyManager::new();
+        let peer_id=HotkeyBinding::Item(rolan_core::model::Id::from_raw("owned-notes-test"));
+        {
+            let desk=Desk::start(fixture.path().to_owned(),false);
+            let mut pref=Prefs{enabled:true,hotkey:first.display(),..Prefs::default()};
+            desk.set_notes_prefs(pref.clone(),true).unwrap();
+            assert!(desk.hotkeys.lock().unwrap().active_bindings().iter().any(|(_,key)|*key==first));
+            peer.register(peer_id.clone(),second).unwrap();
+            let saved=Prefs::load(fixture.path()).unwrap();
+            pref.hotkey=second.display();
+            assert!(desk.set_notes_prefs(pref.clone(),true).is_err());
+            assert_eq!(Prefs::load(fixture.path()).unwrap(),saved);
+            assert!(desk.hotkeys.lock().unwrap().active_bindings().iter().any(|(_,key)|*key==first));
+            peer.release_for_capture().unwrap();
+            desk.set_notes_prefs(pref,true).unwrap();
+            peer.register(peer_id.clone(),first).expect("old global registration must actually be released");
+        }
+        let restarted=Desk::start(fixture.path().to_owned(),false);
+        restarted.activate(false);
+        assert!(restarted.hotkeys.lock().unwrap().active_bindings().iter().any(|(_,key)|*key==second));
+        let mut cleared=Prefs::load(fixture.path()).unwrap();
+        cleared.hotkey.clear();
+        restarted.set_notes_prefs(cleared,true).unwrap();
+        assert!(restarted.hotkeys.lock().unwrap().active_bindings().is_empty());
+        assert_eq!(std::fs::read(fixture.path().join("settings.json")).unwrap(),host_bytes);
     }
 
     #[test]

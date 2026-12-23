@@ -367,7 +367,7 @@ impl NoteView {
         let old_literal=self.doc.literal.clone();
         let mut changed=false;
         match (mods.control,key){
-            (true,"n")=>self.commands.send(Command::New(None)),
+            (true,"n")=>self.commands.send(Command::New(self.meta.group)),
             (true,"a")=>self.doc.select(0..self.doc.text().len(),false),
             (true,"c"|"x")=>{
                 if let Some(pic)=self.selected_image().filter(|_|key=="c"){
@@ -486,7 +486,7 @@ impl Render for NoteView{
                     let prior=cached.as_ref().filter(|old|old.layout.width==bounds.size.width && old.layout.revision==note.shape_epoch);
                     let layout=prior.map(|old|old.layout.clone()).unwrap_or_else(||Rc::new(Layout::build(
                         &note.projection,note.shape_epoch,bounds.size.width,&note.meta,ink,note.high_contrast,
-                        |target|note.io.get(note.ws,target).flatten().map(|i|i.width as f32/i.height.max(1) as f32),win)));
+                        |target|note.io.get(note.ws,target).flatten().map(|i|i.width as f32/i.height.max(1) as f32),cached.as_ref().map(|x|x.layout.as_ref()),win)));
                     let max=(layout.height-bounds.size.height).max(px(0.));
                     let mut offset=scroll.get().clamp(px(0.),max);
                     if follow.replace(false){

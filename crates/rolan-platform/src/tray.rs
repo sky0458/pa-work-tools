@@ -156,7 +156,7 @@ mod tests {
     #[test]
     fn menu_matches_prd() {
         let labels: Vec<&str> = TrayCommand::MENU.iter().map(|c| c.label()).collect();
-        assert_eq!(labels, vec!["显示工作台","快速启动","远程浮窗 · 显示 / 隐藏","返回本机桌面","保持唤醒 · 继续 / 暂停","罗技设备","设置", "打开数据目录", "重启", "退出"]);
+        assert_eq!(labels, vec!["显示工作台","快速启动","远程浮窗 · 显示 / 隐藏","返回本机桌面","保持唤醒 · 继续 / 暂停","罗技设备","设置", "打开数据目录", "便签 · 显示", "便签 · 隐藏全部（含固定）", "重启", "退出"]);
     }
 
     #[test]

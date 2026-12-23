@@ -123,6 +123,13 @@ impl Hotkey {
         None
     }
 
+    /// Explicit Notes entry policy. Never grab Shift+letters, navigation or a
+    /// debugger-reserved key merely to support the Sticky Notes default.
+    pub fn notes_registration_error(self) -> Option<&'static str> {
+        if self.modifiers == MOD_SHIFT && (vk::F1..vk::F12).contains(&self.vk_code) { None }
+        else { self.registration_error() }
+    }
+
     /// 人类可读表示，如 `Alt+Space`、`Ctrl+Shift+F1`。
     pub fn display(self) -> String {
         let mut parts: Vec<&str> = Vec::with_capacity(5);

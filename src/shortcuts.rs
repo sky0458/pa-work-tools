@@ -7,7 +7,11 @@ impl NativeKey for Shortcut { fn id(&self) -> u32 { self.modifiers << 16 | self.
 
 pub type Bindings = BTreeMap<u32, (Shortcut, String)>;
 
-pub fn parse(input: &str) -> Result<Shortcut> {
+pub fn parse(input: &str) -> Result<Shortcut> { parse_for(input, false) }
+
+pub fn parse_notes(input: &str) -> Result<Shortcut> { parse_for(input, true) }
+
+fn parse_for(input: &str, notes: bool) -> Result<Shortcut> {
     ensure!(input.is_ascii() && input.len() <= 70, "快捷键格式无效");
     let upper = input.to_ascii_uppercase();
     let mut parts: Vec<_> = upper.split('+').map(str::trim).collect();
@@ -39,7 +43,7 @@ pub fn parse(input: &str) -> Result<Shortcut> {
     let canonical = format!("{}+{key}", mods.into_iter().collect::<Vec<_>>().join("+"));
     let shortcut = Shortcut::parse(&canonical.replace("ARROW", ""))
         .ok_or_else(|| anyhow!("快捷键无效：{input}"))?;
-    if let Some(reason) = shortcut.registration_error() {
+    if let Some(reason) = if notes { shortcut.notes_registration_error() } else { shortcut.registration_error() } {
         bail!("{reason}");
     }
     Ok(shortcut)

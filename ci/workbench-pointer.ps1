@@ -196,6 +196,32 @@ public static class PaColdPointer {
         try { Button(true);held=true;Thread.Sleep(42);Button(false);held=false; }
         finally { if(held) Button(false); }
     }
+    public static void NotesDrag(uint pid,IntPtr hwnd) {
+        OwnerThread(pid,hwnd);
+        uint dpi=GetDpiForWindow(hwnd);
+        if(dpi==0) throw new InvalidOperationException("Notes DPI unavailable");
+        Point p=new Point((int)Math.Round(43*dpi/96.0),(int)Math.Round(21*dpi/96.0));
+        if(!ClientToScreen(hwnd,ref p) || WindowFromPoint(p)!=hwnd || Hint(pid,hwnd,p)!=2 || Held())
+            throw new InvalidOperationException("Fresh Notes title must be owned USER32 HTCAPTION");
+        Rect before=Frame(hwnd);
+        Point end=new Point(p.X+31,p.Y+26);
+        Move(p);
+        Thread.Sleep(32);
+        if(WindowFromPoint(Cursor())!=hwnd || Hint(pid,hwnd,Cursor())!=2)
+            throw new InvalidOperationException("Notes caption ownership changed before press");
+        bool held=false;
+        try {
+            Button(true); held=true; Thread.Sleep(45); Move(end); Thread.Sleep(85); Button(false); held=false;
+        } finally { if(held) Button(false); }
+        var wait=Stopwatch.StartNew();
+        do {
+            var after=Frame(hwnd);
+            if (Math.Abs(before.Left-after.Left)>=8 && Math.Abs(before.Top-after.Top)>=8 &&
+                before.Width==after.Width && before.Height==after.Height) return;
+            Thread.Sleep(8);
+        } while(wait.ElapsedMilliseconds<700);
+        throw new InvalidOperationException("The Notes title did not enter real native mouse movement");
+    }
     public static uint OwnerThread(uint expected, IntPtr hwnd) {
         uint owner;
         uint thread=GetWindowThreadProcessId(hwnd,out owner);
@@ -783,6 +809,11 @@ function Test-Notes([string]$Exe) {
         $id=[uint32]$app.Id
         $workbench=Wait-Owned $app 'PA Work Tools' $false $true
         $barTitle='PA Work Tools · 便签工具栏'
+        $app.Refresh()
+        $privateCommitBefore=$app.PrivateMemorySize64
+        $coldClock=[Diagnostics.Stopwatch]::StartNew()
+        $coldClock.Stop()
+
         if (@([PaColdPointer]::Notes($id)).Count -ne 0 -or [PaColdPointer]::Find($id,$barTitle,$false,$true) -ne [IntPtr]::Zero){
             throw 'Saved notes were exposed before the first user action'
         }
@@ -791,10 +822,13 @@ function Test-Notes([string]$Exe) {
         if ([PaColdPointer]::KeyHeld(0x10) -or [PaColdPointer]::KeyHeld(0x70) -or [PaColdPointer]::KeyHeld(0x11)) {
             throw 'Notes qualification keys already held'
         }
+        $coldClock.Restart()
         [PaColdPointer]::Key(0xa0,$true)
         [PaColdPointer]::Key(0x70,$true)
         $bar=Wait-Owned $app $barTitle $false $true
         Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 2 } 'Shift+F1 did not open the two saved notes'
+        $coldBothVisible=$coldClock.Elapsed.TotalMilliseconds
+
         for ($i=0;$i -lt 3;$i++){
             [PaColdPointer]::Key(0x70,$true)
             Start-Sleep -Milliseconds 35
@@ -813,6 +847,7 @@ function Test-Notes([string]$Exe) {
         }
         [PaColdPointer]::Key(0x70,$false)
         [PaColdPointer]::Key(0xa0,$false)
+        [PaColdPointer]::NotesDrag($id,$pinned)
         [PaColdPointer]::NotesClick($id,$pinned,32,108)
         Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $pinned } 'The pinned Notes editor failed to get actual mouse focus'
         [PaColdPointer]::Key(0x2e,$true)
@@ -835,7 +870,25 @@ function Test-Notes([string]$Exe) {
         if ($saved.notes[$fixed].open -or !$saved.notes[$fixed].pinned -or [IO.File]::ReadAllText($md) -cne $before){
             throw 'Closing did not persist state independently of the fixed note text and pin preference'
         }
-        Note 'NOTES PASS: exact packaged normal entry; no notes on startup, OS-generated Shift+F1 toggled, held key did not repeat, fixed native window remained, a real editor click+Delete+Ctrl+Z restored the original reference and asset, and close did not revive or delete the note.'
+        $warm=[Collections.Generic.List[double]]::new()
+        for ($cycle=0;$cycle -lt 30;$cycle++){
+            [PaColdPointer]::Key(0xa0,$true)
+            try{
+                [PaColdPointer]::Key(0x70,$true)
+                [PaColdPointer]::Key(0x70,$false)
+                Confirm-Condition { ![PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 0 } 'Notes warm collapse did not retire all ordinary windows'
+                $sample=[Diagnostics.Stopwatch]::StartNew()
+                [PaColdPointer]::Key(0x70,$true)
+                [PaColdPointer]::Key(0x70,$false)
+                Confirm-Condition { [PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 1 } 'Notes warm restore lost the ordinary window or revived the closed reference'
+                $warm.Add($sample.Elapsed.TotalMilliseconds)
+            }finally{[PaColdPointer]::Key(0xa0,$false)}
+        }
+        $ordered=@($warm | Sort-Object)
+        $app.Refresh()
+        Note ("NOTES OBSERVED: synth keyboard to checked native visibility, no physical presentation claim; cold-both-ms={0:N1}, warm-30-p50-ms={1:N1}, warm-30-p95-ms={2:N1}, private-commit-before-MiB={3:N2}, private-commit-after-warm-MiB={4:N2}" -f
+            $coldBothVisible,$ordered[14],$ordered[28],($privateCommitBefore/1MB),($app.PrivateMemorySize64/1MB))
+        Note 'NOTES PASS: native caption mouse movement; exact packaged normal entry; no notes on startup, OS-generated Shift+F1 toggled, held key did not repeat, fixed native window remained, a real editor click+Delete+Ctrl+Z restored the original reference and asset, and close did not revive or delete the note.'
         return $true
     } finally {
         foreach ($key in @(0x70,0xa0,0x2e,0x5a,0xa2)){
@@ -1002,7 +1055,8 @@ try {
     $page = Invoke-Case $candidate 'candidate' 'page-header'
     $controls = Invoke-Case $candidate 'candidate' 'controls'
     $keyboard = Invoke-Case $candidate 'candidate' 'hotkey'
-    $notesPassed = Test-Notes $candidate
+    $notesPassed = $false
+    try { $notesPassed = Test-Notes $candidate } catch { Note "NOTES FAIL: $($_.Exception.Message)" }
     $inactive = $true
     foreach ($area in @('top-caption','page-header','body')) {
         $passed = Invoke-Case $candidate 'candidate' $area $true

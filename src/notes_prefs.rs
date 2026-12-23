@@ -77,7 +77,7 @@ impl Prefs {
     }
     pub fn chord(&self) -> Result<Option<Hotkey>> {
         if self.hotkey.trim().is_empty() { return Ok(None); }
-        Ok(Some(crate::shortcuts::parse(&self.hotkey)?))
+        Ok(Some(crate::shortcuts::parse_notes(&self.hotkey)?))
     }
     pub fn active(&self, login_only: bool) -> bool {
         self.enabled && (!login_only || self.login)
@@ -115,6 +115,16 @@ mod tests {
         assert_eq!(Prefs::load(temp.path()).unwrap(), prefs);
         assert_eq!(crate::store::Settings::load(temp.path()).unwrap(), old);
         assert_eq!(std::fs::read(temp.path().join("settings.json")).unwrap(), legacy);
+    }
+
+    #[test]
+    fn shift_function_keys_are_notes_only_without_reserving_typing() {
+        let notes=crate::shortcuts::parse_notes(" shift + f1 ").unwrap();
+        assert_eq!(notes.display(),"Shift+F1");
+        assert!(crate::shortcuts::parse("Shift+F1").is_err());
+        assert!(crate::shortcuts::parse_notes("Shift+A").is_err());
+        assert!(crate::shortcuts::parse_notes("Shift+F12").is_err());
+        assert!(crate::shortcuts::parse_notes("Win+F1").is_err());
     }
 
     #[test]

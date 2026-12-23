@@ -146,9 +146,15 @@ impl Drop for WindowsHotkeyManager {
     }
 }
 
-impl HotkeyManager for WindowsHotkeyManager {
-    fn register(&mut self, binding: HotkeyBinding, hotkey: Hotkey) -> Result<(), HotkeyError> {
-        if let Some(reason) = hotkey.registration_error() {
+impl WindowsHotkeyManager {
+    /// Notes may claim Shift+function keys; everything else uses the normal policy.
+    pub fn register_notes(&mut self, binding: HotkeyBinding, hotkey: Hotkey) -> Result<(), HotkeyError> {
+        self.register_using(binding, hotkey, hotkey.notes_registration_error())
+    }
+
+    fn register_using(&mut self, binding: HotkeyBinding, hotkey: Hotkey,
+        invalid: Option<&'static str>) -> Result<(), HotkeyError> {
+        if let Some(reason) = invalid {
             return Err(HotkeyError::Invalid(format!("{hotkey}：{reason}")));
         }
         if !self.shared.ready.load(Ordering::Acquire) {
@@ -166,6 +172,12 @@ impl HotkeyManager for WindowsHotkeyManager {
         reply_rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .unwrap_or(Err(HotkeyError::Other("热键注册超时".into())))
+    }
+}
+
+impl HotkeyManager for WindowsHotkeyManager {
+    fn register(&mut self, binding: HotkeyBinding, hotkey: Hotkey) -> Result<(), HotkeyError> {
+        self.register_using(binding, hotkey, hotkey.registration_error())
     }
 
     fn unregister(&mut self, binding: &HotkeyBinding) {

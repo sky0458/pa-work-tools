@@ -1,7 +1,7 @@
 //! The same wrapped lines drive painting, caret, mouse hits, and the TSF text extent.
 use gpui::{fill, point, px, size, App, Bounds, ContentMask, Corners, FontStyle, FontWeight, Hsla,
     Pixels, Point, TextAlign, TextRun, Window, WrappedLine};
-use std::{ops::Range, rc::Rc};
+use std::{collections::HashMap, ops::Range, rc::Rc};
 use super::{assets::Picture, document::{self, ImageRef, Projection}, workspace::{ImageSize, Meta}};
 
 const ROW: f32 = 21.;
@@ -12,7 +12,12 @@ pub struct Layout {
     pub height: Pixels,
     pub width: Pixels,
     pub revision: u64,
+    ink: Hsla,
+    high: bool,
+    shapes: HashMap<LineKey,Rc<WrappedLine>>,
 }
+#[derive(Clone,PartialEq,Eq,Hash)]
+struct LineKey { text: String, styles: Vec<(usize,u8)> }
 pub struct Row {
     pub range: Range<usize>,
     pub top: Pixels,
@@ -20,7 +25,7 @@ pub struct Row {
     pub part: Part,
 }
 pub enum Part {
-    Text { shaped: Option<WrappedLine>, line_height: Pixels },
+    Text { shaped: Option<Rc<WrappedLine>>, line_height: Pixels },
     Image { image: ImageRef, title: Option<WrappedLine>, mode: ImageSize, aspect: Option<f32> },
 }
 
@@ -33,13 +38,14 @@ pub struct Painted {
 
 impl Layout {
     pub fn build(p: &Projection, rev: u64, width: Pixels, meta: &Meta, ink: Hsla, high: bool,
-        mut dimensions: impl FnMut(&str) -> Option<f32>, win: &Window) -> Self {
+        mut dimensions: impl FnMut(&str) -> Option<f32>, old: Option<&Self>, win: &Window) -> Self {
         let available = (width - px(INSET*2.)).max(px(1.));
-        let mut out = Layout { rows: Vec::new(), height: px(INSET), width, revision: rev };
+        let mut out = Layout { rows: Vec::new(), height: px(INSET), width, revision: rev, ink, high, shapes: HashMap::new() };
+        let reuse = old.filter(|p| p.ink==ink && p.high==high && p.width==width).map(|p| &p.shapes);
         let mut cursor = 0;
         for (image,range) in p.images() {
             // Each image occupies one scannable row. Surrounding text still has exact adjacent caret stops.
-            if cursor < range.start { out.text(p,cursor..range.start,available,ink,high,win); }
+            if cursor < range.start { out.text(p,cursor..range.start,available,reuse,win); }
             let mode = meta.image_sizes.get(&image.key).copied().unwrap_or_default();
             let aspect = dimensions(&image.target);
             let image_width = if mode==ImageSize::Compact { available.min(px(166.)) } else { available };
@@ -57,13 +63,13 @@ impl Layout {
             cursor = range.end;
         }
         if cursor < p.text.len() || cursor == 0 || p.text.ends_with('\n') {
-            out.text(p,cursor..p.text.len(),available,ink,high,win);
+            out.text(p,cursor..p.text.len(),available,reuse,win);
         }
         out.height += px(INSET);
         out
     }
 
-    fn text(&mut self, p: &Projection, range: Range<usize>, width: Pixels, ink: Hsla, high: bool, win: &Window) {
+    fn text(&mut self, p: &Projection, range: Range<usize>, width: Pixels, reuse: Option<&HashMap<LineKey,Rc<WrappedLine>>>, win: &Window) {
         let mut at=range.start;
         for text in p.text[range].split('\n') {
             let mut start=at;
@@ -71,7 +77,7 @@ impl Layout {
             loop {
                 // Bound a single shaper job even when pasting an extremely long unbroken line.
                 let stop = document::char_boundary(&p.text,(start+6144).min(end));
-                self.one_text(p,start..stop,width,ink,high,win);
+                self.one_text(p,start..stop,width,reuse,win);
                 if stop>=end { break; }
                 start=stop;
             }
@@ -79,8 +85,9 @@ impl Layout {
         }
     }
 
-    fn one_text(&mut self,p:&Projection,range:Range<usize>,width:Pixels,ink:Hsla,high:bool,win:&Window){
-        let mut runs=Vec::new();
+    fn one_text(&mut self,p:&Projection,range:Range<usize>,width:Pixels,
+        reuse:Option<&HashMap<LineKey,Rc<WrappedLine>>>,win:&Window){
+        let mut styles=Vec::new();
         let mut heading=false;
         let i=p.pieces.partition_point(|piece|piece.view.end<=range.start);
         for piece in p.pieces[i..].iter().take_while(|piece|piece.view.start<range.end) {
@@ -89,21 +96,28 @@ impl Layout {
             if lo>=hi { continue; }
             let kind=piece.style;
             heading|=kind & document::HEADING != 0;
-            let mut font=win.text_style().font();
-            if kind & document::BOLD != 0 {font.weight=FontWeight::BOLD;}
-            if kind & document::ITALIC != 0 {font.style=FontStyle::Italic;}
-            if kind & (document::TABLE|document::CODE) != 0 {font.family="Consolas".into();}
-            let mut color=ink;
-            if kind & document::LINK != 0 && !high{ color=gpui::rgb(0x185c92).into(); }
-            runs.push(TextRun {len:hi-lo,font,color,background_color:None,underline:None,strikethrough:None});
+            styles.push((hi-lo,kind));
         }
         let font_size=if heading {17.} else {14.};
         let line_height=px(if heading {26.} else {ROW});
-        let compact=p.text[range.clone()].replace('\r'," ");
-        let shaped=if compact.is_empty(){None}else{
-            win.text_system().shape_text(compact.into(),px(font_size),&runs,Some(width),None)
-                .ok().and_then(|lines|lines.into_iter().next())
+        let key=LineKey {text:p.text[range.clone()].replace('\r'," "),styles};
+        let shaped=if key.text.is_empty(){None}else{
+            self.shapes.get(&key).or_else(||reuse.and_then(|cache|cache.get(&key))).cloned()
+                .or_else(||{
+                    let mut runs=Vec::with_capacity(key.styles.len());
+                    for &(len,kind) in &key.styles{
+                        let mut font=win.text_style().font();
+                        if kind & document::BOLD != 0 {font.weight=FontWeight::BOLD;}
+                        if kind & document::ITALIC != 0 {font.style=FontStyle::Italic;}
+                        if kind & (document::TABLE|document::CODE) != 0 {font.family="Consolas".into();}
+                        let color=if kind & document::LINK != 0 && !self.high{gpui::rgb(0x185c92).into()}else{self.ink};
+                        runs.push(TextRun {len,font,color,background_color:None,underline:None,strikethrough:None});
+                    }
+                    win.text_system().shape_text(key.text.clone().into(),px(font_size),&runs,Some(width),None)
+                        .ok().and_then(|lines|lines.into_iter().next().map(Rc::new))
+                })
         };
+        if let Some(line)=&shaped{self.shapes.insert(key,line.clone());}
         let height=shaped.as_ref().map_or(line_height,|line|line.size(line_height).height);
         self.rows.push(Row{range,top:self.height,height,part:Part::Text{shaped,line_height}});
         self.height+=height;
@@ -187,13 +201,13 @@ impl Painted {
                         if selected_row{
                             let a=selected.start.max(row.range.start)-row.range.start;
                             let b=selected.end.min(row.range.end)-row.range.start;
-                            span(win,shaped.as_ref(),a..b,point(x,y),max_w,*line_height,selection,false);
+                            span(win,shaped.as_deref(),a..b,point(x,y),max_w,*line_height,selection,false);
                         }
                         if let Some(line)=shaped{let _=line.paint(point(x,y),*line_height,TextAlign::Left,None,win,cx);}
                         if let Some(marked)=marked.as_ref().filter(|mark|mark.start<row.range.end && row.range.start<mark.end){
                             let a=marked.start.max(row.range.start)-row.range.start;
                             let b=marked.end.min(row.range.end)-row.range.start;
-                            span(win,shaped.as_ref(),a..b,point(x,y),max_w,*line_height,accent,true);
+                            span(win,shaped.as_deref(),a..b,point(x,y),max_w,*line_height,accent,true);
                         }
                     }
                     Part::Image{image,title,mode,aspect}=>{
