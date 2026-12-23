@@ -7,9 +7,16 @@ use std::{cell::{Cell, RefCell}, collections::BTreeSet, ops::Range, path::PathBu
     sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 use uuid::Uuid;
 
-use super::{assets::{self, Picture}, document::{self, Document, ImageRef, Projection},
+use super::{assets::{self, Picture}, document::{self, Document, ImageRef, Parsed, Projection},
     layout::{Layout, Painted}, native, prefs::OPACITY_MIN, workspace::{self, ImageSize, Meta, Paper},
     Command, Handle, Io, Mutation};
+
+const INLINE_PARSE_LIMIT:usize=24*1024;
+
+#[derive(Clone,Eq,PartialEq)]
+struct ProjectionKey {
+    epoch:u64, raw:bool, active:Option<Range<usize>>, image:Option<Range<usize>>,
+}
 
 pub struct NoteView {
     pub ws: Uuid,
@@ -29,6 +36,15 @@ pub struct NoteView {
     doc: Document,
     persisted: String,
     projection: Rc<Projection>,
+    parsed: Parsed,
+    key: ProjectionKey,
+    parsed_epoch: u64,
+    exact_parse: bool,
+    parsing: bool,
+    editing: bool,
+    typed_image: Option<Range<usize>>,
+    fixture:bool,
+    find_new_image: bool,
     shape_epoch: u64,
     painted: Rc<RefCell<Option<Painted>>>,
     scroll: Rc<Cell<Pixels>>,
@@ -53,17 +69,40 @@ impl NoteView {
     pub fn new(ws: Uuid,id:Uuid,root:PathBuf,app_root:PathBuf,commands:Handle,io:Io,
         meta:Meta,raw_hwnd:u64,read_only:bool,text:String,recovery:Option<String>,opacity:u8,cx:&mut Context<Self>)->Self{
         let doc=Document::new(text.clone());
-        let projection=Rc::new(doc.project());
+        let parsed=Parsed::parse(doc.text());
+        let key=ProjectionKey{epoch:doc.content_epoch,raw:false,active:None,image:None};
+        let projection=Rc::new(parsed.project(doc.text(),false,None,None));
         let recovery=recovery.filter(|draft|draft!=&text);
         Self{ws,id,root,app_root,commands,io,meta,raw_hwnd,read_only,edits_held:false,visible:false,opacity,
             high_contrast:native::high_contrast(),paper_alpha:native::transparency(),
-            doc,persisted:text,projection,shape_epoch:1,painted:Rc::new(RefCell::new(None)),
+            doc,persisted:text,projection,parsed,key,parsed_epoch:0,exact_parse:true,parsing:false,editing:false,
+            typed_image:None,fixture:native::fixture_opt_in() && ws.as_u128()==0x9681a67e_5e0f_4036_b7e6_2f349cb87e17,
+            find_new_image:false,shape_epoch:1,painted:Rc::new(RefCell::new(None)),
             scroll:Rc::new(Cell::new(px(0.))),follow:Rc::new(Cell::new(false)),focus:cx.focus_handle(),
             drag:false,hover:None,preview:None,requested:BTreeSet::new(),generation:Arc::new(AtomicU64::new(1)),
             changed_since:None,edited:Instant::now(),delayed:false,saving:false,recoverable:false,
             problem:None,recovery}
     }
     pub fn focus(&self,win:&mut Window,cx:&mut Context<Self>){win.focus(&self.focus,cx);}
+    pub fn bind_editor_focus(&self,win:&mut Window,cx:&mut Context<Self>){
+        cx.on_focus(&self.focus,win,|note,w,c|{
+            note.editing=true;note.selection(w,c);
+        }).detach();
+        cx.on_blur(&self.focus,win,|note,w,c|{
+            note.drag=false;note.editing=false;
+            if !note.doc.composing(){note.doc.literal=None;note.typed_image=None;note.selection(w,c);}
+        }).detach();
+    }
+    pub fn deactivated(&mut self,cx:&mut Context<Self>){
+        self.editing=false;
+        self.drag=false;
+        self.doc.literal=None;
+        self.typed_image=None;
+        self.flush(cx);
+        self.reproject(cx);
+        cx.notify();
+    }
+
     pub fn apply_meta(&mut self,meta:Meta,cx:&mut Context<Self>){
         let reshape=self.meta.paper!=meta.paper || self.meta.image_sizes!=meta.image_sizes;
         self.meta=meta;
@@ -87,9 +126,11 @@ impl NoteView {
             self.drag=false;
             self.hover=None;
             self.preview=None;
+            self.editing=false;self.doc.literal=None;self.typed_image=None;
             self.generation.fetch_add(1,Ordering::Relaxed);
             self.requested.clear();
-            if self.doc.composing(){self.doc.cancel_composition();self.reproject();}
+            if self.doc.composing(){self.doc.cancel_composition();}
+            self.reproject(cx);
             // Keep the small logical layout of still-open notes for a warm recall.
             // No new frames are requested while hidden; actual Close destroys this view.
             native::hide(self.raw_hwnd);
@@ -99,7 +140,7 @@ impl NoteView {
     pub fn hold_edits(&mut self,held:bool,cx:&mut Context<Self>){
         if self.edits_held==held{return;}
         self.edits_held=held;
-        if held && self.doc.composing(){self.doc.cancel_composition();self.reproject();}
+        if held && self.doc.composing(){self.doc.cancel_composition();self.reproject(cx);}
         cx.notify();
     }
     fn can_edit(&self)->bool{!self.read_only && !self.edits_held}
@@ -109,7 +150,7 @@ impl NoteView {
     pub fn durable(&self)->bool{!self.saving && self.changed_since.is_none()}
     pub fn flush(&mut self,cx:&mut Context<Self>){
         let composing=self.doc.composing();
-        if composing{self.doc.cancel_composition();self.reproject();cx.notify();}
+        if composing{self.doc.cancel_composition();self.reproject(cx);cx.notify();}
         if self.changed_since.is_some() && !self.saving && !self.recoverable {
             self.start_save(cx);
         }
@@ -186,19 +227,88 @@ impl NoteView {
             });
         }).detach();
     }
-    fn reproject(&mut self){
-        self.projection=Rc::new(self.doc.project());
-        self.shape_epoch=self.shape_epoch.wrapping_add(1);
+    fn queue_parse(&mut self,cx:&mut Context<Self>){
+        if self.parsing || self.doc.composing(){return;}
+        self.parsing=true;
+        cx.spawn(async move |weak,cx|{
+            cx.background_executor().timer(Duration::from_millis(22)).await;
+            let Ok(Some((revision,source)))=weak.update(cx,|note,_|
+                (!note.doc.composing()).then(||(note.doc.content_epoch,note.doc.text().to_owned())))else{
+                    let _=weak.update(cx,|note,_|note.parsing=false);
+                    return;
+                };
+            let tree=cx.background_executor().spawn(async move{Parsed::parse(&source)}).await;
+            let _=weak.update(cx,|note,c|{
+                note.parsing=false;
+                if note.doc.content_epoch==revision && !note.doc.composing(){
+                    note.parsed=tree;
+                    note.parsed_epoch=revision;
+                    note.exact_parse=true;
+                    // The exact tree can differ outside the active edit unit.
+                    note.reproject_with(c,true);
+                    if note.visible{c.notify();}
+                }else if !note.exact_parse{note.queue_parse(c);}
+            });
+        }).detach();
     }
+
+    fn reproject(&mut self,cx:&mut Context<Self>){self.reproject_with(cx,false);}
+
+    fn reproject_with(&mut self,cx:&mut Context<Self>,force:bool){
+        let epoch=self.doc.content_epoch;
+        let mut exact_changed=false;
+        if self.parsed_epoch!=epoch {
+            if self.doc.text().len()<=INLINE_PARSE_LIMIT && !self.doc.composing() {
+                self.parsed=Parsed::parse(self.doc.text());self.exact_parse=true;exact_changed=true;
+            }else{
+                if self.parsed_epoch.wrapping_add(1)==epoch {
+                    if let Some(delta)=self.doc.last_delta.as_ref(){self.parsed.remap(delta);}
+                }else{self.parsed=Parsed::default();}
+                self.exact_parse=false;
+            }
+            self.parsed_epoch=epoch;
+        }
+        if !self.exact_parse && !self.doc.composing(){
+            if self.doc.text().len()<=INLINE_PARSE_LIMIT{
+                self.parsed=Parsed::parse(self.doc.text());self.exact_parse=true;exact_changed=true;
+            }else{self.queue_parse(cx);}
+        }
+        let caret=self.doc.cursor();
+        if self.find_new_image && self.exact_parse {
+            self.find_new_image=false;
+            if let Some(delta)=self.doc.last_delta.as_ref(){
+                if let Some(range)=self.parsed.image_edited_at(caret,delta){self.typed_image=Some(range);}
+            }
+        }
+        if self.typed_image.as_ref().is_some_and(|r|caret<r.start || caret>r.end){self.typed_image=None;}
+        let active=if self.doc.raw{None}
+            else if self.drag && epoch==self.key.epoch{self.key.active.clone()}
+            else if self.editing || self.doc.composing(){
+                let mut unit=self.parsed.unit(self.doc.text(),caret);
+                if let Some(mark)=self.doc.marked(){unit.start=unit.start.min(mark.start);unit.end=unit.end.max(mark.end);}
+                Some(unit)
+            }else{None};
+        let image=if self.drag && epoch==self.key.epoch{self.key.image.clone()}
+            else{self.doc.literal.clone().or_else(||self.typed_image.clone())};
+        let next=ProjectionKey{epoch,raw:self.doc.raw,active,image};
+        if force || exact_changed || next!=self.key {
+            self.projection=Rc::new(self.parsed.project(self.doc.text(),self.doc.raw,next.active.as_ref(),next.image.as_ref()));
+            self.key=next;
+            self.shape_epoch=self.shape_epoch.wrapping_add(1);
+        }
+    }
+
     fn sync(&mut self,changed:bool,win:&mut Window,cx:&mut Context<Self>){
-        self.reproject();
+        let content_changed=self.key.epoch!=self.doc.content_epoch;
+        self.reproject(cx);
         self.follow.set(true);
         if changed {self.dirty(cx);}
-        win.notify_text_input_changed(&self.focus);
+        if content_changed{win.notify_text_input_changed(&self.focus);}
         win.notify_text_selection_changed(&self.focus);
         cx.notify();
     }
     fn selection(&mut self,win:&mut Window,cx:&mut Context<Self>){
+        self.reproject(cx);
         self.follow.set(true);
         win.notify_text_selection_changed(&self.focus);
         cx.notify();
@@ -221,12 +331,15 @@ impl NoteView {
     }
 
     fn pointer_down(&mut self,event:&MouseDownEvent,win:&mut Window,cx:&mut Context<Self>){
-        self.focus(win,cx);
         if self.doc.composing(){return;}
-        let Some((index,image))=self.at(event.position)else{return;};
+        let hit=self.at(event.position);
+        self.focus(win,cx);
+        self.editing=true;
+        let Some((index,image))=hit else{return;};
         let before=self.doc.literal.clone();
         let set=self.projection.source_at(index,true);
         if let Some(image)=image.filter(|_|!event.modifiers.shift){
+            self.typed_image=None;
             self.hover=Some(image.clone());
             if event.click_count>=2 && !self.read_only{
                 self.doc.open_literal(image.source);
@@ -338,7 +451,7 @@ impl NoteView {
                 if !targets.is_empty(){
                     let refs=targets.into_iter().map(|dest|format!("![图片]({dest})")).collect::<Vec<_>>().join("\n");
                     if note.doc.replace(position,&refs){
-                        note.reproject();note.dirty(cx);note.follow.set(true);
+                        note.reproject(cx);note.dirty(cx);note.follow.set(true);
                     }else{note.problem=Some("便签已达正文容量，原图仍保留。".into());}
                 }
                 if failures>0{note.problem=Some("部分图片无法导入，仅支持本地 PNG/JPEG 及限额内图像。".into());}
@@ -440,34 +553,97 @@ impl NoteView {
             Paper::Rose=>(0xffedf0,0xf0cdd5),Paper::Plain=>(0xf8f7f4,0xe2ddd2),
         };
         let alpha=if self.paper_alpha{f32::from(self.opacity.clamp(OPACITY_MIN,100))/100.}else{1.};
-        (rgb(paper).opacity(alpha).into(),rgb(strip).into(),rgb(0x282519).into(),
+        // Both painted base surfaces share the alpha. Replace rather than
+        // blend the title over the paper, so it does not get a second layer.
+        (rgb(paper).opacity(alpha).into(),rgb(strip).opacity(alpha).into(),rgb(0x282519).into(),
             rgb(0xabc9ee).into(),rgb(0xeee6cc).into())
     }
 }
 
 pub fn button<T:'static>(id:&'static str,label:impl Into<gpui::SharedString>,cx:&Context<T>,
     click:impl Fn(&mut T,&mut Window,&mut Context<T>)+'static)->gpui::Stateful<gpui::Div>{
-    div().id(id).px_2().py_1().rounded(px(4.)).cursor_pointer()
+    {let label=label.into();
+    div().id(id).focusable().tab_stop(true).role(gpui::Role::Button).aria_label(label.clone()).px_2().py_1().rounded(px(4.)).cursor_pointer()
         .hover(|s|s.bg(rgb(0xb4c6e0))).focus_visible(|s|s.border_1().border_color(rgb(0x3671b2)))
-        .tab_index(0).child(label.into()).on_click(cx.listener(move|this,_,w,c|{c.stop_propagation();click(this,w,c);}))
+        .tab_index(0).child(label).on_click(cx.listener(move|this,_,w,c|{c.stop_propagation();click(this,w,c);}))}
+}
+
+struct Hint(gpui::SharedString);
+impl Render for Hint{
+    fn render(&mut self,_:&mut Window,_:&mut Context<Self>)->impl IntoElement{
+        div().px_2().py_1().rounded(px(4.)).bg(rgb(0x202c40)).text_color(rgb(0xffffff)).text_xs().child(self.0.clone())
+    }
+}
+
+pub fn caption()->impl IntoElement{
+    canvas(|_,_,_|(),|bounds,_,win,_|native::paint_caption(win,bounds)).absolute().size_full()
+}
+
+// Product line icons. Drawn as paths so Windows 1809 does not depend on
+// color emoji, a new font or any runtime asset fetch.
+pub fn icon_button<T:'static>(id:&'static str,name:&'static str,icon:native::Control,toggle:Option<bool>,
+    cx:&Context<T>,click:impl Fn(&mut T,&mut Window,&mut Context<T>)+'static)->gpui::Stateful<gpui::Div>{
+    let color=0x22324b;
+    let mut el=div().id(id).focusable().tab_stop(true).role(if toggle.is_some(){gpui::Role::Switch}else{gpui::Role::Button})
+        .aria_label(name).relative().flex_none().size(px(29.)).rounded(px(4.)).flex().items_center().justify_center()
+        .hover(|s|s.bg(rgb(0xb4c6e0))).focus_visible(|s|s.border_2().border_color(rgb(0x315fa6)))
+        .when(toggle==Some(true),|s|s.bg(rgb(0xc0d6fb))).cursor_pointer()
+        .child(canvas(|_,_,_|(),move|bounds,_,win,_|native::paint_control(win,bounds,icon)).absolute().size_full())
+        .child(canvas(|_,_,_|(),move|bounds,_,win,_|{
+            use native::Control::*;
+            type Stroke=&'static [(f32,f32)];
+            let lines:&[Stroke]=match icon {
+                File=>&[&[(2.,13.),(2.,4.),(7.,4.),(9.,6.),(16.,6.),(16.,14.),(2.,14.),(2.,13.)]],
+                View=>&[&[(2.,4.),(14.,4.)],&[(2.,8.),(12.,8.)],&[(2.,12.),(9.,12.)],&[(12.,11.),(15.,13.),(17.,11.)]],
+                New|LocalNew=>&[&[(4.,9.),(14.,9.)],&[(9.,4.),(9.,14.)]],
+                Settings=>&[&[(3.,5.),(15.,5.)],&[(3.,9.),(15.,9.)],&[(3.,13.),(15.,13.)],
+                    &[(7.,3.),(7.,7.)],&[(12.,7.),(12.,11.)],&[(6.,11.),(6.,15.)]],
+                Hide=>&[&[(3.,10.),(15.,10.)],&[(6.,5.),(9.,8.),(12.,5.)]],
+                Image=>&[&[(2.,3.),(16.,3.),(16.,15.),(2.,15.),(2.,3.)],&[(3.,13.),(7.,8.),(10.,11.),(13.,7.),(15.,10.)]],
+                Source=>&[&[(5.,5.),(2.,9.),(5.,13.)],&[(13.,5.),(16.,9.),(13.,13.)],&[(11.,4.),(7.,14.)]],
+                Pin=>&[&[(6.,3.),(12.,3.),(11.,7.),(14.,10.),(4.,10.),(7.,7.),(6.,3.)],&[(9.,10.),(9.,16.)]],
+                Close=>&[&[(4.,4.),(14.,14.)],&[(14.,4.),(4.,14.)]],
+            };
+            let mut path=gpui::PathBuilder::stroke(px(if toggle==Some(true){2.3}else{1.55}));
+            for stroke in lines{
+                for (i,&(x,y)) in stroke.iter().enumerate(){
+                    let p=point(bounds.origin.x+px(x),bounds.origin.y+px(y));
+                    if i==0{path.move_to(p);}else{path.line_to(p);}
+                }
+            }
+            if let Ok(path)=path.build(){win.paint_path(path,rgb(color));}
+        }).size(px(18.)))
+        .tooltip(move |_,app|app.new(|_|Hint(name.into())).into())
+        .on_click(cx.listener(move|this,_,w,c|{c.stop_propagation();click(this,w,c);}));
+    if let Some(on)=toggle{el=el.aria_toggled(if on{gpui::Toggled::True}else{gpui::Toggled::False});}
+    el
 }
 
 impl Render for NoteView{
     fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let (paper,strip,ink,selection,placeholder)=self.theme();
-        let caption=canvas(|_,_,_|(),|bounds,_,win,_|native::paint_caption(win,bounds))
-            .absolute().size_full();
+        if self.fixture{
+            let observed=(self.opacity as u32)
+                | (u32::from(self.doc.text().contains("**BoldProbe**"))<<8)
+                | (u32::from(self.projection.text.contains("**BoldProbe**"))<<9)
+                | (u32::from(self.projection.text.contains("BoldProbe"))<<10);
+            native::publish_fixture(self.raw_hwnd,observed);
+        }
+        use native::Control::*;
         let mut title=div().relative().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden()
-            .child(caption).child(self.meta.name().to_owned());
+            .child(self.meta.name().to_owned());
         if self.read_only{title=title.child(" · 只读");}else if self.edits_held{title=title.child(" · 正在保存");}
-        let close=button("note-close","关闭 ×",cx,|s,_,_|s.mutate(Mutation::Close));
-        let pin=button("note-pin",if self.meta.pinned{"取消固定"}else{"固定"},cx,|s,_,_|s.mutate(Mutation::Pin(!s.meta.pinned)));
-        let source=button("note-source",if self.doc.raw{"预览"}else{"原文"},cx,|s,w,c|{
-            if !s.doc.composing(){s.doc.raw=!s.doc.raw;s.doc.literal=None;s.focus(w,c);s.sync(false,w,c);}
+        let close=icon_button("note-close","关闭便签",Close,None,cx,|s,_,_|s.mutate(Mutation::Close));
+        let pin=icon_button("note-pin","置顶便签",Pin,Some(self.meta.pinned),cx,|s,_,_|s.mutate(Mutation::Pin(!s.meta.pinned)));
+        let source=icon_button("note-source","查看原文",Source,Some(self.doc.raw),cx,|s,w,c|{
+            if !s.doc.composing(){s.doc.raw=!s.doc.raw;s.doc.literal=None;s.typed_image=None;s.focus(w,c);s.sync(false,w,c);}
         });
-        let image=button("note-insert-image","+ 图",cx,|s,_,c|s.import(vec![],None,true,c));
-        let header=div().flex().items_center().h(px(35.)).px_2().flex_none().text_sm().bg(strip).text_color(ink)
-            .child(title).child(image).child(source).child(pin).child(close);
+        let image=icon_button("note-insert-image","插入图片",Image,None,cx,|s,_,c|s.import(vec![],None,true,c));
+        let new=icon_button("note-new","新建同组便签",LocalNew,None,cx,|s,_,_|{
+            s.commands.send(Command::New(Some(s.ws),s.meta.group));
+        });
+        let header=div().relative().flex().items_center().h(px(36.)).px_2().gap_1().flex_none().text_sm().bg(strip).text_color(ink)
+            .child(caption()).child(new).child(title).child(image).child(source).child(pin).child(close);
         let focus=self.focus.clone();
         let model=cx.entity();
         let painter=model.clone();
@@ -476,11 +652,11 @@ impl Render for NoteView{
         let scroll=self.scroll.clone();
         let follow=self.follow.clone();
         let mut body=div().id("notes-editor").tab_index(0).track_focus(&focus).relative().flex_1().min_h_0().w_full()
-            .overflow_hidden().cursor(gpui::CursorStyle::IBeam)
+            .overflow_hidden().bg(paper).cursor(gpui::CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left,cx.listener(Self::pointer_down))
             .on_mouse_move(cx.listener(Self::pointer_move))
-            .on_mouse_up(MouseButton::Left,cx.listener(|s,_,_,_|s.drag=false))
-            .on_mouse_up_out(MouseButton::Left,cx.listener(|s,_,_,_|s.drag=false))
+             .on_mouse_up(MouseButton::Left,cx.listener(|s,_,w,c|{if std::mem::take(&mut s.drag){s.selection(w,c);}}))
+            .on_mouse_up_out(MouseButton::Left,cx.listener(|s,_,w,c|{if std::mem::take(&mut s.drag){s.selection(w,c);}}))
             .on_scroll_wheel(cx.listener(|s,event:&ScrollWheelEvent,_,c|{
                 let delta=event.delta.pixel_delta(px(22.));
                 s.scroll.set((s.scroll.get()-delta.y).max(px(0.)));
@@ -554,7 +730,7 @@ impl Render for NoteView{
                 .child(img(pic.draw.clone()).object_fit(gpui::ObjectFit::Contain).size_full()));
         }
 
-        let mut root=div().id("note-root").size_full().relative().tab_group().flex().flex_col().p(px(5.)).overflow_hidden().bg(paper).text_color(ink)
+        let mut root=div().id("note-root").size_full().relative().tab_group().flex().flex_col().overflow_hidden().text_color(ink)
             .on_key_down(cx.listener(Self::key)).child(header).child(body);
         if let Some(message)=self.problem.clone(){
             root=root.child(div().flex().items_center().justify_between().text_xs().bg(strip).child(message)
@@ -578,44 +754,50 @@ impl Render for NoteView{
 }
 
 impl EntityInputHandler for NoteView{
+    // TSF / IME operate on the stable source, never on decorative pieces that
+    // appear or vanish when the caret crosses a Markdown node.
     fn text_for_range(&mut self,range:Range<usize>,adjusted:&mut Option<Range<usize>>,_:&mut Window,_:&mut Context<Self>)->Option<String>{
-        let text=&self.projection.text;
+        let text=self.doc.text();
         let bytes=document::bytes_at_utf16(text,range.start)..document::bytes_at_utf16(text,range.end);
         let actual=document::utf16_at_bytes(text,bytes.start)..document::utf16_at_bytes(text,bytes.end);
         if actual!=range{*adjusted=Some(actual);}
         text.get(bytes).map(str::to_owned)
     }
     fn selected_text_range(&mut self,_:bool,_:&mut Window,_:&mut Context<Self>)->Option<UTF16Selection>{
-        let view=self.projection.view_range(self.doc.selection.clone());
-        Some(UTF16Selection{range:document::utf16_at_bytes(&self.projection.text,view.start)..
-            document::utf16_at_bytes(&self.projection.text,view.end),reversed:self.doc.reversed()})
+        let source=self.doc.selection.clone();
+        Some(UTF16Selection{range:document::utf16_at_bytes(self.doc.text(),source.start)..
+            document::utf16_at_bytes(self.doc.text(),source.end),reversed:self.doc.reversed()})
     }
     fn marked_text_range(&self,_:&mut Window,_:&mut Context<Self>)->Option<Range<usize>>{
-        let view=self.projection.view_range(self.doc.marked()?);
-        Some(document::utf16_at_bytes(&self.projection.text,view.start)..document::utf16_at_bytes(&self.projection.text,view.end))
+        let marked=self.doc.marked()?;
+        Some(document::utf16_at_bytes(self.doc.text(),marked.start)..document::utf16_at_bytes(self.doc.text(),marked.end))
     }
     fn unmark_text(&mut self,win:&mut Window,cx:&mut Context<Self>){
         let changed=self.doc.finish_composition(None); self.sync(changed,win,cx);
     }
     fn replace_text_in_range(&mut self,range:Option<Range<usize>>,text:&str,win:&mut Window,cx:&mut Context<Self>){
         if !self.can_edit(){return;}
-        let source=range.map(|r|self.projection.source_range(document::bytes_at_utf16(&self.projection.text,r.start)..
-            document::bytes_at_utf16(&self.projection.text,r.end))).unwrap_or_else(||self.doc.selection.clone());
+        self.editing=true;
+        let source=range.map(|r|document::bytes_at_utf16(self.doc.text(),r.start)..
+            document::bytes_at_utf16(self.doc.text(),r.end)).unwrap_or_else(||self.doc.selection.clone());
+        self.find_new_image|=text.len()<=4 && (text.ends_with(')')||text.ends_with(']'));
         let changed=self.doc.replace(source,text);self.sync(changed,win,cx);
     }
     fn replace_and_mark_text_in_range(&mut self,range:Option<Range<usize>>,text:&str,
         selected:Option<Range<usize>>,win:&mut Window,cx:&mut Context<Self>){
         if !self.can_edit(){return;}
-        let source=range.map(|r|self.projection.source_range(document::bytes_at_utf16(&self.projection.text,r.start)..
-            document::bytes_at_utf16(&self.projection.text,r.end))).unwrap_or_else(||self.doc.selection.clone());
+        self.editing=true;
+        let source=range.map(|r|document::bytes_at_utf16(self.doc.text(),r.start)..
+            document::bytes_at_utf16(self.doc.text(),r.end)).unwrap_or_else(||self.doc.selection.clone());
         self.doc.mark(source,text,selected);self.sync(false,win,cx);
     }
     fn bounds_for_range(&mut self, range:Range<usize>,_:Bounds<Pixels>,_:&mut Window,_:&mut Context<Self>)->Option<Bounds<Pixels>>{
         let guard=self.painted.borrow();
         let frame=guard.as_ref().filter(|p|p.layout.revision==self.shape_epoch)?;
-        frame.bounds(document::bytes_at_utf16(&self.projection.text,range.start)..document::bytes_at_utf16(&self.projection.text,range.end))
+        let source=document::bytes_at_utf16(self.doc.text(),range.start)..document::bytes_at_utf16(self.doc.text(),range.end);
+        frame.bounds(self.projection.view_range(source))
     }
     fn character_index_for_point(&mut self,p:Point<Pixels>,_:&mut Window,_:&mut Context<Self>)->Option<usize>{
-        self.at(p).map(|(visual,_)|document::utf16_at_bytes(&self.projection.text,visual))
+        self.at(p).map(|(visual,_)|document::utf16_at_bytes(self.doc.text(),self.projection.source_at(visual,true)))
     }
 }

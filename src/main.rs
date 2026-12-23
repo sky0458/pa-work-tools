@@ -98,7 +98,7 @@ fn main()->anyhow::Result<()>{
     app.with_http_client(http).run(move|cx:&mut App|{
         startup_trace::start(version.build, login, &desk.root);
         rolan_ui::bind_default_keys(cx);
-        let notes = notes::start(desk.clone(),cx);
+        let (notes,notes_link) = notes::start(desk.clone(),cx);
         let screens=monitors::enumerate();
         let options=rolan_ui::panel_window_options(store.settings(),&screens,cx);
         let hotkey_host=desk.clone();
@@ -143,6 +143,8 @@ fn main()->anyhow::Result<()>{
             // root. Install the workbench's native input and lay out one frame
             // first. This is one reveal, never a show/hide/reopen workaround.
             let show_home=!login || desk.locked().prefs.login_visible || !tray;
+            let home_notes=notes.clone();
+            let overview=notes_link.state.clone();
             let main=cx.open_window(WindowOptions{
                 window_bounds:Some(WindowBounds::Windowed(initial)),window_min_size:Some(size(px(800.),px(545.))),
                 titlebar:Some(gpui::TitlebarOptions{title:Some("PA Work Tools".into()),appears_transparent:true,..Default::default()}),
@@ -172,7 +174,7 @@ fn main()->anyhow::Result<()>{
                             }
                         }).detach();
                     }
-                    let mut home=home::Home::new(host,panel,signal,sources,cx);
+                    let mut home=home::Home::new(host,panel,signal,sources,home_notes,overview,cx);
                     home.place_initial(win,cx);
                     startup_trace::mark("initial-bounds-applied");
                     // SetWindowPos can emit resize before the root is inserted
@@ -189,6 +191,7 @@ fn main()->anyhow::Result<()>{
                     home
                 })
             }).await.expect("GPUI workbench");
+            notes_link.bind(main);
             let hwnd=main.update(cx,|h,w,cx|{
                 h.reconfigure(w,cx);
                 if !tray{h.feedback("托盘不可用，关闭主窗将退出",cx);}

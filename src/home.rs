@@ -19,7 +19,7 @@ pub type Panel=WindowHandle<RolanApp>;
 type Ctx<'a>=Context<'a,Home>;
 pub(crate) type TraySettingsProbe=std::rc::Rc<std::cell::Cell<[Option<gpui::Point<gpui::Pixels>>;2]>>;
 type GridProbe=std::rc::Rc<std::cell::RefCell<[Option<(Id,gpui::Bounds<gpui::Pixels>)>;3]>>;
-const PAGES:[(&str,&str);5]=[("remote","远程会话"),("launcher","启动台"),("wheel","罗技设备"),("power","保持唤醒"),("settings","设置")];
+const PAGES:[(&str,&str);6]=[("remote","远程会话"),("launcher","启动台"),("notes","便签"),("wheel","罗技设备"),("power","保持唤醒"),("settings","设置")];
 fn initial_page(prefs: &Settings) -> &'static str {
     PAGES.iter().find(|v| prefs.remember_page && v.0 == prefs.last_page).map_or(PAGES[0].0, |p|p.0)
 }
@@ -82,15 +82,33 @@ pub struct Home {
     grid_probe:Option<GridProbe>,
     tray_settings_probe:Option<TraySettingsProbe>,
     account_groups:bool,
+    notes_handle:crate::notes::Handle,
+    notes_state:Entity<crate::notes::bar::Data>,
+    notes_hub:Option<Entity<crate::notes::bar::Flyout>>,
+
 }
 fn native(win:&Window)->windows_sys::Win32::Foundation::HWND{rolan_ui::window::native_handle(win).unwrap_or_default() as _}
 impl Home {
-    pub fn new(desk:Arc<Desk>,panel:Panel,restart:Arc<AtomicBool>,sources:migration::Sources,cx:&mut Ctx<'_>)->Self{
+    pub fn new(desk:Arc<Desk>,panel:Panel,restart:Arc<AtomicBool>,sources:migration::Sources,
+        notes_handle:crate::notes::Handle,notes_state:Entity<crate::notes::bar::Data>,cx:&mut Ctx<'_>)->Self{
         let (prefs,login,rev,status)={let rt=desk.locked();(rt.prefs.clone(),rt.login_only,rt.revision,rt.error.clone().unwrap_or_default())};
         let page=initial_page(&prefs);
         let alpha=prefs.controller.floating_opacity_percent;
         Self{desk,panel,prefs,login,shown:false,pending_refresh:true,quit:false,restart,page,focus:cx.focus_handle(),capture_focus:cx.focus_handle(),recording:false,capture_waiting:false,status,rev,os_login:login_enabled(),
-            busy:false,glass:false,contrast:crate::workbench_caption::high_contrast(),monitor:Value::Null,vault:Snapshot::default(),remote_page:RemotePage::Saved,refresh_epoch:0,form:None,selected:BTreeSet::new(),sources,alpha,dirty_position:None,display_changed:false,tray_ready:false,grid_probe:None,tray_settings_probe:None,account_groups:false}
+            busy:false,glass:false,contrast:crate::workbench_caption::high_contrast(),monitor:Value::Null,vault:Snapshot::default(),remote_page:RemotePage::Saved,refresh_epoch:0,form:None,selected:BTreeSet::new(),sources,alpha,dirty_position:None,display_changed:false,tray_ready:false,grid_probe:None,tray_settings_probe:None,account_groups:false,notes_handle,notes_state,notes_hub:None}
+    }
+    fn leave_notes(&mut self,next:&str,cx:&mut Ctx<'_>){
+        if self.page=="notes" && next!="notes" {
+            if let Some(hub)=self.notes_hub.as_ref(){hub.update(cx,|hub,c|hub.end(c));}
+        }
+    }
+    fn notes_view(&mut self,cx:&mut Ctx<'_>)->Entity<crate::notes::bar::Flyout>{
+        if self.notes_hub.is_none(){
+            let handle=self.notes_handle.clone();
+            let state=self.notes_state.clone();
+            self.notes_hub=Some(cx.new(|c|crate::notes::bar::Flyout::new(0,handle,state,c)));
+        }
+        self.notes_hub.clone().expect("notes hub")
     }
     pub fn active(&self,key:&str)->bool{self.prefs.active(key,self.login)}
     /// GPUI may use CW_USEDEFAULT for a window initially created hidden.
@@ -119,6 +137,7 @@ impl Home {
         self.refresh(cx);
     }
     pub fn hide(&mut self,win:&mut Window,cx:&mut Ctx<'_>){
+        self.leave_notes("",cx);
         self.end_capture(cx);
         if !self.tray_ready{
             unsafe{ShowWindow(native(win),SW_MINIMIZE);}
@@ -297,14 +316,15 @@ impl Home {
             }
             "choose-summon"=>{
                 self.form=None;self.selected.clear();
-                self.page="settings";self.show(win,cx);
+                self.leave_notes("settings",cx);self.page="settings";self.show(win,cx);
                 self.edit_launcher_hotkey(win,cx);
             }
-            "settings"|"remote"|"home"|"wheel"|"power"|"workbench-launcher"=>{
+            "settings"|"remote"|"home"|"wheel"|"power"|"notes"|"workbench-launcher"=>{
                 if key!="home"{
                     self.form=None;self.selected.clear();self.status.clear();self.remote_page=RemotePage::Saved;
                     self.alpha=self.prefs.controller.floating_opacity_percent;
                 }
+                if key!="home"{self.leave_notes(key,cx);}
                 if key=="workbench-launcher"{self.page="launcher";}
                 else if key!="home"{self.page=PAGES.iter().find(|v|v.0==key).unwrap().0;}
                 self.show(win,cx);
@@ -657,9 +677,10 @@ fn section(title:&str)->gpui::Div{div().w_full().p_4().flex().flex_col().gap_3()
 fn button(cx:&Ctx<'_>,id:impl Into<String>,label:impl Into<String>,accent:bool,click:impl Fn(&mut Home,&mut Window,&mut Ctx<'_>)+'static)->AnyElement{
     let bg=if accent{0x235fc9}else{0xeaf0f9};
     let id:String=id.into();
-    div().id(gpui::SharedString::from(id)).px_3().py_2().text_sm().rounded(px(8.)).bg(rgb(bg))
+    let label=gpui::SharedString::from(label.into());
+    div().id(gpui::SharedString::from(id)).role(gpui::Role::Button).aria_label(label.clone()).px_3().py_2().text_sm().rounded(px(8.)).bg(rgb(bg))
         .text_color(rgb(if accent{0xffffff}else{0x264463})).cursor_pointer().hover(move |b|b.bg(rgb(if accent{0x11459c}else{0xd7e5fa})))
-        .child(label.into()).on_click(cx.listener(move |this,_,win,cx|{click(this,win,cx);cx.notify();})).into_any_element()
+        .child(label).on_click(cx.listener(move |this,_,win,cx|{click(this,win,cx);cx.notify();})).into_any_element()
 }
 fn setting(cx:&Ctx<'_>,id:&'static str,name:&str,on:bool,set:impl Fn(&mut Settings)+'static)->AnyElement{
     button(cx,id,format!("{} · {}",name,yn(on)),on,move |this,_,cx|this.edit(cx,|p|set(p)))
@@ -1235,7 +1256,7 @@ impl Render for Home {
         for (page,name) in PAGES {
             rail=rail.child(button(cx,page,name,self.page==page,move|s,w,c|{
                 if s.busy{return;}
-                s.end_capture(c);s.page=page;s.form=None;s.status.clear();s.selected.clear();s.remote_page=RemotePage::Saved;
+                s.end_capture(c);s.leave_notes(page,c);s.page=page;s.form=None;s.status.clear();s.selected.clear();s.remote_page=RemotePage::Saved;
                 s.alpha=s.prefs.controller.floating_opacity_percent;
                 w.focus(&s.focus,c);s.refresh(c);
             }));
@@ -1248,7 +1269,9 @@ impl Render for Home {
             if self.form.as_ref().is_some_and(|f|matches!(&f.mode,Editor::Group(_)|Editor::Url|Editor::Accent)){self.form=None;}
         }
         let lock=self.page=="launcher" && restricted;
-        let mut content=if lock && self.active("launcher"){self.launcher(cx)}
+        let notes_page=self.page=="notes";
+        let mut content=if notes_page{Vec::new()}
+        else if lock && self.active("launcher"){self.launcher(cx)}
         else if let Some(form)=&self.form{vec![self.render_form(form,cx)]}
         else if self.page!="settings" && !self.active(self.page){
             let page=self.page;
@@ -1264,6 +1287,7 @@ impl Render for Home {
         if self.login{
             content.insert(0,strip().child(tag("登录启动只加载勾选的模块")).child(button(cx,"activate","进入完整工作台",false,|s,_,c|s.run(c,|d|{d.activate(true);Ok("已进入完整工作台".into())}))).into_any_element());
         }
+        let hub=notes_page.then(||self.notes_view(cx));
         let message=if self.busy{"正在处理…"}else{&self.status};
         div().size_full().flex().flex_col().track_focus(&self.focus).text_color(rgb(0x183452)).text_size(px(15.))
             .capture_key_down(cx.listener(Self::capture_key))
@@ -1298,8 +1322,9 @@ impl Render for Home {
                     .child(div().flex_none().relative()
                         .child(button(cx,"refresh","刷新",false,|s,_,c|s.refresh(c)))
                         .child(crate::workbench_caption::mark(crate::workbench_caption::Part::Refresh))))
-                .child(div().id(gpui::SharedString::from(format!("page-{}-{}",self.page,self.form.is_some()))).flex_1().min_h_0().overflow_y_scroll()
-                    .child(div().flex().flex_col().gap_3().px_5().pb_5().children(content)))))
+                .child(div().id(gpui::SharedString::from(format!("page-{}-{}",self.page,self.form.is_some()))).flex_1().min_h_0()
+                    .when(!notes_page,|el|el.overflow_y_scroll().child(div().flex().flex_col().gap_3().px_5().pb_5().children(content)))
+                    .when_some(hub,|el,hub|el.child(div().size_full().p_3().child(hub))))))
     }
 }
 

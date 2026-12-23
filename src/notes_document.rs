@@ -35,7 +35,7 @@ pub struct Projection {
     pub text: String,
     pub pieces: Vec<Piece>,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Substitution {
     source: Range<usize>,
     text: String,
@@ -79,16 +79,37 @@ fn add_style(marks: &mut Vec<(usize, u8, bool)>, range: &Range<usize>, style: u8
     }
 }
 
-impl Projection {
-    pub fn from_source(source: &str, raw: bool, literal: Option<&Range<usize>>) -> Self {
-        let mut out = Self::default();
-        if raw {
-            out.push(0..source.len(), source, 0, None, true);
-            return out;
+#[derive(Clone, Default)]
+pub struct Parsed {
+    subs: Vec<Substitution>,
+    styles: Vec<(usize, u8, bool)>,
+    spans: Vec<(Range<usize>,u8)>,
+    multiline: Vec<Range<usize>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Delta {
+    pub old: Range<usize>,
+    pub inserted: usize,
+}
+
+impl Delta {
+    fn move_range(&self, range:&Range<usize>)->Option<Range<usize>>{
+        if range.end <= self.old.start { return Some(range.clone()); }
+        if range.start >= self.old.end {
+            let shift = |n: usize| n - self.old.len() + self.inserted;
+            return Some(shift(range.start)..shift(range.end));
         }
+        None
+    }
+}
+
+impl Parsed {
+    pub fn parse(source: &str) -> Self {
         let mut subs = Vec::new();
-        let mut styles = Vec::new();
+        let mut spans=Vec::new();
         let mut images = BTreeMap::<String, usize>::new();
+        let mut multiline=Vec::new();
         let mut image: Option<(ImageRef, usize)> = None;
         let parser_options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
         for (event, range) in Parser::new_ext(source, parser_options).into_offset_iter() {
@@ -123,7 +144,12 @@ impl Projection {
                     image = Some((ImageRef { source: range, target, alt: String::new(), key }, 1));
                 }
                 Event::Start(tag) => {
-                    add_style(&mut styles, &range, tag_style(&tag));
+                    if matches!(&tag,Tag::Table(_)|Tag::CodeBlock(_)|Tag::Link{..}) &&
+                        raw_text.trim_end_matches(['\r','\n']).contains('\n') {
+                        multiline.push(range.start..range.start+raw_text.trim_end_matches(['\r','\n']).len());
+                    }
+                    let style=tag_style(&tag);
+                    if style!=0{spans.push((range.clone(),style));}
                     match tag {
                         Tag::Strong | Tag::Strikethrough => trim_markers(&mut subs, &range, 2),
                         Tag::Emphasis => trim_markers(&mut subs, &range, 1),
@@ -188,7 +214,7 @@ impl Projection {
                     }
                 }
                 Event::Code(_) => {
-                    add_style(&mut styles, &range, CODE);
+                    spans.push((range.clone(),CODE));
                     let n = raw_text.bytes().take_while(|&b| b == b'\x60').count();
                     if n > 0 { trim_markers(&mut subs, &range, n); }
                 }
@@ -201,37 +227,104 @@ impl Projection {
                 _ => {}
             }
         }
-        // Workspace safety and edit safety are independent: unsupported or missing images remain objects.
-        // Resolve overlapping wrappers before walking styles: an actual image takes precedence over markup
-        // inside its alt text and over non-object substitutions that overlap its source.
-        let mut images: Vec<Range<usize>> = subs.iter().filter_map(|item| item.image.as_ref().map(|i| i.source.clone())).collect();
-        images.sort_unstable_by_key(|range| range.start);
+        // Resolve overlapping Markdown rewrites once per parse. An image
+        // always wins over markup internal to its own label or wrapper.
+        let mut image_ranges:Vec<_>=subs.iter().filter_map(|s|s.image.as_ref().map(|i|i.source.clone())).collect();
+        image_ranges.sort_unstable_by_key(|r|r.start);
         subs.retain(|item| {
             source.is_char_boundary(item.source.start) && source.is_char_boundary(item.source.end) &&
-            !literal.is_some_and(|active| overlaps(active, &item.source)) &&
-            (item.image.is_some() || !images.get(images.partition_point(|image| image.end <= item.source.start)).is_some_and(|image| overlaps(image, &item.source)))
+            (item.image.is_some() || !image_ranges.get(image_ranges.partition_point(|image|image.end<=item.source.start))
+                .is_some_and(|image|overlaps(image,&item.source)))
         });
-        subs.sort_unstable_by_key(|item| (item.source.start, usize::MAX - item.source.end));
-        styles.sort_unstable_by_key(|(at, _, starts)| (*at, *starts));
-        let (mut input, mut style_pos) = (0, 0);
-        let mut active = [0u32; 8];
-        for item in subs.into_iter().chain([Substitution { source: source.len()..source.len(), text: String::new(), image: None }]) {
-            if item.source.start < input { continue; }
-            while input < item.source.start {
-                let style = consume_style(&styles, &mut style_pos, &mut active, input);
-                let end = styles.get(style_pos).map_or(item.source.start, |(at, _, _)| (*at).min(item.source.start));
-                if let Some(text) = source.get(input..end) { out.push(input..end, text, style, None, true); }
-                input = end;
-            }
-            let style = consume_style(&styles, &mut style_pos, &mut active, input);
-            if !item.text.is_empty() {
-                out.push(item.source.clone(), &item.text, style, item.image, false);
-            }
-            input = item.source.end;
-        }
+        subs.sort_by_key(|item|(item.source.start,usize::MAX-item.source.end));
+        multiline.sort_unstable_by_key(|r|(r.start,usize::MAX-r.end));
+        let mut out=Self{subs,styles:Vec::new(),spans,multiline};
+        out.rebuild_styles();
         out
     }
 
+    pub fn unit(&self, source:&str, caret:usize)->Range<usize>{
+        let at=char_boundary(source,caret);
+        // At the right edge after typing the closing marker, stay in that
+        // edit island. Movement to the next source line ends the island.
+        if let Some(range)=self.multiline.iter().find(|r|r.start<=at && at<=r.end){return range.clone();}
+        let start=source[..at].rfind('\n').map_or(0,|left|left+1);
+        let end=source[at..].find('\n').map_or(source.len(),|right|at+right);
+        start..end
+    }
+
+    pub fn image_edited_at(&self, at:usize, change:&Delta)->Option<Range<usize>>{
+        let made=change.old.start..change.old.start+change.inserted;
+        self.subs.iter().filter_map(|s|s.image.as_ref()).find(|image|
+            image.source.start<=at && at<=image.source.end && overlaps(&image.source,&made)
+        ).map(|image|image.source.clone())
+    }
+
+    /// Use the last agreed syntax while an IME or a larger background parse
+    /// is in flight. Only untouched substitutions survive; never project
+    /// provisional composition as markup. New syntax is published by version.
+    pub fn remap(&mut self, delta:&Delta){
+        self.subs.retain_mut(|item|{
+            let Some(next)=delta.move_range(&item.source)else{return false;};
+            item.source=next.clone();
+            if let Some(img)=item.image.as_mut(){img.source=next;}
+            true
+        });
+        self.multiline.retain_mut(|r|{
+            if let Some(next)=delta.move_range(r){*r=next;true}else{false}
+        });
+        self.spans.retain_mut(|(r,_)|{
+            if let Some(next)=delta.move_range(r){*r=next;true}else{false}
+        });
+        self.rebuild_styles();
+    }
+
+    fn rebuild_styles(&mut self){
+        self.styles.clear();
+        for (range,style) in &self.spans{add_style(&mut self.styles,range,*style);}
+        self.styles.sort_unstable_by_key(|(at,_,starts)|(*at,*starts));
+    }
+
+    pub fn project(&self,source:&str,raw:bool,active:Option<&Range<usize>>,literal_image:Option<&Range<usize>>)->Projection{
+        let mut out=Projection::default();
+        if raw{out.push(0..source.len(),source,0,None,true);return out;}
+        let mut input=0;
+        let mut style_pos=0;
+        let mut mask=[0u32;8];
+        let end_item=Substitution{source:source.len()..source.len(),text:String::new(),image:None};
+        for item in self.subs.iter().filter(|item|{
+            if let Some(image)=&item.image{
+                !literal_image.is_some_and(|range|overlaps(range,&image.source))
+            }else{
+                !active.is_some_and(|range|overlaps(range,&item.source)) &&
+                    !literal_image.is_some_and(|range|overlaps(range,&item.source))
+            }
+        }).chain(std::iter::once(&end_item)){
+            if item.source.start<input || item.source.end>source.len(){continue;}
+            while input<item.source.start{
+                let style=consume_style(&self.styles,&mut style_pos,&mut mask,input);
+                let mut end=self.styles.get(style_pos).map_or(item.source.start,|(at,_,_)|(*at).min(item.source.start));
+                let mut literal=false;
+                for range in [active,literal_image].into_iter().flatten(){
+                    if range.start<=input && input<range.end{literal=true;end=end.min(range.end);}
+                    else if input<range.start{end=end.min(range.start);}
+                }
+                if let Some(text)=source.get(input..end){out.push(input..end,text,if literal{0}else{style},None,true);}
+                input=end;
+            }
+            let style=consume_style(&self.styles,&mut style_pos,&mut mask,input);
+            if !item.text.is_empty(){out.push(item.source.clone(),&item.text,style,item.image.clone(),false);}
+            input=item.source.end;
+        }
+        out
+    }
+}
+
+impl Projection {
+    #[cfg(test)]
+    pub fn from_source(source:&str,raw:bool,literal:Option<&Range<usize>>)->Self{
+        Parsed::parse(source).project(source,raw,literal,literal)
+    }
     fn push(&mut self, source: Range<usize>, text: &str, style: u8, image: Option<ImageRef>, linear: bool) {
         if text.is_empty() { return; }
         let start = self.text.len();
@@ -308,6 +401,8 @@ pub struct Document {
     pub selection: Range<usize>,
     anchor: usize,
     pub revision: u64,
+    pub content_epoch: u64,
+    pub last_delta: Option<Delta>,
     pub raw: bool,
     pub literal: Option<Range<usize>>,
     composition: Option<Composition>,
@@ -317,7 +412,7 @@ pub struct Document {
 
 impl Document {
     pub fn new(text: String) -> Self {
-        Self { text, selection: 0..0, anchor: 0, revision: 0, raw: false, literal: None,
+        Self { text, selection: 0..0, anchor: 0, revision: 0, content_epoch:0,last_delta:None,raw: false, literal: None,
             composition: None, undo: Vec::new(), redo: Vec::new() }
     }
     pub fn text(&self) -> &str { &self.text }
@@ -325,6 +420,7 @@ impl Document {
     pub fn marked(&self) -> Option<Range<usize>> { self.composition.as_ref().map(|mark| mark.range.clone()) }
     pub fn cursor(&self) -> usize { if self.reversed() { self.selection.start } else { self.selection.end } }
     pub fn reversed(&self) -> bool { !self.selection.is_empty() && self.anchor == self.selection.end }
+    #[cfg(test)]
     pub fn project(&self) -> Projection { Projection::from_source(&self.text, self.raw, self.literal.as_ref()) }
 
     pub fn select(&mut self, range: Range<usize>, reversed: bool) {
@@ -358,6 +454,8 @@ impl Document {
                 self.literal = None;
             }
         }
+        self.last_delta=Some(Delta{old:r.clone(),inserted:value.len()});
+        self.content_epoch=self.content_epoch.wrapping_add(1);
         self.text.replace_range(r, value);
         true
     }
@@ -512,6 +610,35 @@ mod tests {
         let projection = Projection::from_source(text, false, None);
         let range = projection.images().next().unwrap().0.source.clone();
         (projection, range)
+    }
+
+    #[test]
+    fn active_source_reveals_completed_markdown_without_mutating_other_units() {
+        let text="**重点** 以及 [链接](local)\n\n# 下一行\n![图](../assets/x.png)";
+        let tree=Parsed::parse(text);
+        let active=tree.unit(text,"**重点**".len());
+        let open=tree.project(text,false,Some(&active),None);
+        assert!(open.text.starts_with("**重点** 以及 [链接](local)"));
+        assert!(open.text.contains("\n下一行"));
+        assert_eq!(open.images().count(),1);
+        let preview=tree.project(text,false,None,None);
+        assert!(preview.text.starts_with("重点 以及 链接"));
+        assert_eq!(tree.project(text,true,None,None).text,text);
+        assert_eq!(open.source_at(open.view_at("**重".len()),true),"**重".len());
+    }
+
+    #[test]
+    fn fenced_unit_and_image_object_have_distinct_local_source_rules() {
+        let text="前 ![图](../assets/x.png) 末\n\n```rs\nlet x=7;\n```\n\n完";
+        let tree=Parsed::parse(text);
+        let line=tree.unit(text,0);
+        assert_eq!(tree.project(text,false,Some(&line),None).images().count(),1);
+        let picture=tree.project(text,false,None,None).images().next().unwrap().0.source.clone();
+        let literal=tree.project(text,false,Some(&line),Some(&picture));
+        assert!(literal.text.contains("![图](../assets/x.png)"));
+        let fence=tree.unit(text,text.find("x=7").unwrap());
+        assert!(text[fence.clone()].starts_with("```rs"));
+        assert!(text[fence].ends_with("```"));
     }
 
     #[test]

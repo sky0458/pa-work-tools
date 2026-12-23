@@ -53,6 +53,7 @@ public static class PaColdPointer {
     [StructLayout(LayoutKind.Explicit, Size=40)] private struct KeyInput {
         [FieldOffset(0)] public uint Type;
         [FieldOffset(8)] public ushort VirtualKey;
+        [FieldOffset(10)] public ushort ScanCode;
         [FieldOffset(12)] public uint Flags;
     }
     [StructLayout(LayoutKind.Explicit, Size=40)] private struct ReleaseInput {
@@ -212,6 +213,56 @@ public static class PaColdPointer {
         bool held=false;
         try { Button(true);held=true;Thread.Sleep(42);Button(false);held=false; }
         finally { if(held) Button(false); }
+    }
+    public static void ClickOwnedPoint(uint pid,IntPtr hwnd,Point p) {
+        OwnerThread(pid,hwnd);
+        if(WindowFromPoint(p)!=hwnd || Hint(pid,hwnd,p)!=1 || Held())
+            throw new InvalidOperationException("accessible control is not a verified owned client hit");
+        Move(p);
+        Thread.Sleep(26);
+        if(WindowFromPoint(Cursor())!=hwnd || Hint(pid,hwnd,Cursor())!=1)
+            throw new InvalidOperationException("pointer no longer reaches the owned control");
+        bool down=false;
+        try { Button(true);down=true;Thread.Sleep(36);Button(false);down=false; }
+        finally { if(down) Button(false); }
+    }
+    public static void DragBar(uint pid,IntPtr hwnd,string spot) {
+        uint dpi=GetDpiForWindow(hwnd);
+        Rect client;
+        if(dpi==0 || !GetClientRect(hwnd,out client)) throw new InvalidOperationException("bar client missing");
+        int x=spot=="left"?4:spot=="right"?client.Right-4:client.Right*2/3;
+        var p=ClientPoint(pid,hwnd,x,(int)Math.Round(22*dpi/96.0));
+        if(WindowFromPoint(p)!=hwnd || Hint(pid,hwnd,p)!=2 || Held())
+            throw new InvalidOperationException("bar blank region is not native HTCAPTION: "+spot);
+        var before=Frame(hwnd);
+        var end=new Point(p.X+(spot=="right"?-22:16),p.Y+12);
+        Move(p);
+        Thread.Sleep(25);
+        if(WindowFromPoint(Cursor())!=hwnd || Hint(pid,hwnd,Cursor())!=2)
+            throw new InvalidOperationException("bar drag preflight changed target");
+        bool down=false;
+        try { Button(true);down=true;Thread.Sleep(42);Move(end);Thread.Sleep(70);Button(false);down=false; }
+        finally { if(down) Button(false); }
+        var timeout=Stopwatch.StartNew();
+        do {
+            var after=Frame(hwnd);
+            if(Math.Abs(after.Left-before.Left)>8 && Math.Abs(after.Top-before.Top)>5 &&
+                after.Width==before.Width && after.Height==before.Height) return;
+            Thread.Sleep(12);
+        } while(timeout.ElapsedMilliseconds<700);
+        throw new InvalidOperationException("real bar movement did not displace the native rect: "+spot);
+    }
+    public static void TypeNotesWitness(uint pid,IntPtr hwnd) {
+        OwnerThread(pid,hwnd);
+        if(GetForegroundWindow()!=hwnd || Held()) throw new InvalidOperationException("unowned typing target");
+        // Exact inert fixture text on the normal UTF-16 Windows input path.
+        foreach(char ch in "**BoldProbe**"){
+            var ends=new[]{new KeyInput{Type=1,VirtualKey=0,Flags=4},
+                new KeyInput{Type=1,VirtualKey=0,Flags=6}};
+            ends[0].ScanCode=(ushort)ch;
+            ends[1].ScanCode=(ushort)ch;
+            if(SendKeyboard(2,ends,40)!=2) throw new InvalidOperationException("Notes witness input was not enqueued");
+        }
     }
     public static void NotesDrag(uint pid,IntPtr hwnd) {
         OwnerThread(pid,hwnd);
@@ -474,7 +525,7 @@ public static class PaColdPointer {
     public static void Button(bool down) { MouseInput(new Mouse {Flags=down?2u:4u}); }
     public static bool KeyHeld(int key) { return GetAsyncKeyState(key)<0; }
     public static void Key(int key,bool down) {
-        if(key!=0xa0 && key!=0xa2 && key!=0xa4 && key!=0x77 && key!=0x70 && key!=0x2e && key!=0x5a && key!=0x20)
+        if(key!=0xa0 && key!=0xa2 && key!=0xa4 && key!=0x77 && key!=0x70 && key!=0x2e && key!=0x5a && key!=0x20 && key!=0x0d && key!=0x23 && key!=0x25 && key!=0x27 && key!=0x1b)
             throw new InvalidOperationException("not an isolated test chord");
         if(SendKeyboard(1,new[] {new KeyInput {Type=1,VirtualKey=(ushort)key,Flags=down?0u:2u}},40)!=1)
             throw new InvalidOperationException("SendInput did not enqueue isolated test key (Win32 "+Marshal.GetLastWin32Error()+")");
@@ -1090,56 +1141,43 @@ function Export-CandidateTrace([uint32]$PidUnderTest,[IntPtr]$Hwnd,[string]$Prof
     $c = $gesture.IndexOf('event=exit-size-move')
     return ($origin -and $a -ge 0 -and $b -gt $a -and $c -gt $b)
 }
-function Measure-NotesFixedImage($app,[uint32]$Id,[IntPtr]$Bar,[IntPtr]$Fixed,[IntPtr]$Ordinary,$ColdContent,[double]$ColdVisible,[Int64]$BeforeWS) {
-    $imageVisible={ [PaColdPointer]::OwnedPixel($Id,$Fixed,32,108,83,129,197) }
-    $ordinaryContent={ [PaColdPointer]::OwnedPixel($Id,$Ordinary,32,95,211,67,131) }
-    $fixedPixels=$false
-    try { Confirm-Condition $imageVisible 'The pinned 4K picture sample did not become observable'; $fixedPixels=$true }
-    catch { Note 'NOTES CONTENT NOT MEASURED: the hosted compositor pixel check was unavailable for the pinned image.' }
-    $watchContent=$false
-    try { Confirm-Condition $ordinaryContent 'The ordinary image sample did not become observable'; $watchContent=$true }
-    catch { Note 'NOTES CONTENT NOT MEASURED: the ordinary composed pixel sample was unavailable.' }
-    $normalHWND=[PaColdPointer]::IsWindowVisible($Ordinary)
-    if (!$normalHWND -or ![PaColdPointer]::Pinned($Id,$Fixed)){throw 'The measurement must begin expanded with the fixed reference pinned'}
-    $warm=[Collections.Generic.List[double]]::new()
-    $content=[Collections.Generic.List[double]]::new()
-    for ($cycle=0;$cycle -lt 30;$cycle++){
-        [PaColdPointer]::Key(0xa0,$true)
-        try{
-            [PaColdPointer]::Key(0x70,$true)
-            [PaColdPointer]::Key(0x70,$false)
-            Confirm-Condition { ![PaColdPointer]::IsWindowVisible($Bar) -and @([PaColdPointer]::Notes($Id)).Count -eq 1 -and
-                [PaColdPointer]::IsWindowVisible($Fixed) -and [PaColdPointer]::Pinned($Id,$Fixed) } 'Reference-on collapse hid the fixed UHD note'
-            if ($fixedPixels -and !(& $imageVisible)) { throw 'The fixed reference image disappeared from its owned screen point on collapse' }
-            $clock=[Diagnostics.Stopwatch]::StartNew()
-            [PaColdPointer]::Key(0x70,$true)
-            [PaColdPointer]::Key(0x70,$false)
-            Confirm-Condition { [PaColdPointer]::IsWindowVisible($Bar) -and @([PaColdPointer]::Notes($Id)).Count -eq 3 -and
-                [PaColdPointer]::IsWindowVisible($Fixed) -and [PaColdPointer]::IsWindowVisible($Ordinary) } 'Reference-on restore lost a note or recreated the sampled ordinary HWND'
-            $warm.Add($clock.Elapsed.TotalMilliseconds)
-            if ($watchContent){
-                try{
-                    Confirm-Condition $ordinaryContent 'The ordinary composed sample did not return'
-                    $content.Add($clock.Elapsed.TotalMilliseconds)
-                }catch{ Note "NOTES CONTENT: composed pixel unavailable on warm cycle $cycle"; $watchContent=$false }
-            }
-            if ($fixedPixels -and !(& $imageVisible)) { throw 'Restore occluded the already-visible 4K picture sample' }
-        }finally{ [PaColdPointer]::Key(0xa0,$false) }
-    }
-    $ordered=@($warm | Sort-Object)
-    $app.Refresh()
-    $afterWS=[PaColdPointer]::PrivateWorkingSet($app.Handle)
-    $beforePrivate=if ($BeforeWS -lt 0){'unavailable'}else{'{0:N2}' -f ($BeforeWS/1MB)}
-    $afterPrivate=if ($afterWS -lt 0){'unavailable'}else{'{0:N2}' -f ($afterWS/1MB)}
-    Note ("NOTES FIXED 4K (500 index / 3 open / fixed native topmost through all 30 cycles): visibility cold-ms={0:N1} warm-p50-ms={1:N1} warm-p95-ms={2:N1}; pinned-pixel-verified={3}; process-private-working-set-before-first-MiB={4} after-expanded-MiB={5}; separate private-commit-after-MiB={6:N2}" -f
-        $ColdVisible,$ordered[14],$ordered[28],$fixedPixels,$beforePrivate,$afterPrivate,($app.PrivateMemorySize64/1MB))
-    if ($null -ne $coldContent){ Note ('NOTES COMPOSITED first sampled ordinary content: {0:N1} ms; not first physical/interactive frame' -f $coldContent) }
-    if ($content.Count -eq 30){
-        $observed=@($content | Sort-Object)
-        Note ('NOTES COMPOSITED sampled ordinary content thereafter: 30 cycles, P50={0:N1} ms P95={1:N1} ms from injected input; conservative screen-pixel observation, not interaction/display latency' -f $observed[14],$observed[28])
-    }else{ Note "NOTES COMPOSITED warm observation incomplete: $($content.Count)/30 samples; no percentile claim" }
+function Find-AccessibleControl([IntPtr]$Hwnd,[string]$Name,[bool]$Prefix=$false) {
+    try {
+        $root=[Windows.Automation.AutomationElement]::FromHandle($Hwnd)
+        if (!$root) { return }
+        if (!$Prefix) {
+            $condition=[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$Name)
+            return $root.FindFirst([Windows.Automation.TreeScope]::Descendants,$condition)
+        }
+        foreach ($element in $root.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)){
+            if ($element.Current.Name.StartsWith($Name) -and !$element.Current.IsOffscreen){return $element}
+        }
+    }catch{}
+}
+function Click-AccessibleControl([uint32]$Id,[IntPtr]$Hwnd,[string]$Name,[bool]$Prefix=$false) {
+    Confirm-Condition {
+        $control=Find-AccessibleControl $Hwnd $Name $Prefix
+        $control -and !$control.Current.IsOffscreen
+    } "Missing accessible Notes control: $Name"
+    $control=Find-AccessibleControl $Hwnd $Name $Prefix
+    $b=$control.Current.BoundingRectangle
+    if ($b.IsEmpty -or $b.Width -le 0 -or $b.Height -le 0){throw "Invalid UI Automation bounds for $Name"}
+    $at=[PaColdPointer+Point]::new([int]($b.Left+$b.Width/2),[int]($b.Top+$b.Height/2))
+    [PaColdPointer]::ClickOwnedPoint($Id,$Hwnd,$at)
+}
+function Notes-Hotkey {
+    if ([PaColdPointer]::KeyHeld(0x10) -or [PaColdPointer]::KeyHeld(0x70)) { throw 'Notes hotkey state not neutral' }
+    [PaColdPointer]::Key(0xa0,$true)
+    try {
+        [PaColdPointer]::Key(0x70,$true)
+        [PaColdPointer]::Key(0x70,$false)
+    }finally{[PaColdPointer]::Key(0xa0,$false)}
+}
+function Notes-State([uint32]$Id,[IntPtr]$Hwnd){
+    return [PaColdPointer]::Request($Id,$Hwnd,0x83d3,[IntPtr]::Zero).ToUInt64()
 }
 function Test-Notes([string]$Exe) {
+    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
     $notesFixture = New-Fixture 'candidate-notes' $false
     $dir = Join-Path $notesFixture.folder 'workspace'
     $drafts = Join-Path $dir 'notes'
@@ -1149,8 +1187,10 @@ function Test-Notes([string]$Exe) {
     $fixed = '80935a74-16a0-4e8d-9677-fe6611655cb9'
     $normal = '9a735032-8389-4a8c-ace0-19a98eebe09a'
     $marks = @{}
-    $marks[$fixed] = @{ title='Synthetic fixed'; open=$true; pinned=$true }
-    $marks[$normal] = @{ title='Synthetic ordinary'; open=$true; pinned=$false }
+    $group='a04b430c-ad66-4965-b980-60ca50ac5d1f'
+    $testGroups=@{};$testGroups[$group]='Fixture Group'
+    $marks[$fixed] = @{ title='Synthetic fixed'; open=$true; pinned=$true; group=$group }
+    $marks[$normal] = @{ title='Synthetic ordinary'; open=$true; pinned=$false; group=$group }
     $third='ccad1394-1b37-461c-94cc-9d04bbe92014'
     $marks[$third]=@{title='Synthetic second ordinary';open=$true;pinned=$false}
     for ($record=0;$record -lt 497;$record++){
@@ -1159,7 +1199,7 @@ function Test-Notes([string]$Exe) {
         [IO.File]::WriteAllText((Join-Path $drafts "$closed.md"),"Closed synthetic note $record")
     }
     $index = Join-Path $dir 'workspace.json'
-    @{version=1;id=$ws;name='Isolated Notes';groups=@{};notes=$marks} | ConvertTo-Json -Depth 8 -Compress |
+    @{version=1;id=$ws;name='Isolated Notes';groups=$testGroups;notes=$marks} | ConvertTo-Json -Depth 8 -Compress |
         Set-Content -LiteralPath $index -Encoding utf8NoBOM
     $prefs = Join-Path $notesFixture.profile 'notes-prefs.json'
     $frames=@{}
@@ -1196,123 +1236,169 @@ build(96,64,[211,67,131],sys.argv[2])
     $psi.WorkingDirectory=$notesFixture.folder
     $psi.Environment['LOCALAPPDATA']=$notesFixture.local
     $psi.Environment['APPDATA']=$notesFixture.roam
+    $psi.Environment['PA_CI_STARTUP_TRACE']='1'
     [void]$psi.Environment.Remove('PA_POINTER_ACTIONS_TOKEN')
-    $app = [Diagnostics.Process]::Start($psi)
-    $cursor = [PaColdPointer]::Cursor()
+    $app=[Diagnostics.Process]::Start($psi)
+    $cursor=[PaColdPointer]::Cursor()
     try {
         if ($app.SessionId -eq 0 -or $app.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId) { throw 'Notes child not on verified input desktop' }
         $id=[uint32]$app.Id
         $workbench=Wait-Owned $app 'PA Work Tools' $false $true
-        $barTitle='PA Work Tools · 便签工具栏'
-        $app.Refresh()
-        $privateCommitBefore=$app.PrivateMemorySize64
-        $beforeWS=[PaColdPointer]::PrivateWorkingSet($app.Handle)
-        $coldClock=[Diagnostics.Stopwatch]::StartNew()
-        $coldClock.Stop()
-
-        if (@([PaColdPointer]::Notes($id)).Count -ne 0 -or [PaColdPointer]::Find($id,$barTitle,$false,$true) -ne [IntPtr]::Zero){
-            throw 'Saved notes were exposed before the first user action'
+        $title='PA Work Tools · 便签工具栏'
+        $popupTitle='PA Work Tools · 便签菜单'
+        $tray=Wait-Owned $app 'RolanTrayWindow' $true $false
+        $null=[PaColdPointer]::OwnerThread($id,$workbench)
+        Click-AccessibleControl $id $workbench '便签'
+        Confirm-Condition { $null -ne (Find-AccessibleControl $workbench '显示便签') } 'Workbench Notes module did not render after its navigation click'
+        if (@([PaColdPointer]::Notes($id)).Count -ne 0 -or [PaColdPointer]::Find($id,$title,$false,$true) -ne [IntPtr]::Zero){
+            throw 'Entering the Workbench module exposed saved notes without a Show action'
         }
         [PaColdPointer]::Post($id,$workbench,0x0010)
-        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($workbench) } 'Workbench did not retire to its tray'
-        if ([PaColdPointer]::KeyHeld(0x10) -or [PaColdPointer]::KeyHeld(0x70) -or [PaColdPointer]::KeyHeld(0x11)) {
-            throw 'Notes qualification keys already held'
-        }
-        $coldClock.Restart()
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($workbench) } 'Workbench did not park in tray'
+        $beforeWS=[PaColdPointer]::PrivateWorkingSet($app.Handle)
+        $clock=[Diagnostics.Stopwatch]::StartNew()
         [PaColdPointer]::Key(0xa0,$true)
         [PaColdPointer]::Key(0x70,$true)
-        $bar=Wait-Owned $app $barTitle $false $true
-        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 3 } 'Shift+F1 did not open the three saved notes'
-        $coldBothVisible=$coldClock.Elapsed.TotalMilliseconds
-        $sampleNote=@([PaColdPointer]::Notes($id) | Where-Object { ![PaColdPointer]::Pinned($id,$_) } |
-            Sort-Object { ([PaColdPointer]::Frame($_)).Top })[0]
-        $coldContentMs=$null
+        $bar=Wait-Owned $app $title $false $true
+        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 3 } 'Registered Shift+F1 did not show saved notes'
+        $coldVisible=$clock.Elapsed.TotalMilliseconds
+        $all=@([PaColdPointer]::Notes($id))
+        $fixedH=@($all | Where-Object {[PaColdPointer]::Pinned($id,$_)})[0]
+        $ordinary=@($all | Where-Object {![PaColdPointer]::Pinned($id,$_)} | Sort-Object {([PaColdPointer]::Frame($_)).Top})[0]
+        if (!$fixedH -or !$ordinary){throw 'The fixture must contain ordinary and pinned note windows'}
+        $coldPixels=$null
         try{
-            Confirm-Condition { [PaColdPointer]::OwnedPixel($id,$sampleNote,32,95,211,67,131) } 'Cold pixel witness unavailable'
-            $coldClock.Stop()
-            $coldContentMs=$coldClock.Elapsed.TotalMilliseconds
-        }catch{ Note 'NOTES COMPOSITED cold content time unavailable on this runner.' }
-
-        for ($i=0;$i -lt 3;$i++){
+            Confirm-Condition { [PaColdPointer]::OwnedPixel($id,$fixedH,32,108,83,129,197) -and
+                [PaColdPointer]::OwnedPixel($id,$ordinary,32,95,211,67,131) } 'Cold composed note witnesses absent'
+            $coldPixels=$clock.Elapsed.TotalMilliseconds
+        }catch{ Note 'NOTES COMPOSITED: cold pixel observation unavailable (not an interaction timestamp)' }
+        for ($repeat=0;$repeat -lt 3;$repeat++){
             [PaColdPointer]::Key(0x70,$true)
             Start-Sleep -Milliseconds 35
-            if (@([PaColdPointer]::Notes($id)).Count -ne 3 -or ![PaColdPointer]::IsWindowVisible($bar)){
-                throw 'Repeated held Shift+F1 toggled Notes'
+            if (@([PaColdPointer]::Notes($id)).Count -ne 3){throw 'Held Shift+F1 repeated'}
+        }
+        [PaColdPointer]::Key(0x70,$false)
+        [PaColdPointer]::Key(0xa0,$false)
+
+        $warm=[Collections.Generic.List[double]]::new()
+        $pixels=[Collections.Generic.List[double]]::new()
+        for($cycle=0;$cycle -lt 30;$cycle++){
+            Notes-Hotkey
+            Confirm-Condition { ![PaColdPointer]::IsWindowVisible($bar) -and
+                @([PaColdPointer]::Notes($id)).Count -eq 0 } 'Global hide left a pinned/normal HWND or the bar visible'
+            $clock.Restart()
+            Notes-Hotkey
+            Confirm-Condition { [PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 3 -and
+                [PaColdPointer]::IsWindowVisible($fixedH) -and [PaColdPointer]::IsWindowVisible($ordinary) -and
+                [PaColdPointer]::Pinned($id,$fixedH) } 'Global show did not restore the same pinned and ordinary HWNDs'
+            $warm.Add($clock.Elapsed.TotalMilliseconds)
+            if ($null -ne $coldPixels) {
+                try{
+                    Confirm-Condition { [PaColdPointer]::OwnedPixel($id,$fixedH,32,108,83,129,197) -and
+                        [PaColdPointer]::OwnedPixel($id,$ordinary,32,95,211,67,131) } 'Composed note witnesses absent'
+                    $pixels.Add($clock.Elapsed.TotalMilliseconds)
+                }catch{ Note "NOTES COMPOSITED warm cycle missing: $cycle" }
             }
         }
-        [PaColdPointer]::Key(0x70,$false)
-        [PaColdPointer]::Key(0x70,$true)
-        Confirm-Condition {
-            ![PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 1
-        } 'The hotkey did not collapse ordinary Notes while retaining its fixed reference'
-        $pinned=@([PaColdPointer]::Notes($id))[0]
-        if (![PaColdPointer]::Pinned($id,$pinned) -or [PaColdPointer]::IsWindowVisible($workbench)){
-            throw 'The reference lost native topmost or Notes opened Workbench'
-        }
-        [PaColdPointer]::Key(0x70,$false)
-        [PaColdPointer]::Key(0xa0,$false)
-        # Restore both ordinary notes for an independent fixed-image
-        # measurement phase, BEFORE closing the fixed 4K window.
-        [PaColdPointer]::Key(0xa0,$true)
-        [PaColdPointer]::Key(0x70,$true)
-        [PaColdPointer]::Key(0x70,$false)
-        [PaColdPointer]::Key(0xa0,$false)
-        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 3 } 'Reference-on measurement could not expand Notes'
-        Measure-NotesFixedImage $app $id $bar $pinned $sampleNote $coldContentMs $coldBothVisible $beforeWS
-        [PaColdPointer]::Key(0xa0,$true)
-        [PaColdPointer]::Key(0x70,$true)
-        [PaColdPointer]::Key(0x70,$false)
-        [PaColdPointer]::Key(0xa0,$false)
-        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 1 } 'Reference-on measurement did not finish collapsed'
-        [PaColdPointer]::NotesDrag($id,$pinned)
-        [PaColdPointer]::NotesClick($id,$pinned,32,108)
-        Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $pinned } 'The pinned Notes editor failed to get actual mouse focus'
-        [PaColdPointer]::Key(0x2e,$true)
-        [PaColdPointer]::Key(0x2e,$false)
-        Confirm-Condition { [IO.File]::ReadAllText($md) -ceq "first`n`nlast" } 'Delete from the painted image did not remove exactly one complete Markdown reference'
-        [PaColdPointer]::Key(0xa2,$true)
-        [PaColdPointer]::Key(0x5a,$true)
-        [PaColdPointer]::Key(0x5a,$false)
-        [PaColdPointer]::Key(0xa2,$false)
-        Confirm-Condition { [IO.File]::ReadAllText($md) -ceq $before } 'Ctrl+Z did not restore the entire original image reference'
-        if ((Get-FileHash -LiteralPath $pic -Algorithm SHA256).Hash -cne $hash){throw 'Image editing altered the stored source asset'}
-        [PaColdPointer]::NotesClick($id,$pinned,-24,22)
-        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($pinned) } 'The actual note close button did not remove the fixed note'
-        [PaColdPointer]::Key(0xa0,$true)
-        [PaColdPointer]::Key(0x70,$true)
-        [PaColdPointer]::Key(0x70,$false)
-        [PaColdPointer]::Key(0xa0,$false)
-        Confirm-Condition { [PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 2 } 'Closed fixed reference revived or ordinary reference did not reopen'
-        $saved = Get-Content -LiteralPath $index -Raw | ConvertFrom-Json -AsHashtable
-        if ($saved.notes[$fixed].open -or !$saved.notes[$fixed].pinned -or [IO.File]::ReadAllText($md) -cne $before){
-            throw 'Closing did not persist state independently of the fixed note text and pin preference'
-        }
-        $warm=[Collections.Generic.List[double]]::new()
-        for ($cycle=0;$cycle -lt 30;$cycle++){
-            [PaColdPointer]::Key(0xa0,$true)
-            try{
-                [PaColdPointer]::Key(0x70,$true)
-                [PaColdPointer]::Key(0x70,$false)
-                Confirm-Condition { ![PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 0 } 'Notes warm collapse did not retire all ordinary windows'
-                $sample=[Diagnostics.Stopwatch]::StartNew()
-                [PaColdPointer]::Key(0x70,$true)
-                [PaColdPointer]::Key(0x70,$false)
-                Confirm-Condition { [PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 2 } 'Notes warm restore lost the ordinary window or revived the closed reference'
-                $warm.Add($sample.Elapsed.TotalMilliseconds)
-            }finally{[PaColdPointer]::Key(0xa0,$false)}
-        }
-        $ordered=@($warm | Sort-Object)
+        $memory=[PaColdPointer]::PrivateWorkingSet($app.Handle)
         $app.Refresh()
-        Note ("NOTES POST-CLOSE CONTROL (500-index / 2 ordinary open / fixed 4K already closed during warm samples): visibility only; cold-group-ms={0:N1}, warm-30-p50-ms={1:N1}, warm-30-p95-ms={2:N1}, private-commit-before-MiB={3:N2}, private-commit-after-warm-MiB={4:N2}" -f
-            $coldBothVisible,$ordered[14],$ordered[28],($privateCommitBefore/1MB),($app.PrivateMemorySize64/1MB))
-        Note 'NOTES PASS: native caption mouse movement; exact packaged normal entry; no notes on startup, OS-generated Shift+F1 toggled, held key did not repeat, fixed native window remained, a real editor click+Delete+Ctrl+Z restored the original reference and asset, and close did not revive or delete the note.'
+        $ordered=@($warm | Sort-Object)
+        $wsStart=if ($beforeWS -lt 0){'unavailable'}else{'{0:N2}' -f ($beforeWS/1MB)}
+        $wsEnd=if ($memory -lt 0){'unavailable'}else{'{0:N2}' -f ($memory/1MB)}
+        Note ('NOTES FULL HIDE 30 (500 indexed / 3 open / pinned UHD is actually hidden): cold visible {0:N1} ms; warm visible P50/P95 {1:N1}/{2:N1} ms; process private working set MiB {3} to {4}; private commit now {5:N2} MiB' -f
+            $coldVisible,$ordered[14],$ordered[28],$wsStart,$wsEnd,($app.PrivateMemorySize64/1MB))
+        if ($pixels.Count -eq 30) {
+            $values=@($pixels | Sort-Object)
+            Note ('NOTES COMPOSITED: cold sampled {0:N1} ms; warm P50/P95 {1:N1}/{2:N1} ms; no physical or first-edit claim' -f $coldPixels,$values[14],$values[28])
+        }else{Note "NOTES COMPOSITED: $($pixels.Count)/30 samples; no percentile claim"}
+
+        foreach($place in @('left','center','right')){ [PaColdPointer]::DragBar($id,$bar,$place) }
+        $frame=[PaColdPointer]::Frame($bar).ToString()
+        Click-AccessibleControl $id $bar '查看便签'
+        $popup=Wait-Owned $app $popupTitle $false $true
+        if ([PaColdPointer]::Frame($bar).ToString() -cne $frame){throw 'View expanded or moved the bar instead of an independent popup'}
+        Click-AccessibleControl $id $popup 'Fixture Group' $true
+        Confirm-Condition { $null -ne (Find-AccessibleControl $popup 'Synthetic ordinary' $true) } 'Second menu level did not show the selected group'
+        if ($null -ne (Find-AccessibleControl $popup 'Synthetic second ordinary' $true)){throw 'Other groups leaked into the submenu'}
+        Click-AccessibleControl $id $popup 'Synthetic ordinary' $true
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($popup) -and [PaColdPointer]::GetForegroundWindow() -eq $ordinary } 'Clicking a note submenu row did not focus the same note'
+        Click-AccessibleControl $id $bar '查看便签'
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($popup) -and [PaColdPointer]::GetForegroundWindow() -eq $popup } 'View popup did not own keyboard navigation'
+        [PaColdPointer]::Key(0x27,$true);[PaColdPointer]::Key(0x27,$false)
+        Confirm-Condition { $null -ne (Find-AccessibleControl $popup 'Synthetic fixed' $true) } 'Right Arrow did not enter the second level'
+        [PaColdPointer]::Key(0x1b,$true);[PaColdPointer]::Key(0x1b,$false)
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($popup) -and $null -eq (Find-AccessibleControl $popup 'Synthetic fixed' $true) } 'First Escape did not close only the submenu'
+        [PaColdPointer]::Key(0x1b,$true);[PaColdPointer]::Key(0x1b,$false)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($popup) -and [PaColdPointer]::IsWindowVisible($bar) } 'Second Escape did not close the independent menu'
+        Note 'NOTES INPUT: left/middle/right actual native bar drags, owned two-level compact menu, pointer row and keyboard navigation'
+
+        Click-AccessibleControl $id $bar '便签设置'
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($popup) } 'Settings did not open on the bar'
+        Click-AccessibleControl $id $popup '降低背景不透明度'
+        Confirm-Condition { (Notes-State $id $bar) -eq 85 -and ((Notes-State $id $fixedH) -band 255) -eq 85 -and
+            ((Notes-State $id $ordinary) -band 255) -eq 85 } 'Bar and both note windows did not paint the same live opacity'
+        Click-AccessibleControl $id $popup '保存设置'
+        Confirm-Condition { (Get-Content -LiteralPath $prefs -Raw | ConvertFrom-Json).opacity -eq 85 } 'Global opacity did not persist in the one preferences file'
+        [PaColdPointer]::Key(0x1b,$true);[PaColdPointer]::Key(0x1b,$false)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($popup) } 'Settings could not dismiss'
+        if ([IO.File]::ReadAllText($md) -cne $before) { throw 'Display preferences rewrote Markdown' }
+
+        [PaColdPointer]::NotesDrag($id,$fixedH)
+        [PaColdPointer]::NotesClick($id,$fixedH,32,108)
+        Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $fixedH } 'Editing did not take native focus'
+        [PaColdPointer]::Key(0x2e,$true);[PaColdPointer]::Key(0x2e,$false)
+        Confirm-Condition { [IO.File]::ReadAllText($md) -ceq "first`n`nlast" } 'Delete did not remove exactly the entire image reference'
+        [PaColdPointer]::Key(0xa2,$true);[PaColdPointer]::Key(0x5a,$true);[PaColdPointer]::Key(0x5a,$false);[PaColdPointer]::Key(0xa2,$false)
+        Confirm-Condition { [IO.File]::ReadAllText($md) -ceq $before } 'Undo did not restore the original image reference'
+        if ((Get-FileHash -LiteralPath $pic -Algorithm SHA256).Hash -cne $hash){throw 'Image editing modified the original asset'}
+
+        [PaColdPointer]::NotesClick($id,$fixedH,24,59)
+        [PaColdPointer]::Key(0xa2,$true);[PaColdPointer]::Key(0x23,$true);[PaColdPointer]::Key(0x23,$false);[PaColdPointer]::Key(0xa2,$false)
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        [PaColdPointer]::TypeNotesWitness($id,$fixedH)
+        Confirm-Condition { ((Notes-State $id $fixedH) -band 0x700) -eq 0x700 } 'Completing Markdown hid syntax while the caret was in the edited source node'
+        Confirm-Condition { [IO.File]::ReadAllText($md).EndsWith("last`n**BoldProbe**") } 'Typed Markdown was not persisted verbatim'
+        [PaColdPointer]::NotesClick($id,$fixedH,28,56)
+        Confirm-Condition { ((Notes-State $id $fixedH) -band 0x700) -eq 0x500 } 'Leaving the active node did not render its formatting'
+        Note 'NOTES INPUT: typed Markdown markers visible at caret, then rendered after a real click elsewhere; original image Delete/Undo still passed'
+
+        $pinButton=Find-AccessibleControl $fixedH '置顶便签'
+        if (!$pinButton){throw 'Missing accessible name for pin toggle'}
+        $toggle=$pinButton.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern)
+        if ($toggle.Current.ToggleState -ne [Windows.Automation.ToggleState]::On) { throw 'Pin UIA toggle state not On' }
+        Click-AccessibleControl $id $fixedH '置顶便签'
+        Confirm-Condition { ![PaColdPointer]::Pinned($id,$fixedH) } 'Pin icon did not release native topmost'
+        Click-AccessibleControl $id $fixedH '置顶便签'
+        Confirm-Condition { [PaColdPointer]::Pinned($id,$fixedH) } 'Pin icon did not restore topmost'
+        Click-AccessibleControl $id $fixedH '关闭便签'
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($fixedH) } 'Close icon did not hide its own note'
+        $saved=Get-Content -LiteralPath $index -Raw | ConvertFrom-Json -AsHashtable
+        if ($saved.notes[$fixed].open -or !$saved.notes[$fixed].pinned -or !(Test-Path -LiteralPath $md)){
+            throw 'Close deleted the note or its pin preference'
+        }
+        Click-AccessibleControl $id $bar '新建便签'
+        Confirm-Condition { (Get-Content -LiteralPath $index -Raw | ConvertFrom-Json -AsHashtable).notes.Count -eq 501 } 'The new icon did not create one note'
+        Click-AccessibleControl $id $bar '隐藏全部便签，包括置顶'
+        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 0 -and ![PaColdPointer]::IsWindowVisible($bar) } 'Bar hide icon did not hide everything'
+        $message=[PaColdPointer]::RegisterWindowMessage('PaWorkTools.Gpui.Wake')
+        [PaColdPointer]::Post($id,$tray,$message)
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($workbench) -and [PaColdPointer]::GetForegroundWindow() -eq $workbench } 'Workbench did not restore'
+        Click-AccessibleControl $id $workbench '便签'
+        Click-AccessibleControl $id $workbench '显示便签'
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 3 -and
+            ![PaColdPointer]::IsWindowVisible($fixedH) } 'Workbench module did not show only the original open/new windows'
+        Click-AccessibleControl $id $workbench '隐藏全部'
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 0 -and
+            [PaColdPointer]::IsWindowVisible($workbench) } 'Workbench hide did not keep its own independent page'
+        Note 'NOTES PASS: real Workbench module, registered all-hide, same HWNDs and pin recovery, one shared opacity, compact native menus and draggable strip, live Markdown and image editing, named pin/new/close/hide controls'
         return $true
-    } finally {
-        foreach ($key in @(0x70,0xa0,0x2e,0x5a,0xa2)){
+    }finally{
+        foreach($key in @(0x70,0xa0,0x2e,0x5a,0xa2,0x23,0x0d,0x27,0x1b)){
             if([PaColdPointer]::KeyHeld($key)){[PaColdPointer]::Key($key,$false)}
         }
+        if([PaColdPointer]::Held()){[PaColdPointer]::Button($false)}
         [PaColdPointer]::Move($cursor)
-        if (!$app.HasExited){$app.Kill();$null=$app.WaitForExit(3000)}
+        if(!$app.HasExited){$app.Kill();$null=$app.WaitForExit(3000)}
         $app.Dispose()
     }
 }

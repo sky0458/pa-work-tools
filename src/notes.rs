@@ -2,7 +2,7 @@
 #[path = "notes_assets.rs"]
 mod assets;
 #[path = "notes_bar.rs"]
-mod bar;
+pub(crate) mod bar;
 #[path = "notes_document.rs"]
 mod document;
 #[path = "notes_editor.rs"]
@@ -17,12 +17,13 @@ pub(crate) mod prefs;
 mod workspace;
 
 use anyhow::{anyhow, ensure, Result};
-use gpui::{px,size,App,AppContext,AsyncApp,Bounds,WindowHandle};
-use std::{cell::RefCell,collections::{BTreeMap,BTreeSet},path::PathBuf,rc::Rc,
-    sync::{Arc,atomic::{AtomicU64,Ordering}},time::{Duration,Instant}};
+use gpui::{px,size,App,AppContext,AsyncApp,Bounds,Entity,WindowHandle};
+use std::{cell::{Cell,RefCell},collections::{BTreeMap,BTreeSet},path::PathBuf,rc::Rc,
+    sync::{Arc,atomic::{AtomicU64,AtomicU8,Ordering}},time::{Duration,Instant}};
 use uuid::Uuid;
 use crate::desk::Desk;
-use self::{bar::{Bar,Data},editor::NoteView,prefs::{Frame,Location,Prefs},
+use rolan_core::geometry::{Rect,MonitorSet};
+use self::{bar::{Bar,Data,Flyout,Pane},editor::NoteView,prefs::{Frame,Location,Prefs},
     workspace::{Catalog,ImageSize,Meta,Paper,Visibility,Workspace,MAX_VISIBLE}};
 
 #[derive(Clone,Copy)]
@@ -34,27 +35,53 @@ pub enum Mutation {
 }
 
 pub enum Command {
-    Show, Toggle, Collapse, HideAll, Topology, BarResize,
+    Show, Toggle, HideAll, Topology,
+    Flyout(Pane,Rect), MenuLayout(u64), DismissMenu(u64,bool), ManageInWorkbench,
     New(Option<Uuid>,Option<Uuid>),
     Open(Uuid,Uuid),
     Mutate(Uuid,Uuid,Mutation),
     Group(Uuid,Option<Uuid>,Option<String>),
-    Settings{enabled:bool,login:bool,hotkey:String,opacity:u8},
-    Preview(u8), Switch(Uuid),
+    Settings{enabled:bool,login:bool,hotkey:String,opacity:u8,lease:u64,revision:u64},
+    Preview{lease:u64,revision:u64,value:u8}, CancelPreview(u64), Switch(Uuid),
     Pick(Picker), Picked(Picker,Option<PathBuf>), Reveal,
     NoteFrame(Uuid,Uuid,Frame), BarFrame(Frame),
     Flush(async_channel::Sender<bool>), Resume,
 }
 
+const HIDDEN:u8=0;
+const SUMMONED:u8=1;
+const MANUAL:u8=2;
+
 #[derive(Clone)]
 pub struct Handle {
     tx:async_channel::Sender<(u64,Command)>,
     fence:Arc<AtomicU64>,
+    wants:Arc<AtomicU8>,
+    visibility_signal:async_channel::Sender<()>,
+    priority_hide:async_channel::Sender<()>,
+    leases:Arc<AtomicU64>,
 }
 impl Handle {
+    pub fn shown(&self)->bool{self.wants.load(Ordering::Acquire)!=HIDDEN}
+    pub fn lease(&self)->u64{self.leases.fetch_add(1,Ordering::Relaxed)+1}
     pub fn send(&self,command:Command){
-        let next=matches!(&command,Command::Show|Command::Toggle|Command::Collapse|Command::HideAll|
-            Command::Switch(_)|Command::Picked(Picker::Open|Picker::Create,Some(_))|Command::Flush(_)|
+        let visibility=match &command{
+            Command::Show=>{self.wants.store(MANUAL,Ordering::Release);true}
+            Command::HideAll=>{self.wants.store(HIDDEN,Ordering::Release);true}
+            Command::Toggle=>{
+                let _=self.wants.fetch_update(Ordering::AcqRel,Ordering::Acquire,|state|
+                    Some(if state==HIDDEN{SUMMONED}else{HIDDEN}));
+                true
+            }
+            _=>false,
+        };
+        if visibility{
+            self.fence.fetch_add(1,Ordering::AcqRel);
+            if !self.shown(){let _=self.priority_hide.try_send(());}
+            let _=self.visibility_signal.try_send(());
+            return;
+        }
+        let next=matches!(&command,Command::Switch(_)|Command::Picked(Picker::Open|Picker::Create,Some(_))|Command::Flush(_)|
             Command::Mutate(_,_,Mutation::Close|Mutation::Trash));
         let fence=if next{self.fence.fetch_add(1,Ordering::AcqRel)+1}else{self.fence.load(Ordering::Acquire)};
         let _=self.tx.try_send((fence,command));
@@ -106,70 +133,171 @@ impl Io{
     fn reset(&self){*self.cache.borrow_mut()=assets::Cache::default();}
 }
 
-pub fn start(desk:Arc<Desk>,cx:&mut App)->Handle{
+#[derive(Default)]
+struct Surfaces {
+    bar:Option<WindowHandle<Bar>>,
+    menu:Option<WindowHandle<Flyout>>,
+    notes:BTreeMap<Uuid,WindowHandle<NoteView>>,
+}
+
+#[derive(Clone,Copy)]
+struct Preview { lease:u64,value:u8 }
+
+#[derive(Clone)]
+pub struct Link {
+    pub state:Entity<Data>,
+    host:Rc<Cell<Option<WindowHandle<crate::home::Home>>>>,
+}
+impl Link {
+    pub fn bind(&self,host:WindowHandle<crate::home::Home>){self.host.set(Some(host));}
+    fn update(&self,cx:&mut AsyncApp,apply:impl FnOnce(&mut Data,&mut gpui::Context<Data>))->bool{
+        self.host.get().is_some_and(|host|
+            host.update(cx,|_,_,c|self.state.update(c,apply)).is_ok())
+    }
+
+    /// Acquire the fallible window context before creating a Notes surface.
+    /// GPUI can poll this task inside a native modal loop; do not call its
+    /// panicking AsyncApp::update/open_window wrappers across that borrow.
+    async fn open<T:gpui::Render+'static>(
+        &self,cx:&mut AsyncApp,role:native::Role,width:f32,height:f32,
+        make:impl FnOnce(&mut gpui::Window,&mut App)->Entity<T>+'static,
+    )->Result<WindowHandle<T>>{
+        let mut make=Some(make);
+        let until=Instant::now()+Duration::from_secs(2);
+        let mut delay=8;
+        loop{
+            if let Some(host)=self.host.get(){
+                if let Ok(task)=gpui::AnyWindowHandle::from(host).update(cx,|_,_,app|{
+                    let initial=Bounds::centered(None,size(px(width),px(height)),app);
+                    app.open_window(native::options(initial,role),make.take().expect("owned notes builder"))
+                }){
+                    return task.await;
+                }
+            }
+            ensure!(Instant::now()<until,"便签界面暂不可用");
+            cx.background_executor().timer(Duration::from_millis(delay)).await;
+            delay=(delay*2).min(128);
+        }
+    }
+}
+
+pub fn start(desk:Arc<Desk>,cx:&mut App)->(Handle,Link){
     let(tx,rx)=async_channel::bounded(128);
-    let handle=Handle{tx,fence:Arc::new(AtomicU64::new(0))};
+    let(visibility_signal,vis)=async_channel::bounded(1);
+    let(priority_hide,hide)=async_channel::bounded(1);
+    let handle=Handle{tx,fence:Arc::new(AtomicU64::new(0)),wants:Arc::new(AtomicU8::new(HIDDEN)),
+        visibility_signal,priority_hide,leases:Arc::new(AtomicU64::new(0))};
     let prefs=desk.locked().notes_prefs.clone();
     let issue=desk.locked().notes_settings_error.clone();
+    let effective_opacity=prefs.opacity;
+    let data=Link{state:cx.new(|_|Data{prefs:Rc::new(prefs.clone()),effective_opacity,feedback:issue.clone(),..Default::default()}),
+        host:Rc::new(Cell::new(None))};
+    let surfaces=Rc::new(RefCell::new(Surfaces::default()));
+    let visible_surfaces=surfaces.clone();
+    let visibility=handle.clone();
+    let visible_data=data.clone();
     let mut session=Controller{
-        prefs,desk,handle:handle.clone(),io:Io::new(),bar:None,bar_screen:None,windows:BTreeMap::new(),ws:None,
+        pref_snapshot:Rc::new(prefs.clone()),prefs,desk,handle:handle.clone(),io:Io::new(),bar:None,bar_screen:None,
+        menu:None,anchor:None,menu_serial:0,pref_revision:0,preview_epoch:0,
+        windows:BTreeMap::new(),ws:None,surfaces,data:data.clone(),
         mode:Visibility::Hidden,preview:None,error:issue,opening:false,picker_pending:false,readonly_open:BTreeSet::new(),
         frozen:false,fence:0,snapshot:None,
     };
     cx.spawn(async move |cx|{
-        while let Ok((fence,command))=rx.recv().await{
-            session.fence=fence;
-            if let Err(_) = session.command(command,cx).await{
-                // Handler-specific errors are surfaced with fixed user-facing text. Never log a note,
-                // filename, absolute path, selection, title or attachment bytes on this path.
-                if session.error.is_none(){session.error=Some("便签操作未完成；原文件已保留。".into());}
+        // A folder or image job can be awaiting disk on the controller.
+        // All-hide still runs on the owner UI thread without waiting for I/O.
+        while hide.recv().await.is_ok(){
+            let mut delay=8;
+            while !visibility.shown(){
+                let (bar,menu,notes)={let live=visible_surfaces.borrow();
+                    (live.bar,live.menu,live.notes.values().copied().collect::<Vec<_>>())};
+                let mut busy=false;
+                if let Some(w)=menu{busy|=w.update(cx,|menu,_,c|{native::hide(menu.hwnd);menu.end(c);}).is_err();}
+                if let Some(w)=bar{busy|=w.update(cx,|bar,_,_|native::hide(bar.hwnd)).is_err();}
+                for w in notes{busy|=w.update(cx,|note,_,c|note.hide(c)).is_err();}
+                if !busy{
+                    // Do not publish an older hidden state over a new Show.
+                    if !visibility.shown(){
+                        let _=visible_data.update(cx,|data,c|{if data.visible{data.visible=false;c.notify();}});
+                    }
+                    break;
+                }
+                cx.background_executor().timer(Duration::from_millis(delay)).await;
+                delay=(delay*2).min(128);
+            }
+        }
+    }).detach();
+    cx.spawn(async move |cx|{
+        loop {
+            let intent=vis.recv();let ordinary=rx.recv();
+            futures::pin_mut!(intent,ordinary);
+            let result=match futures::future::select(intent,ordinary).await{
+                futures::future::Either::Left((Ok(()),_))=>{
+                    session.fence=session.handle.fence.load(Ordering::Acquire);
+                    session.visibility(cx).await
+                }
+                futures::future::Either::Right((Ok((fence,command)),_))=>{
+                    session.fence=fence;
+                    session.command(command,cx).await
+                }
+                _=>break,
+            };
+            if result.is_err() && session.error.is_none(){
+                session.error=Some("便签操作未完成；原文件已保留。".into());
             }
             session.refresh_bar(cx);
         }
     }).detach();
-    handle
+    (handle,data)
 }
 
 struct Controller{
     prefs:Prefs,
+    pref_snapshot:Rc<Prefs>,
+    pref_revision:u64,
+    preview_epoch:u64,
     desk:Arc<Desk>,
     handle:Handle,
     io:Io,
     bar:Option<WindowHandle<Bar>>,
     bar_screen:Option<String>,
+    menu:Option<WindowHandle<Flyout>>,
+    anchor:Option<Rect>,
+    menu_serial:u64,
     windows:BTreeMap<Uuid,WindowHandle<NoteView>>,
     ws:Option<Workspace>,
-    snapshot:Option<Rc<Catalog>>,
+    data:Link,
+    surfaces:Rc<RefCell<Surfaces>>,
     mode:Visibility,
-    preview:Option<u8>,
+    preview:Option<Preview>,
     error:Option<String>,
     opening:bool,
     picker_pending:bool,
     readonly_open:BTreeSet<Uuid>,
     frozen:bool,
     fence:u64,
+    snapshot:Option<Rc<Catalog>>,
 }
 
 impl Controller{
-    fn eager(&self)->bool{self.fence==self.handle.fence.load(Ordering::Acquire)}
-    fn refresh_bar(&mut self,cx:&mut AsyncApp){
-        let Some(bar)=self.bar else{return;};
-        if self.snapshot.as_deref()!=self.ws.as_ref().map(|ws|&ws.catalog){
-            self.snapshot=self.ws.as_ref().map(|ws|Rc::new(ws.catalog.clone()));
-        }
-        let data=Data{
-            prefs:self.prefs.clone(),catalog:self.snapshot.clone(),read_only:self.ws.as_ref().is_some_and(|w|w.read_only),
-            feedback:self.error.clone(),loading:self.opening,
+    fn eager(&self)->bool{self.handle.shown() && self.fence==self.handle.fence.load(Ordering::Acquire)}
+    fn shade(&self)->u8{self.preview.map_or(self.prefs.opacity,|p|p.value)}
+    fn refresh_bar(&self,cx:&mut AsyncApp){
+        let next=Data{
+            prefs:self.pref_snapshot.clone(),catalog:self.snapshot.clone(),visible:self.handle.shown() && self.mode==Visibility::Expanded,
+            effective_opacity:self.shade(),pref_revision:self.pref_revision,
+            read_only:self.ws.as_ref().is_some_and(|w|w.read_only),feedback:self.error.clone(),loading:self.opening,
             bound:self.desk.locked().bound.values().any(|(_,action)|action==prefs::ACTION),
             picker_pending:self.picker_pending,
         };
-        let _=bar.update(cx,|root,_,cx|root.update(data,cx));
+        let _=self.data.update(cx,|data,c|{if *data!=next{*data=next;c.notify();}});
     }
 
     async fn save_prefs(&mut self,next:Prefs,manual:bool,cx:&mut AsyncApp)->Result<()>{
         let desk=self.desk.clone();
         let next_saved=next.clone();
         cx.background_executor().spawn(async move{desk.set_notes_prefs(next_saved,manual)}).await?;
+        if next!=self.prefs{self.pref_snapshot=Rc::new(next.clone());}
         self.prefs=next;
         Ok(())
     }
@@ -180,23 +308,25 @@ impl Controller{
                 .or_else(||rolan_platform_windows::monitors::enumerate().primary().cloned()).ok_or_else(||anyhow!("没有显示器"))?;
             let rect=native::place_bar(&screen,self.prefs.bar_frames.get(&screen.key),native::BAR_HEIGHT);
             self.bar_screen=Some(screen.key);
-            let initial=cx.update(|app|Bounds::centered(None,size(px(584.),px(native::BAR_HEIGHT as f32)),app));
             let api=self.handle.clone();
-            let bar=cx.open_window(native::options(initial,native::Role::Bar),move|win,cx|{
+            let data=self.data.state.clone();
+            let bar=self.data.open(cx,native::Role::Bar,584.,native::BAR_HEIGHT as f32,move|win,cx|{
                 win.set_window_title("PA Work Tools · 便签工具栏");
                 cx.new(|cx:&mut gpui::Context<Bar>|{
                     let hwnd=native::raw(win).unwrap_or_default();
                     let notify=api.clone();
-                    let ready=native::install(hwnd,native::Role::Bar,move|frame|notify.send(Command::BarFrame(frame))).is_ok()
-                        && native::set_bounds(hwnd,rect);
+                    let drag=api.clone();
+                    let ready=native::install(hwnd,native::Role::Bar,move|frame|notify.send(Command::BarFrame(frame)),
+                        move||drag.send(Command::DismissMenu(0,false))).is_ok() && native::set_bounds(hwnd,rect);
                     let close=api.clone();
-                    win.on_window_should_close(cx,move|_,_|{close.send(Command::Collapse);false});
+                    win.on_window_should_close(cx,move|_,_|{close.send(Command::HideAll);false});
                     win.bounds_changed(cx);
-                    Bar::new(if ready{hwnd}else{0},api,cx)
+                    Bar::new(if ready{hwnd}else{0},api,data,cx)
                 })
             }).await?;
-            if bar.update(cx,|view,w,_|{if view.hwnd==0{w.remove_window();false}else{true}})?{self.bar=Some(bar);}
-            else{return Err(anyhow!("无法创建独立便签工具栏"));}
+            if bar.update(cx,|view,w,_|{if view.hwnd==0{w.remove_window();false}else{true}})?{
+                self.bar=Some(bar);self.surfaces.borrow_mut().bar=Some(bar);
+            }else{return Err(anyhow!("无法创建独立便签工具栏"));}
         }
         self.refresh_bar(cx);
         if let Some(bar)=self.bar.filter(|_|self.mode==Visibility::Expanded && self.eager()){
@@ -208,20 +338,77 @@ impl Controller{
         }
         Ok(())
     }
-    fn resize_bar(&mut self,cx:&mut AsyncApp,topology:bool){
+
+    fn topology_bar(&mut self,cx:&mut AsyncApp){
         let Some(bar)=self.bar else{return;};
         let screens=rolan_platform_windows::monitors::enumerate();
         let Some(screen)=self.bar_screen.as_deref().and_then(|key|screens.by_key(key)).or_else(||screens.primary())else{return;};
-        let default=self.prefs.bar_frames.get(&screen.key);
         let _=bar.update(cx,|root,w,c|{
-            let remembered=if !topology{
-                native::actual(root.hwnd).map(|r|Frame{monitor:screen.key.clone(),
-                    x:screen.to_dip((r.left-screen.work_rect.left)as f32).round()as i32,
-                    y:screen.to_dip((r.top-screen.work_rect.top)as f32).round()as i32,width:584,height:root.height()})
-            }else{None};
-            native::set_bounds(root.hwnd,native::place_bar(screen,remembered.as_ref().or(default),root.height()));
-            root.monitor=Some(screen.key.clone());w.bounds_changed(c);c.notify();
+            native::set_bounds(root.hwnd,native::place_bar(screen,self.prefs.bar_frames.get(&screen.key),native::BAR_HEIGHT));
+            root.appearance(native::high_contrast(),native::transparency(),w,c);
+            w.bounds_changed(c);c.notify();
         });
+        self.layout_menu(0,&screens,cx);
+    }
+
+    fn layout_menu(&self,serial:u64,screens:&MonitorSet,cx:&mut AsyncApp){
+        let (Some(menu),Some(anchor))=(self.menu,self.anchor)else{return;};
+        let _=menu.update(cx,|root,w,c|{
+            if root.serial==0 || serial!=0 && root.serial!=serial{return;}
+            let (width,height)=root.dimensions();
+            if let Some(bounds)=native::place_menu(screens,anchor,width,height){
+                root.set_flip(bounds.left<anchor.left,c);
+                native::set_bounds(root.hwnd,bounds);
+                w.bounds_changed(c);
+            }
+        });
+    }
+
+    fn dismiss_menu(&mut self,serial:u64,focus:bool,cx:&mut AsyncApp){
+        if serial!=0 && serial!=self.menu_serial{return;}
+        self.anchor=None;
+        if let Some(menu)=self.menu{let _=menu.update(cx,|root,_,c|{native::hide(root.hwnd);root.end(c);});}
+        if focus && self.handle.shown(){
+            if let Some(bar)=self.bar{let _=bar.update(cx,|root,w,c|{native::show(root.hwnd,true);root.focus(w,c);});}
+        }
+    }
+
+    async fn open_menu(&mut self,pane:Pane,anchor:Rect,cx:&mut AsyncApp)->Result<()>{
+        if !self.eager(){return Ok(());}
+        let Some(bar)=self.bar else{return Ok(());};
+        let owner=bar.update(cx,|root,_,_|root.hwnd)?;
+        if self.menu.is_none(){
+            let data=self.data.state.clone();
+            let api=self.handle.clone();
+            let menu=self.data.open(cx,native::Role::Menu,199.,120.,move|win,cx|{
+                win.set_window_title("PA Work Tools · 便签菜单");
+                cx.new(|cx:&mut gpui::Context<Flyout>|{
+                    let raw=native::raw(win).unwrap_or_default();
+                    let ok=native::install(raw,native::Role::Menu,|_|{},||{}).is_ok() && native::owner(raw,owner).is_ok();
+                    let close=api.clone();
+                    let id=cx.weak_entity();
+                    win.on_window_should_close(cx,move|_,c|{
+                        let _=id.update(c,|menu,_|close.send(Command::DismissMenu(menu.serial,false)));
+                        false
+                    });
+                    let hide=api.clone();
+                    cx.observe_window_activation(win,move|menu,_,_|{
+                        if menu.serial!=0 && !native::foreground(menu.hwnd){hide.send(Command::DismissMenu(menu.serial,false));}
+                    }).detach();
+                    Flyout::new(if ok{raw}else{0},api,data,cx)
+                })
+            }).await?;
+            ensure!(menu.update(cx,|root,w,_|{if root.hwnd==0{w.remove_window();false}else{true}})?,"无法建立便签菜单");
+            self.menu=Some(menu);self.surfaces.borrow_mut().menu=Some(menu);
+        }
+        if !self.eager(){return Ok(());}
+        self.menu_serial=self.menu_serial.wrapping_add(1).max(1);
+        self.anchor=Some(anchor);
+        let menu=self.menu.expect("created menu");
+        menu.update(cx,|root,w,c|root.present(pane,self.menu_serial,w,c))?;
+        self.layout_menu(self.menu_serial,&rolan_platform_windows::monitors::enumerate(),cx);
+        if self.eager(){menu.update(cx,|root,_,_|native::show(root.hwnd,true))?;}
+        Ok(())
     }
 
     async fn ensure_workspace(&mut self,cx:&mut AsyncApp)->Result<()>{
@@ -263,11 +450,13 @@ impl Controller{
         if next!=self.prefs{
             self.save_prefs(next,false,cx).await.context("无法登记便签工作区")?;
         }
+        self.surfaces.borrow_mut().notes.clear();
         for (_,window) in std::mem::take(&mut self.windows){
             let _=window.update(cx,|note,w,c|{note.hide(c);w.remove_window();});
         }
         self.io.reset();
         self.readonly_open.clear();
+        self.snapshot=Some(Rc::new(work.catalog.clone()));
         self.ws=Some(work);
         self.error=None;
         Ok(())
@@ -281,6 +470,7 @@ impl Controller{
             if result.is_err(){work.catalog=original;}
             (work,result)
         }).await;
+        if result.is_ok(){self.snapshot=Some(Rc::new(updated.catalog.clone()));}
         self.ws=Some(updated);
         if result.is_err(){self.error=Some("索引保存失败或被外部修改；已保留原工作区状态。".into());}
         result
@@ -295,9 +485,10 @@ impl Controller{
             let made=work.new_note(group);
             (work,made)
         }).await;
+        if result.is_ok(){self.snapshot=Some(Rc::new(work.catalog.clone()));}
         self.ws=Some(work);
         match result{
-            Ok(id)=>{self.mode=Visibility::Expanded; self.reconcile(Some(id),cx).await;}
+            Ok(id)=>self.reconcile(Some(id),cx).await,
             Err(_)=>{self.error=Some("没能新增便签。请检查写权限，或先关闭一张便签（最多同时打开 12 张）。".into());}
         }
         Ok(())
@@ -318,24 +509,25 @@ impl Controller{
         let screens=rolan_platform_windows::monitors::enumerate();
         let frame=self.prefs.note_frames.get(&ws).and_then(|all|all.get(&id));
         let rect=native::place_note(&screens,frame,index,self.bar_screen.as_deref()).ok_or_else(||anyhow!("没有便签显示器"))?;
-        let initial=cx.update(|app|Bounds::centered(None,size(px(328.),px(254.)),app));
         let api=self.handle.clone();
         let io=self.io.clone();
-        let alpha=self.preview.unwrap_or(self.prefs.opacity);
-        let opened=cx.open_window(native::options(initial,native::Role::Note),move|win,cx|{
+        let alpha=self.shade();
+        let opened=self.data.open(cx,native::Role::Note,328.,254.,move|win,cx|{
             win.set_window_title("PA Work Tools · 独立便签");
             cx.new(|cx:&mut gpui::Context<NoteView>|{
                 let raw=native::raw(win).unwrap_or_default();
                 let move_api=api.clone();
-                let ready=native::install(raw,native::Role::Note,move|frame|move_api.send(Command::NoteFrame(ws,id,frame))).is_ok()
+                let ready=native::install(raw,native::Role::Note,move|frame|move_api.send(Command::NoteFrame(ws,id,frame)),||{}).is_ok()
                     && native::set_bounds(raw,rect);
                 let close=api.clone();
                 win.on_window_should_close(cx,move|_,_|{close.send(Command::Mutate(ws,id,Mutation::Close));false});
                 cx.observe_window_activation(win,|note,win,cx|{
-                    if !win.is_window_active(){note.flush(cx);}
+                    if !win.is_window_active(){note.deactivated(cx);}
                 }).detach();
                 win.bounds_changed(cx);
-                NoteView::new(ws,id,root,app_root,api,io,meta,if ready{raw}else{0},read_only,text,recovery,alpha,cx)
+                let note=NoteView::new(ws,id,root,app_root,api,io,meta,if ready{raw}else{0},read_only,text,recovery,alpha,cx);
+                note.bind_editor_focus(win,cx);
+                note
             })
         }).await?;
         ensure!(opened.update(cx,|note,w,_|{if note.raw_hwnd==0{w.remove_window();false}else{true}})?,"不能创建便签窗口");
@@ -345,7 +537,8 @@ impl Controller{
     async fn reconcile(&mut self,focus:Option<Uuid>,cx:&mut AsyncApp){
         let Some(work)=self.ws.as_ref()else{return;};
         let entries:Vec<_>=work.catalog.notes.iter().filter_map(|(id,meta)|{
-            if self.mode.shows(meta) || self.mode==Visibility::Expanded && work.read_only && self.readonly_open.contains(id){
+            if self.handle.shown() && (self.mode.shows(meta) ||
+                self.mode==Visibility::Expanded && work.read_only && self.readonly_open.contains(id)){
                 Some((*id,meta.clone()))
             }else{None}
         }).collect();
@@ -358,11 +551,11 @@ impl Controller{
             if !self.eager(){break;}
             let window=if let Some(window)=self.windows.get(&id){*window}
                 else{match self.note_window(id,meta.clone(),index,cx).await{
-                    Ok(window)=>{self.windows.insert(id,window);window}
+                    Ok(window)=>{self.windows.insert(id,window);self.surfaces.borrow_mut().notes.insert(id,window);window}
                     Err(_)=>{self.error=Some("部分便签内容无法读取；文件没有改动。".into());continue;}
                 }};
             if !self.eager(){break;}
-            let alpha=self.preview.unwrap_or(self.prefs.opacity);
+            let alpha=self.shade();
             let _=window.update(cx,|note,win,cx|{
                 let adjust_z=note.meta.pinned!=meta.pinned || !note.visible;
                 note.apply_meta(meta.clone(),cx);
@@ -379,19 +572,37 @@ impl Controller{
         }
     }
 
-    async fn transition(&mut self,mode:Visibility,focus_bar:bool,cx:&mut AsyncApp)->Result<()>{
-        self.mode=mode;
-        if mode==Visibility::Expanded {
-            self.ensure_bar(focus_bar,cx).await?;
-            if self.eager(){self.ensure_workspace(cx).await?;}
-        }else if let Some(bar)=self.bar{
-            let _=bar.update(cx,|view,w,c|{view.hide_dropdown(w,c);native::hide(view.hwnd);});
+    async fn visibility(&mut self,cx:&mut AsyncApp)->Result<()>{
+        let demand=self.handle.wants.load(Ordering::Acquire);
+        if demand==HIDDEN {
+            self.mode=Visibility::Hidden;
+            self.dismiss_menu(0,false,cx);
+            if let Some(bar)=self.bar{let _=bar.update(cx,|root,_,_|native::hide(root.hwnd));}
+            self.reconcile(None,cx).await;
+            return Ok(());
         }
+        if self.frozen{return Ok(());}
+        if demand==MANUAL{
+            if !self.prefs.enabled{
+                let mut next=self.prefs.clone();next.enabled=true;
+                if self.save_prefs(next,true,cx).await.is_err(){
+                    self.error=Some("默认热键可能被占用。可以在「设置」改键或清空，再启用便签。".into());
+                }else{self.pref_revision=self.pref_revision.wrapping_add(1);}
+            }else{
+                let desk=self.desk.clone();let next=self.prefs.clone();
+                if cx.background_executor().spawn(async move{desk.set_notes_prefs(next,true)}).await.is_err(){
+                    self.error=Some("便签可手动打开；当前热键未成功注册。".into());
+                }
+            }
+        }else if !self.prefs.enabled{return Ok(());}
+        if !self.eager(){return Ok(());}
+        self.mode=Visibility::Expanded;
+        self.ensure_bar(true,cx).await?;
+        if !self.eager(){return Ok(());}
+        self.ensure_workspace(cx).await?;
         self.reconcile(None,cx).await;
-        // A pinned reference can overlap the toolbar. Raise the toolbar only
-        // on an explicit reveal, without refocusing or raising every note.
-        if mode==Visibility::Expanded && focus_bar && self.eager(){
-            if let Some(bar)=self.bar {let _=bar.update(cx,|view,_,_|native::top(view.hwnd,true));}
+        if self.eager(){
+            if let Some(bar)=self.bar{let _=bar.update(cx,|root,_,_|native::top(root.hwnd,true));}
         }
         Ok(())
     }
@@ -419,7 +630,9 @@ impl Controller{
             let _=window.update(cx,|note,_,c|note.hide(c));
         }
         if self.flush_writes(Some(id),true,cx).await{
-            if let Some(w)=self.windows.remove(&id){let _=w.update(cx,|_,win,_|win.remove_window());}
+            if let Some(w)=self.windows.remove(&id){
+                self.surfaces.borrow_mut().notes.remove(&id);let _=w.update(cx,|_,win,_|win.remove_window());
+            }
         }else{
             self.error=Some("有未落盘的便签，编辑稿仍保留。请重新打开后重试或另存。".into());
         }
@@ -454,10 +667,11 @@ impl Controller{
         Ok(())
     }
 
-    fn opacity(&mut self,value:u8,cx:&mut AsyncApp){
-        let alpha=value.clamp(prefs::OPACITY_MIN,100);
-        self.preview=(alpha!=self.prefs.opacity).then_some(alpha);
-        for window in self.windows.values(){let _=window.update(cx,|note,_,c|note.set_opacity(alpha,c));}
+    fn opacity(&mut self,cx:&mut AsyncApp){
+        let alpha=self.shade();
+        for w in self.windows.values(){
+            let _=w.update(cx,|note,_,c|{note.set_opacity(alpha,c);});
+        }
     }
 
     async fn command(&mut self,command:Command,cx:&mut AsyncApp)->Result<()>{
@@ -470,35 +684,45 @@ impl Controller{
                 let _=reply.try_send(success);
             }
             Command::Resume=>{self.frozen=false;self.hold_all_edits(false,cx);}
-            Command::Show=>{
-                if !self.prefs.enabled{
-                    let mut next=self.prefs.clone();next.enabled=true;
-                    if self.save_prefs(next,true,cx).await.is_err(){
-                        self.error=Some("默认热键可能被占用。可以在「设置」改键或清空，再启用便签。".into());
-                    }
-                }else{
-                    let desk=self.desk.clone();let next=self.prefs.clone();
-                    if cx.background_executor().spawn(async move{desk.set_notes_prefs(next,true)}).await.is_err(){
-                        self.error=Some("便签可手动打开；当前热键未成功注册。".into());
-                    }
-                }
-                self.transition(Visibility::Expanded,true,cx).await?;
+            Command::Show|Command::Toggle|Command::HideAll=>unreachable!("separate visibility mailbox"),
+            Command::Flyout(pane,anchor)=>self.open_menu(pane,anchor,cx).await?,
+            Command::MenuLayout(serial)=>self.layout_menu(serial,&rolan_platform_windows::monitors::enumerate(),cx),
+            Command::DismissMenu(serial,focus)=>self.dismiss_menu(serial,focus,cx),
+            Command::ManageInWorkbench=>{
+                self.dismiss_menu(0,false,cx);
+                if let Some(home)=self.data.host.get(){let _=home.update(cx,|root,w,c|root.command("notes",w,c));}
             }
-            Command::Toggle=>if self.prefs.enabled{self.transition(self.mode.toggle(),true,cx).await?;},
-            Command::Collapse=>self.transition(Visibility::References,false,cx).await?,
-            Command::HideAll=>self.transition(Visibility::Hidden,false,cx).await?,
-            Command::Preview(value)=>self.opacity(value,cx),
-            Command::Settings{enabled,login,hotkey,opacity}=>{
+            Command::Preview{lease,revision,value}=>{
+                if revision==self.pref_revision && lease>=self.preview_epoch{
+                    self.preview_epoch=lease;
+                    self.preview=Some(Preview{lease,value:value.clamp(prefs::OPACITY_MIN,100)});
+                    self.opacity(cx);
+                }
+            }
+            Command::CancelPreview(lease)=>{
+                if self.preview.is_some_and(|p|p.lease==lease){self.preview=None;self.opacity(cx);}
+            }
+            Command::Settings{enabled,login,hotkey,opacity,lease,revision}=>{
+                if revision!=self.pref_revision || self.preview.is_some_and(|p|p.lease>lease){
+                    self.error=Some("另一处已更新便签设置；请使用当前值重新保存。".into());
+                    return Ok(());
+                }
                 let mut next=self.prefs.clone();
                 next.enabled=enabled;next.login=login;next.hotkey=hotkey;next.opacity=opacity;
                 match self.save_prefs(next,true,cx).await{
                     Ok(())=>{
                         self.error=Some("便签设置已保存。".into());
-                        self.opacity(self.prefs.opacity,cx);
-                        if enabled && self.mode==Visibility::Expanded{self.ensure_workspace(cx).await?;}
+                        self.pref_revision=self.pref_revision.wrapping_add(1);
+                        self.preview_epoch=self.preview_epoch.max(lease).saturating_add(1);
+                        self.preview=None;self.opacity(cx);
+                        if enabled && self.mode==Visibility::Expanded && self.eager(){self.ensure_workspace(cx).await?;}
+                        if !enabled && self.handle.shown(){self.handle.send(Command::HideAll);}
                         self.reconcile(None,cx).await;
                     }
-                    Err(_)=>self.error=Some("无法保存（热键冲突、格式不受支持或配置不可写）；旧设置保留。".into()),
+                    Err(_)=>{
+                        if self.preview.is_some_and(|p|p.lease==lease){self.preview=None;self.opacity(cx);}
+                        self.error=Some("无法保存（快捷键冲突、格式不受支持或配置不可写）；旧值保留。".into());
+                    }
                 }
             }
             Command::New(origin,group)=>{
@@ -586,12 +810,11 @@ impl Controller{
                     next.bar_frames.insert(frame.monitor.clone(),frame);self.save_prefs(next,false,cx).await?;
                 }
             }
-            Command::BarResize=>self.resize_bar(cx,false),
             Command::Topology=>{
                 if self.bar.is_none(){return Ok(());}
-                self.resize_bar(cx,true);
+                self.topology_bar(cx);
                 let screens=rolan_platform_windows::monitors::enumerate();
-                let opacity=self.preview.unwrap_or(self.prefs.opacity);
+                let opacity=self.shade();
                 let contrast=native::high_contrast();
                 let alpha=native::transparency();
                 let current=self.ws.as_ref().map(|ws|ws.catalog.id);

@@ -94,17 +94,10 @@ impl Catalog {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Visibility {
-    Expanded, References,
-    #[default] Hidden,
-}
+pub enum Visibility { Expanded, #[default] Hidden }
 impl Visibility {
-    pub fn toggle(self) -> Self {
-        if self == Self::Expanded { Self::References } else { Self::Expanded }
-    }
-    pub fn shows(self, note: &Meta) -> bool {
-        note.open && !note.trashed &&
-            (self == Self::Expanded || self == Self::References && note.pinned)
+    pub fn shows(self,note:&Meta)->bool{
+        self==Self::Expanded && note.open && !note.trashed
     }
 }
 
@@ -424,19 +417,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn visibility_distinguishes_hidden_pinned_closed_and_trashed() {
-        let mut note = Meta { open: true, ..Meta::default() };
-        assert!(Visibility::Expanded.shows(&note));
-        assert!(!Visibility::Expanded.toggle().shows(&note));
-        note.pinned = true;
-        assert!(Visibility::References.shows(&note));
-        assert!(!Visibility::Hidden.shows(&note));
-        assert!(Visibility::Hidden.toggle().shows(&note));
-        note.open = false;
-        assert!(!Visibility::Expanded.shows(&note));
-        note.open = true;
-        note.trashed = true;
-        assert!(!Visibility::Expanded.shows(&note));
+    fn hide_all_includes_pins_without_changing_open_or_pin_preferences(){
+        let ordinary=Meta{open:true,..Default::default()};
+        let pinned=Meta{open:true,pinned:true,..Default::default()};
+        let closed=Meta{open:false,pinned:true,..Default::default()};
+        let trash=Meta{open:false,pinned:true,trashed:true,..Default::default()};
+        for note in [&ordinary,&pinned,&closed,&trash]{assert!(!Visibility::Hidden.shows(note));}
+        assert!(Visibility::Expanded.shows(&ordinary));
+        assert!(Visibility::Expanded.shows(&pinned));
+        assert!(!Visibility::Expanded.shows(&closed) && !Visibility::Expanded.shows(&trash));
+        assert!(pinned.open && pinned.pinned && closed.pinned);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use rolan_platform::{ShowMode, WindowControl};
 use rolan_platform_windows::{monitors, window_control::{foreground_launcher, WindowsWindowControl}};
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
-    Graphics::{Dwm::DwmIsCompositionEnabled, Gdi::ScreenToClient},
+    Graphics::{Dwm::DwmIsCompositionEnabled, Gdi::{ClientToScreen,ScreenToClient}},
     System::Threading::GetCurrentThreadId,
     UI::{HiDpi::GetDpiForWindow, Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass}, WindowsAndMessaging::*},
 };
@@ -17,12 +17,34 @@ use super::prefs::Frame;
 const SUBCLASS: usize = 0x5041_4e54;
 pub const BAR_HEIGHT: i32 = 44;
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Role { Bar, Note }
+pub enum Role { Bar, Note, Menu }
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub enum Control { File, View, New, Settings, Hide, LocalNew, Image, Source, Pin, Close }
+const CONTROL_COUNT:usize=10;
+
+#[derive(Clone,Copy)]
+struct Caption {
+    region: Rect, width:i32, height:i32, dpi:u32,
+    controls:[Option<Rect>;CONTROL_COUNT],
+}
+impl Caption {
+    fn ready(self,role:Role)->bool{
+        let expected=match role{Role::Bar=>0..5,Role::Note=>5..10,Role::Menu=>0..0};
+        expected.into_iter().all(|i|self.controls[i].is_some())
+    }
+    fn drag(self,role:Role,x:i32,y:i32)->bool{
+        self.ready(role) && self.region.contains(x,y) && !self.controls.iter().flatten().any(|r|r.contains(x,y))
+    }
+}
 
 struct Surface {
     role: Role,
-    painted: Option<(Rect, i32, i32, u32)>,
+    painted: Option<Caption>,
     changed: Rc<dyn Fn(Frame)>,
+    moving: Rc<dyn Fn()>,
+    observed:u32,
 }
 thread_local! {
     static SURFACES: RefCell<HashMap<u64, Surface>> = RefCell::new(HashMap::new());
@@ -51,7 +73,7 @@ pub fn options(initial: Bounds<Pixels>, role: Role) -> WindowOptions {
         titlebar: Some(gpui::TitlebarOptions { appears_transparent: true, ..Default::default() }),
         kind: WindowKind::Normal, show: false, focus: false,
         is_resizable: role == Role::Note, is_movable: true, is_minimizable: false,
-        window_background: if role == Role::Note && transparency() { WindowBackgroundAppearance::Transparent }
+        window_background: if role != Role::Menu && transparency() { WindowBackgroundAppearance::Transparent }
             else { WindowBackgroundAppearance::Opaque },
         ..Default::default()
     }
@@ -59,17 +81,17 @@ pub fn options(initial: Bounds<Pixels>, role: Role) -> WindowOptions {
 
 pub fn raw(win: &Window) -> Option<u64> { rolan_ui::window::native_handle(win) }
 
-pub fn install(raw: u64, role: Role, moved: impl Fn(Frame) + 'static) -> Result<()> {
+pub fn install(raw: u64, role: Role, moved: impl Fn(Frame) + 'static, moving:impl Fn()+'static) -> Result<()> {
     let hwnd = raw as HWND;
     unsafe {
         ensure!(GetWindowThreadProcessId(hwnd, std::ptr::null_mut()) == GetCurrentThreadId(),
             "便签窗口不属于当前界面线程");
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        let frame = WS_CAPTION | WS_SYSMENU | if role == Role::Note { WS_THICKFRAME } else { 0 };
-        let cleaned = style & !((WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_POPUP | WS_THICKFRAME) as isize);
+        let frame = if role==Role::Menu{WS_POPUP}else{WS_CAPTION | WS_SYSMENU | if role == Role::Note { WS_THICKFRAME } else { 0 }};
+        let cleaned = style & !((WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_POPUP | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU) as isize);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SURFACES.with_borrow_mut(|surfaces| {
-            surfaces.insert(raw, Surface { role, painted: None, changed: Rc::new(moved) });
+            surfaces.insert(raw, Surface { role, painted: None, changed: Rc::new(moved),moving:Rc::new(moving),observed:0 });
         });
         if SetWindowSubclass(hwnd, Some(proc), SUBCLASS, 0) == 0 {
             SURFACES.with_borrow_mut(|surfaces| { surfaces.remove(&raw); });
@@ -84,25 +106,86 @@ pub fn install(raw: u64, role: Role, moved: impl Fn(Frame) + 'static) -> Result<
     Ok(())
 }
 
+fn pixels(bounds:Bounds<Pixels>,dpi:u32)->Rect{
+    let scale=dpi as f32/96.;
+    let at=|value:Pixels|f32::from(value)*scale;
+    Rect::new(at(bounds.left()).floor()as i32,at(bounds.top()).floor()as i32,
+        at(bounds.right()).ceil()as i32,at(bounds.bottom()).ceil()as i32)
+}
+
 pub fn paint_caption(window: &Window, bounds: Bounds<Pixels>) {
     let Some(raw) = raw(window) else { return; };
     let hwnd = raw as HWND;
     let mut client = RECT::default();
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     if dpi == 0 || unsafe { GetClientRect(hwnd, &mut client) } == 0 { return; }
-    let scale = dpi as f32 / 96.0;
-    let pixel = |x: Pixels| (f32::from(x) * scale).round() as i32;
-    let region = Rect::new(pixel(bounds.left()), pixel(bounds.top()), pixel(bounds.right()), pixel(bounds.bottom()));
     SURFACES.with_borrow_mut(|surfaces| {
         if let Some(surface) = surfaces.get_mut(&raw) {
-            surface.painted = Some((region, client.right, client.bottom, dpi));
+            surface.painted=Some(Caption{region:pixels(bounds,dpi),width:client.right,height:client.bottom,dpi,
+                controls:[None;CONTROL_COUNT]});
         }
     });
+}
+
+pub fn paint_control(window:&Window,bounds:Bounds<Pixels>,item:Control){
+    let Some(raw)=raw(window)else{return;};
+    SURFACES.with_borrow_mut(|surfaces|{
+        if let Some(paint)=surfaces.get_mut(&raw).and_then(|s|s.painted.as_mut()){
+            paint.controls[item as usize]=Some(pixels(bounds,paint.dpi));
+        }
+    });
+}
+
+pub fn anchor(hwnd:u64,item:Control)->Option<Rect>{
+    let paint=SURFACES.with_borrow(|s|s.get(&hwnd).and_then(|surface|surface.painted))?;
+    let rect=paint.controls[item as usize]?;
+    let mut client=RECT::default();
+    let mut origin=POINT::default();
+    // SAFETY: only the application's painted, owned toolbar HWND.
+    if unsafe{GetDpiForWindow(hwnd as HWND)}!=paint.dpi ||
+        unsafe{GetClientRect(hwnd as HWND,&mut client)}==0 || (client.right,client.bottom)!=(paint.width,paint.height) ||
+        unsafe{ClientToScreen(hwnd as HWND,&mut origin)}==0{return None;}
+    Some(Rect::new(rect.left+origin.x,rect.top+origin.y,rect.right+origin.x,rect.bottom+origin.y))
+}
+
+pub fn owner(popup:u64,bar:u64)->Result<()>{
+    unsafe{
+        let current=GetCurrentThreadId();
+        ensure!(popup!=0 && bar!=0 && GetWindowThreadProcessId(popup as _,std::ptr::null_mut())==current &&
+            GetWindowThreadProcessId(bar as _,std::ptr::null_mut())==current,"便签菜单窗口不属于当前线程");
+        SetWindowLongPtrW(popup as _,GWLP_HWNDPARENT,bar as isize);
+        ensure!(GetWindow(popup as _,GW_OWNER)==bar as HWND,"无法设置便签菜单宿主");
+    }
+    Ok(())
+}
+
+pub fn place_menu(monitors:&MonitorSet,anchor:Rect,width:i32,height:i32)->Option<Rect>{
+    let (x,y)=anchor.center();
+    let m=monitors.from_point(x,y).or_else(||monitors.primary())?;
+    let w=(m.to_physical(width as f32).round()as i32).clamp(1,m.work_rect.width().max(1));
+    let h=(m.to_physical(height as f32).round()as i32).clamp(1,m.work_rect.height().max(1));
+    let left=if anchor.left+w<=m.work_rect.right{anchor.left}else{anchor.right-w};
+    let y=if anchor.bottom+h<=m.work_rect.bottom {anchor.bottom}else{anchor.top-h};
+    Some(Rect::from_size(left.clamp(m.work_rect.left,(m.work_rect.right-w).max(m.work_rect.left)),
+        y.clamp(m.work_rect.top,(m.work_rect.bottom-h).max(m.work_rect.top)),w,h))
+}
+
+// Qualification reads a few booleans and the paint alpha of an explicitly
+// synthetic fixture. Never returns Markdown, filenames, cursor or note titles.
+const CI_OBSERVATION:u32=WM_APP+0x3d3;
+pub fn fixture_opt_in()->bool{
+    crate::startup_trace::ci_enabled() && std::env::var("GITHUB_REPOSITORY").as_deref()==Ok("sky0458/pa-work-tools")
+}
+pub fn publish_fixture(hwnd:u64,value:u32){
+    SURFACES.with_borrow_mut(|s|{if let Some(window)=s.get_mut(&hwnd){window.observed=value;}});
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usize, _: usize) -> isize {
     unsafe {
         match msg {
+            CI_OBSERVATION if w==0 && l==0 && fixture_opt_in()=>{
+                return SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).map_or(0,|surface|surface.observed))as isize;
+            }
             WM_NCDESTROY => {
                 RemoveWindowSubclass(hwnd, Some(proc), id);
                 SURFACES.with_borrow_mut(|s| { s.remove(&(hwnd as u64)); });
@@ -136,7 +219,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usi
                     let mut point = POINT { x,y };
                     let mut client = RECT::default();
                     if ScreenToClient(hwnd, &mut point) != 0 && GetClientRect(hwnd, &mut client) != 0 {
-                        if painted.is_some_and(|(region,w,h,d)| d == dpi && w == client.right && h == client.bottom && region.contains(point.x,point.y)) {
+                        if role!=Role::Menu && painted.is_some_and(|paint|
+                            paint.dpi==dpi && paint.width==client.right && paint.height==client.bottom && paint.drag(role,point.x,point.y)) {
                             return HTCAPTION as isize;
                         }
                         if (0..client.right).contains(&point.x) && (0..client.bottom).contains(&point.y) {
@@ -148,6 +232,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usi
             WM_NCLBUTTONDOWN if w as u32 != HTCLIENT => return DefWindowProcW(hwnd,msg,w,l),
             // Double-clicking a paper title should not maximize a sticky note.
             WM_NCLBUTTONDBLCLK if w == HTCAPTION as usize => return 0,
+            WM_ENTERSIZEMOVE => {
+                let callback=SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).map(|x|x.moving.clone()));
+                if let Some(callback)=callback{callback();}
+            }
             WM_EXITSIZEMOVE => {
                 let callback = SURFACES.with_borrow(|s| s.get(&(hwnd as u64)).map(|x| x.changed.clone()));
                 if let (Some(callback), Some(frame)) = (callback, remember(hwnd as u64)) { callback(frame); }
@@ -208,6 +296,7 @@ pub fn show(raw: u64, focus: bool) {
     if focus { foreground_launcher(raw); }
 }
 pub fn visible(raw: u64) -> bool { WindowsWindowControl.is_visible(raw) }
+pub fn foreground(raw:u64)->bool{raw!=0 && unsafe{GetForegroundWindow()==raw as HWND}}
 
 #[cfg(test)]
 mod tests {
@@ -215,6 +304,27 @@ mod tests {
     fn screen(key: &str, rect: Rect, scale: f32, primary: bool) -> MonitorInfo {
         MonitorInfo { key: key.into(), monitor_rect: rect, work_rect: rect, scale, is_primary: primary }
     }
+    #[test]
+    fn full_caption_excludes_each_control_and_is_safe_until_all_are_painted(){
+        let mut caption=Caption{region:Rect::from_size(0,0,580,44),width:580,height:44,dpi:96,controls:[None;CONTROL_COUNT]};
+        assert!(!caption.drag(Role::Bar,300,20));
+        for i in 0..5{caption.controls[i]=Some(Rect::from_size(10+(i as i32)*39,6,29,29));}
+        assert!(caption.drag(Role::Bar,2,20));
+        assert!(caption.drag(Role::Bar,300,20));
+        assert!(caption.drag(Role::Bar,577,20));
+        for i in 0..5{assert!(!caption.drag(Role::Bar,15+(i as i32)*39,20));}
+    }
+
+    #[test]
+    fn compact_submenu_flips_on_small_negative_origin_dpi_screen(){
+        let old=screen("s",Rect::from_size(-1250,0,1250,900),1.25,true);
+        let db=MonitorSet::new(vec![old]);
+        let target=Rect::from_size(-35,855,29,36);
+        let menu=place_menu(&db,target,480,290).unwrap();
+        assert!(menu.right<=0 && menu.bottom<=target.top);
+        assert_eq!(menu.width(),600);
+    }
+
     #[test]
     fn unplug_and_negative_mixed_dpi_stay_in_work_rect() {
         let primary = screen("p",Rect::from_size(0,0,1920,1040),1.0,true);

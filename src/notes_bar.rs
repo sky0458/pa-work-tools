@@ -1,24 +1,29 @@
-//! The independent notes entry has one row. Navigation is a transient dropdown.
-use gpui::{canvas, div, prelude::*, px, rgb, uniform_list, Context, Entity, FocusHandle, KeyDownEvent, Window};
+//! One fixed floating strip. The compact owned popup and the embedded
+//! Workbench hub are different presentations of the same controller data.
+use gpui::{div, prelude::*, px, rgb, uniform_list, Context, Entity, FocusHandle,
+    KeyDownEvent, UniformListScrollHandle, Window, WindowBackgroundAppearance};
 use rolan_ui::field::Field;
-use std::{ops::Range, rc::Rc, path::PathBuf};
+use std::{collections::BTreeMap, ops::Range, rc::Rc,path::PathBuf};
 use uuid::Uuid;
-use super::{editor::button, native, prefs::Prefs, workspace::{Catalog, Meta, Paper},
-    Command, Handle, Mutation, Picker};
+use super::{editor::{button,caption,icon_button}, native::{self,Control}, prefs::Prefs,
+    workspace::{Catalog,Meta,Paper}, Command, Handle, Mutation, Picker};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pane { Closed, File, View, Settings }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Pane { File, View, Settings, Manage }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Ord, PartialOrd, PartialEq, Eq, Debug)]
 enum Filter { All, Ungrouped, Group(Uuid), Trash }
 
 #[derive(Clone, Copy)]
 enum Form { AddGroup, RenameGroup(Uuid), NoteTitle(Uuid) }
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct Data {
-    pub prefs: Prefs,
+    pub prefs: Rc<Prefs>,
     pub catalog: Option<Rc<Catalog>>,
+    pub visible: bool,
+    pub effective_opacity:u8,
+    pub pref_revision:u64,
     pub read_only: bool,
     pub feedback: Option<String>,
     pub loading: bool,
@@ -26,92 +31,243 @@ pub struct Data {
     pub picker_pending: bool,
 }
 
+fn observe<T:'static>(state:&Entity<Data>,cx:&mut Context<T>){
+    cx.observe(state,|_,_,c|c.notify()).detach();
+}
+
 pub struct Bar {
-    pub hwnd: u64,
-    handle: Handle,
-    focus: FocusHandle,
-    search: Entity<Field>,
-    field: Entity<Field>,
-    edit: Entity<Field>,
-    pane: Pane,
-    filter: Filter,
-    focus_index: usize,
-    selected: Option<Uuid>,
-    form: Option<Form>,
-    pub data: Data,
-    pub monitor: Option<String>,
-    draft_opacity: u8,
-    draft_enabled: bool,
-    draft_login: bool,
+    pub hwnd:u64,
+    handle:Handle,
+    data:Entity<Data>,
+    focus:FocusHandle,
+    high:bool,
+    translucent:bool,
+    fixture:bool,
 }
 impl Bar {
-    pub fn new(hwnd:u64,handle:Handle,cx:&mut Context<Self>)->Self{
-        let search=cx.new(|cx|Field::new("筛选便签",String::new(),cx));
-        cx.observe(&search,|_,_,cx|cx.notify()).detach();
-        Self{hwnd,handle,focus:cx.focus_handle(),search,
-            field:cx.new(|cx|Field::new("例：Shift+F1",String::new(),cx)),
-            edit:cx.new(|cx|Field::new("名称",String::new(),cx)),pane:Pane::Closed,filter:Filter::All,
-            focus_index:0,selected:None,form:None,data:Data::default(),monitor:None,draft_opacity:90,
-            draft_enabled:false,draft_login:false}
+    pub fn new(hwnd:u64,handle:Handle,data:Entity<Data>,cx:&mut Context<Self>)->Self{
+        observe(&data,cx);
+        Self{hwnd,handle,data,focus:cx.focus_handle(),high:native::high_contrast(),translucent:native::transparency(),fixture:native::fixture_opt_in()}
     }
-    pub fn focus(&self,win:&mut Window,cx:&mut Context<Self>){win.focus(&self.focus,cx);}
-    pub fn active_pane(&self)->bool {self.pane!=Pane::Closed}
-    pub fn update(&mut self,data:Data,cx:&mut Context<Self>){
-        let replaced=self.data.catalog.as_ref().map(|w|w.id)!=data.catalog.as_ref().map(|w|w.id);
-        if replaced{self.filter=Filter::All;self.form=None;self.selected=None;self.focus_index=0;}
-        self.data=data;
-        cx.notify();
-    }
-    pub fn hide_dropdown(&mut self,win:&mut Window,cx:&mut Context<Self>){
-        if self.pane!=Pane::Closed{self.set_pane(Pane::Closed,win,cx);}
-    }
-    pub fn height(&self)->i32{
-        match self.pane{Pane::Closed=>native::BAR_HEIGHT,Pane::File=>325,Pane::View=>440,Pane::Settings=>286}
-    }
-    fn set_pane(&mut self,pane:Pane,win:&mut Window,cx:&mut Context<Self>){
-        if self.pane==Pane::Settings && pane!=Pane::Settings{self.handle.send(Command::Preview(self.data.prefs.opacity));}
-        self.pane=pane;self.form=None;self.selected=None;
-        match pane{
-            Pane::Settings=>{
-                self.draft_opacity=self.data.prefs.opacity;self.draft_enabled=self.data.prefs.enabled;self.draft_login=self.data.prefs.login;
-                self.field.update(cx,|field,c|{field.input=rolan_core::textinput::SearchInput::new(self.data.prefs.hotkey.clone());c.notify();});
-                self.field.update(cx,|field,c|field.focus(win,c));
-            }
-            Pane::View=>{
-                self.focus_index=0;self.search.update(cx,|field,c|field.focus(win,c));
-            }
-            _=>self.focus(win,cx),
+    pub fn focus(&self,w:&mut Window,cx:&mut Context<Self>){w.focus(&self.focus,cx);}
+    pub fn appearance(&mut self,high:bool,translucent:bool,w:&mut Window,cx:&mut Context<Self>){
+        if (self.high,self.translucent)!=(high,translucent){
+            self.high=high;self.translucent=translucent;
+            w.set_background_appearance(if translucent{WindowBackgroundAppearance::Transparent}else{WindowBackgroundAppearance::Opaque});
+            cx.notify();
         }
-        self.handle.send(Command::BarResize);
+    }
+    fn open(&self,pane:Pane,control:Control){
+        if let Some(anchor)=native::anchor(self.hwnd,control){self.handle.send(Command::Flyout(pane,anchor));}
+    }
+}
+impl Render for Bar{
+    fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        let d=self.data.read(cx);
+        let title=d.catalog.as_ref().map(|c|c.name.clone()).unwrap_or_else(||
+            if d.loading{"正在打开工作区…".into()}else{"便签".into()});
+        if self.fixture{native::publish_fixture(self.hwnd,d.effective_opacity as u32);}
+        let alpha=if self.translucent{d.effective_opacity.clamp(60,100)as f32/100.}else{1.};
+        let background=rgb(if self.high{0xffffff}else{0xe4ebf7}).opacity(alpha);
+        div().id("pa-notes-bar").relative().tab_group().track_focus(&self.focus).size_full().flex().items_center().px_2().gap_2()
+            .bg(background).text_color(rgb(0x18263a))
+            .on_key_down(cx.listener(|s,event:&KeyDownEvent,w,c|match event.keystroke.key.as_str(){
+                "escape"=>{s.handle.send(Command::HideAll);c.stop_propagation();}
+                "tab"=>{if event.keystroke.modifiers.shift{w.focus_prev(c);}else{w.focus_next(c);}c.stop_propagation();}
+                "n" if event.keystroke.modifiers.control=>{s.handle.send(Command::New(None,None));c.stop_propagation();}
+                _=>{}
+            }))
+            .child(caption())
+            .child(icon_button("notes-file","文件",Control::File,None,cx,|s,_,_|s.open(Pane::File,Control::File)))
+            .child(icon_button("notes-view","查看便签",Control::View,None,cx,|s,_,_|s.open(Pane::View,Control::View)))
+            .child(icon_button("notes-new","新建便签",Control::New,None,cx,|s,_,_|s.handle.send(Command::New(None,None))))
+            .child(icon_button("notes-settings","便签设置",Control::Settings,None,cx,|s,_,_|s.open(Pane::Settings,Control::Settings)))
+            .child(div().flex_1().min_w_0().overflow_hidden().truncate().text_sm().child(title))
+            .child(icon_button("notes-hide","隐藏全部便签，包括置顶",Control::Hide,None,cx,|s,_,_|s.handle.send(Command::HideAll)))
+    }
+}
+
+#[derive(Default)]
+struct Index {
+    groups:Vec<(Filter,String)>,
+    rows:BTreeMap<Filter,Vec<Uuid>>,
+}
+impl Index{
+    fn build(catalog:Option<&Catalog>)->Self{
+        let mut this=Self::default();
+        this.groups.extend([(Filter::All,"全部便签".into()),(Filter::Ungrouped,"未分组".into())]);
+        let Some(ws)=catalog else{return this;};
+        let mut groups:Vec<_>=ws.groups.iter().map(|(&id,n)|(Filter::Group(id),n.clone())).collect();
+        groups.sort_unstable_by(|a,b|a.1.cmp(&b.1).then_with(||a.0.cmp(&b.0)));
+        this.groups.extend(groups);
+        for (&id,n) in &ws.notes{
+            if n.trashed{this.rows.entry(Filter::Trash).or_default().push(id);}
+            else{
+                this.rows.entry(Filter::All).or_default().push(id);
+                this.rows.entry(n.group.map_or(Filter::Ungrouped,Filter::Group)).or_default().push(id);
+            }
+        }
+        for names in this.rows.values_mut(){
+            names.sort_unstable_by(|a,b|{
+                let aa=&ws.notes[a];let bb=&ws.notes[b];
+                (!aa.pinned,!aa.open,aa.name(),a).cmp(&(!bb.pinned,!bb.open,bb.name(),b))
+            });
+        }
+        this
+    }
+}
+
+pub struct Flyout {
+    pub hwnd:u64,
+    pub serial:u64,
+    hub:bool,
+    handle:Handle,
+    focus:FocusHandle,
+    search:Entity<Field>,
+    field:Entity<Field>,
+    edit:Entity<Field>,
+    pane:Pane,
+    filter:Filter,
+    groups_at:usize,
+    rows_at:usize,
+    opened_group:bool,
+    in_rows:bool,
+    flip:bool,
+    group_scroll:UniformListScrollHandle,
+    row_scroll:UniformListScrollHandle,
+    selected:Option<Uuid>,
+    form:Option<Form>,
+    data:Data,
+    index:Index,
+    matches:Rc<Vec<Uuid>>,
+    draft_opacity:u8,
+    draft_enabled:bool,
+    draft_login:bool,
+    draft_revision:u64,
+    lease:u64,
+}
+impl Flyout{
+    pub fn new(hwnd:u64,handle:Handle,state:Entity<Data>,cx:&mut Context<Self>)->Self{
+        let search=cx.new(|c|Field::new("搜索便签",String::new(),c));
+        cx.observe(&search,|this,_,c|{
+            this.rows_at=0;
+            if !this.hub && this.pane==Pane::View && !this.search.read(c).text().is_empty(){
+                this.filter=Filter::All;this.groups_at=0;this.opened_group=true;this.in_rows=true;
+            }
+            this.rebuild_rows(c);
+            if !this.hub && this.opened_group{this.handle.send(Command::MenuLayout(this.serial));}
+            c.notify();
+        }).detach();
+        cx.observe(&state,|this,state,c|{
+            let data=state.read(c).clone();
+            this.update(data,c);
+        }).detach();
+        let data=state.read(cx).clone();
+        let index=Index::build(data.catalog.as_deref());
+        let mut this=Self{hwnd,serial:0,hub:hwnd==0,handle,focus:cx.focus_handle(),search,
+            field:cx.new(|c|Field::new("例：Shift+F1",String::new(),c)),
+            edit:cx.new(|c|Field::new("名称",String::new(),c)),
+            pane:if hwnd==0{Pane::Manage}else{Pane::View},filter:Filter::All,groups_at:0,rows_at:0,
+            opened_group:false,in_rows:false,flip:false,group_scroll:Default::default(),row_scroll:Default::default(),
+            selected:None,form:None,data,index,matches:Rc::new(Vec::new()),draft_opacity:90,draft_enabled:false,
+            draft_login:false,draft_revision:0,lease:0};
+        this.rebuild_rows(cx);
+        this
+    }
+    pub fn set_flip(&mut self,flip:bool,cx:&mut Context<Self>){if self.flip!=flip{self.flip=flip;cx.notify();}}
+    fn update(&mut self,data:Data,cx:&mut Context<Self>){
+        let new_catalog=match (&self.data.catalog,&data.catalog){
+            (Some(a),Some(b))=>!Rc::ptr_eq(a,b),(None,None)=>false,_=>true
+        };
+        let replaced=self.ws()!=data.catalog.as_ref().map(|c|c.id);
+        if replaced{self.filter=Filter::All;self.form=None;self.selected=None;self.groups_at=0;self.rows_at=0;self.opened_group=false;self.in_rows=false;}
+        self.data=data;
+        if new_catalog{
+            self.index=Index::build(self.data.catalog.as_deref());
+            self.rebuild_rows(cx);
+            if !self.hub && self.serial!=0{self.handle.send(Command::MenuLayout(self.serial));}
+        }
+        if self.pane==Pane::Settings && self.draft_revision!=self.data.pref_revision{
+            self.load_draft(cx);
+        }
         cx.notify();
     }
-    fn select_pane(&mut self,pane:Pane,win:&mut Window,cx:&mut Context<Self>){
-        self.set_pane(if self.pane==pane{Pane::Closed}else{pane},win,cx);
-    }
-    fn group(&self)->Option<Uuid>{if let Filter::Group(id)=self.filter{Some(id)}else{None}}
     fn ws(&self)->Option<Uuid>{self.data.catalog.as_ref().map(|w|w.id)}
-
-    fn filter_rows(&self,cx:&gpui::App)->Vec<(Uuid,Meta)>{
+    fn group(&self)->Option<Uuid>{if let Filter::Group(id)=self.filter{Some(id)}else{None}}
+    fn rebuild_rows(&mut self,cx:&gpui::App){
         let value=self.search.read(cx).text().to_lowercase();
-        let filter=self.filter;
-        let Some(ws)=&self.data.catalog else{return vec![];};
-        let mut notes:Vec<_>=ws.notes.iter().filter(|(_,note)|{
-            (note.trashed==(filter==Filter::Trash)) &&
-                (match filter{Filter::Ungrouped=>note.group.is_none(),Filter::Group(id)=>note.group==Some(id),_=>true}) &&
-                (value.is_empty()||note.name().to_lowercase().contains(&value)||
-                    note.group.and_then(|id|ws.groups.get(&id)).is_some_and(|name|name.to_lowercase().contains(&value)))
-        }).map(|(id,note)|(*id,note.clone())).collect();
-        notes.sort_unstable_by(|(ai,a),(bi,b)|(!a.pinned,!a.open,a.name(),ai).cmp(&(!b.pinned,!b.open,b.name(),bi)));
-        notes
+        let Some(ws)=self.data.catalog.as_deref()else{self.matches=Rc::new(Vec::new());return;};
+        let ids=self.index.rows.get(&self.filter).map_or(&[][..],|row|row.as_slice());
+        self.matches=Rc::new(ids.iter().copied().filter(|id|{
+            value.is_empty() || ws.notes[id].name().to_lowercase().contains(&value) ||
+                ws.notes[id].group.and_then(|group|ws.groups.get(&group)).is_some_and(|name|name.to_lowercase().contains(&value))
+        }).collect());
+    }
+    fn load_draft(&mut self,cx:&mut Context<Self>){
+        self.draft_opacity=self.data.prefs.opacity;
+        self.draft_enabled=self.data.prefs.enabled;
+        self.draft_login=self.data.prefs.login;
+        self.draft_revision=self.data.pref_revision;
+        self.lease=self.handle.lease();
+        self.field.update(cx,|f,c|{
+            f.input=rolan_core::textinput::SearchInput::new(self.data.prefs.hotkey.clone());c.notify();
+        });
+    }
+    fn preview(&self){
+        self.handle.send(Command::Preview{lease:self.lease,revision:self.draft_revision,value:self.draft_opacity});
+    }
+    pub fn end(&mut self,cx:&mut Context<Self>){
+        if self.pane==Pane::Settings && self.lease!=0{
+            self.handle.send(Command::CancelPreview(self.lease));self.lease=0;
+        }
+        self.serial=0;self.form=None;self.selected=None;cx.notify();
+    }
+    pub fn present(&mut self,pane:Pane,serial:u64,w:&mut Window,cx:&mut Context<Self>){
+        self.end(cx);
+        self.serial=serial;
+        self.set_pane(pane,w,cx);
+    }
+    fn set_pane(&mut self,pane:Pane,w:&mut Window,cx:&mut Context<Self>){
+        if self.pane==Pane::Settings && self.lease!=0{self.handle.send(Command::CancelPreview(self.lease));self.lease=0;}
+        self.pane=pane;self.form=None;self.selected=None;
+        self.filter=Filter::All;self.groups_at=0;self.rows_at=0;self.opened_group=false;self.in_rows=false;
+        self.search.update(cx,|f,c|{f.input=rolan_core::textinput::SearchInput::new(String::new());c.notify();});
+        self.rebuild_rows(cx);
+        if pane==Pane::Settings{self.load_draft(cx);}
+        w.focus(&self.focus,cx);
+        cx.notify();
+    }
+    pub fn dimensions(&self)->(i32,i32){
+        match self.pane{
+            Pane::File=>(324,276),Pane::Settings=>(362,276),Pane::Manage=>(586,350),
+            Pane::View=>{
+                let rows=self.index.groups.len().max(if self.opened_group{self.matches.len()+1}else{0});
+                (if self.opened_group{480}else{199},(81+30*rows.min(8)as i32).max(146))
+            }
+        }
+    }
+    fn select_group(&mut self,index:usize,enter:bool,cx:&mut Context<Self>){
+        let Some((filter,_))=self.index.groups.get(index)else{return;};
+        let refresh=*filter!=self.filter || !self.opened_group;
+        if refresh{
+            self.groups_at=index;self.filter=*filter;self.opened_group=true;self.rows_at=0;self.rebuild_rows(cx);
+            self.row_scroll.scroll_to_item(0,gpui::ScrollStrategy::Top);
+            if !self.hub{self.handle.send(Command::MenuLayout(self.serial));}
+        }
+        if enter{self.in_rows=true;cx.notify();}else if refresh{cx.notify();}
     }
     fn filter(&mut self,f:Filter,cx:&mut Context<Self>){
-        self.filter=f;self.focus_index=0;self.selected=None;self.form=None;cx.notify();
+        self.filter=f;self.rows_at=0;self.selected=None;self.form=None;self.rebuild_rows(cx);cx.notify();
     }
-    fn open_row(&mut self,id:Uuid,win:&mut Window,cx:&mut Context<Self>){
+    fn close_menu(&self,focus:bool){
+        if !self.hub{self.handle.send(Command::DismissMenu(self.serial,focus));}
+    }
+    fn open_row(&mut self,id:Uuid,_:&mut Window,_:&mut Context<Self>){
         if let Some(ws)=self.ws(){
             if self.filter==Filter::Trash{self.handle.send(Command::Mutate(ws,id,Mutation::Restore));return;}
+            if self.hub && !self.data.visible{self.handle.send(Command::Show);}
+            self.close_menu(false);
             self.handle.send(Command::Open(ws,id));
-            self.set_pane(Pane::Closed,win,cx);
         }
     }
     fn edit_name(&mut self,form:Form,value:String,win:&mut Window,cx:&mut Context<Self>){
@@ -135,27 +291,54 @@ impl Bar {
     }
     fn save_settings(&mut self,cx:&mut Context<Self>){
         self.handle.send(Command::Settings {enabled:self.draft_enabled,login:self.draft_enabled && self.draft_login,
-            hotkey:self.field.read(cx).text().trim().to_owned(),opacity:self.draft_opacity});
+            hotkey:self.field.read(cx).text().trim().to_owned(),opacity:self.draft_opacity,
+            lease:self.lease,revision:self.draft_revision});
     }
-    fn key(&mut self,event:&KeyDownEvent,win:&mut Window,cx:&mut Context<Self>){
-        match (event.keystroke.modifiers.control,event.keystroke.key.as_str()){
-            (true,"n")=>self.handle.send(Command::New(self.ws(),self.group())),
-            (_,"tab")=>if event.keystroke.modifiers.shift{win.focus_prev(cx);}else{win.focus_next(cx);},
-            (false,"escape") if self.form.is_some()=>{self.form=None;cx.notify();},
-            (false,"escape") if self.pane!=Pane::Closed=>self.set_pane(Pane::Closed,win,cx),
-            (false,"escape")=>self.handle.send(Command::Collapse),
-            (false,"enter") if self.form.is_some()=>self.commit_name(cx),
-            (false,"enter") if self.pane==Pane::Settings && self.field.read(cx).focused(win)=>self.save_settings(cx),
-            (false,k @ ("up"|"down"|"enter")) if self.pane==Pane::View && (self.search.read(cx).focused(win)||self.focus.is_focused(win))=>{
-                let rows=self.filter_rows(cx);
-                if rows.is_empty(){return;}
-                let i=self.focus_index.min(rows.len()-1);
-                match k{
-                    "up"=>self.focus_index=i.saturating_sub(1),
-                    "down"=>self.focus_index=(i+1).min(rows.len()-1),
-                    _=>self.open_row(rows[i].0,win,cx),
+    fn key(&mut self,event:&KeyDownEvent,w:&mut Window,cx:&mut Context<Self>){
+        let key=event.keystroke.key.as_str();
+        if self.hub && key=="escape" && self.form.is_none(){return;}
+        if event.keystroke.modifiers.control && key=="f" && matches!(self.pane,Pane::Manage|Pane::View){
+            self.search.update(cx,|f,c|f.focus(w,c));cx.stop_propagation();return;
+        }
+        if event.keystroke.modifiers.control && key=="n"{
+            if self.hub && !self.data.visible{self.handle.send(Command::Show);}
+            self.handle.send(Command::New(self.ws(),self.group()));self.close_menu(false);cx.stop_propagation();return;
+        }
+        match key{
+            "tab"=>if event.keystroke.modifiers.shift{w.focus_prev(cx);}else{w.focus_next(cx);},
+            "escape" if self.form.is_some()=>{self.form=None;w.focus(&self.focus,cx);cx.notify();}
+            "escape" if self.pane==Pane::View && self.opened_group=>{
+                self.opened_group=false;self.in_rows=false;self.handle.send(Command::MenuLayout(self.serial));w.focus(&self.focus,cx);cx.notify();
+            }
+            "escape"=>self.close_menu(true),
+            "enter" if self.form.is_some()=>self.commit_name(cx),
+            "enter" if self.pane==Pane::Settings && self.field.read(cx).focused(w)=>self.save_settings(cx),
+            "up"|"down"|"enter"|"left"|"right" if self.pane==Pane::View &&
+                (self.focus.is_focused(w)||self.search.read(cx).focused(w))=>{
+                if self.opened_group && self.in_rows{
+                    match key{
+                        "left"=>{self.in_rows=false;cx.notify();}
+                        "enter"=>if let Some(id)=self.matches.get(self.rows_at).copied(){self.open_row(id,w,cx);},
+                        "up"|"down"=>{
+                            self.rows_at=if key=="up"{self.rows_at.saturating_sub(1)}
+                                else{(self.rows_at+1).min(self.matches.len().saturating_sub(1))};
+                            self.row_scroll.scroll_to_item(self.rows_at,gpui::ScrollStrategy::Center);
+                            cx.notify();
+                        }
+                        _=>{}
+                    }
+                }else{
+                    match key{
+                        "enter"|"right"=>self.select_group(self.groups_at,true,cx),
+                        "up"|"down"=>{
+                            self.groups_at=if key=="up"{self.groups_at.saturating_sub(1)}
+                                else{(self.groups_at+1).min(self.index.groups.len().saturating_sub(1))};
+                            self.group_scroll.scroll_to_item(self.groups_at,gpui::ScrollStrategy::Center);
+                            cx.notify();
+                        }
+                        _=>{}
+                    }
                 }
-                cx.notify();
             }
             _=>return,
         }
@@ -193,71 +376,107 @@ impl Bar {
                 })))
             .child(format!("全局热键（留空不注册） · {}",if self.data.bound{"当前已注册"}else{"当前未注册"}))
             .child(self.field.clone())
-            .child("所有便签纸张不透明度，文字与图片保持清晰")
+            .child("工具栏与便签共用背景不透明度；文字、图片和图标保持清晰")
             .child(div().flex().items_center().gap_2()
-                .child(button("notes-opacity-less","−",cx,|s,_,c|{
+                .child(button("notes-opacity-less","降低背景不透明度",cx,|s,_,c|{
                     s.draft_opacity=s.draft_opacity.saturating_sub(5).max(60);
-                    s.handle.send(Command::Preview(s.draft_opacity));c.notify();
+                    s.preview();c.notify();
                 }))
                 .child(rolan_ui::slider::slider("notes-opacity",60,5,self.draft_opacity,cx,|s,value,_|{
-                    if s.draft_opacity!=value{s.draft_opacity=value;s.handle.send(Command::Preview(value));}
+                    if s.draft_opacity!=value{s.draft_opacity=value;s.preview();}
                 }))
-                .child(button("notes-opacity-more","＋",cx,|s,_,c|{
+                .child(button("notes-opacity-more","提高背景不透明度",cx,|s,_,c|{
                     s.draft_opacity=(s.draft_opacity+5).min(100);
-                    s.handle.send(Command::Preview(s.draft_opacity));c.notify();
+                    s.preview();c.notify();
                 })))
             .child(button("notes-save-settings","保存设置",cx,|s,_,c|s.save_settings(c)))
     }
 
+
+    fn title(note:&Meta)->String{
+        let marker=if note.trashed{"待恢复"}else if note.open && note.pinned{"置顶 · 已打开"}
+            else if note.open{"已打开"}else if note.pinned{"置顶 · 已关闭"}else{"已关闭"};
+        format!("{} · {marker}",note.name())
+    }
+
     fn view(&self,cx:&Context<Self>)->gpui::Div{
-        let rows=Rc::new(self.filter_rows(cx));
-        let len=rows.len();
-        let mut groups=div().id("notes-groups").flex().items_center().gap_1().overflow_x_scroll().h(px(34.)).flex_none()
-            .child(button("notes-all",if self.filter==Filter::All{"▸ 全部"}else{"全部"},cx,|s,_,c|s.filter(Filter::All,c)))
-            .child(button("notes-ungrouped",if self.filter==Filter::Ungrouped{"▸ 未分组"}else{"未分组"},cx,|s,_,c|s.filter(Filter::Ungrouped,c)));
-        if let Some(ws)=&self.data.catalog{
-            for (&id,name) in &ws.groups{
-                let label=if self.filter==Filter::Group(id){format!("▸ {name}")}else{name.clone()};
-                groups=groups.child(div().id(gpui::SharedString::from(format!("notes-filter-group-{id}"))).flex_none()
-                    .child(button("notes-filter",label,cx,move|s,_,c|s.filter(Filter::Group(id),c))));
-            }
+        let groups=Rc::new(self.index.groups.clone());
+        let len=groups.len();
+        let actions=uniform_list("notes-menu-groups",len,cx.processor(move|this,range:Range<usize>,_,c|{
+            range.map(|i|{
+                let (filter,name)=&groups[i];
+                let count=this.index.rows.get(filter).map_or(0,Vec::len);
+                let label=format!("{name}  {count}  ›");
+                div().id(("notes-menu-group",i)).h(px(30.)).w_full().flex().items_center().overflow_hidden()
+                    .when(i==this.groups_at,|el|el.bg(rgb(0xe2ebf8)))
+                    .on_hover(c.listener(move|s,on:&bool,_,c|{if *on{s.select_group(i,false,c);}}))
+                    .child(button("open-group",label,c,move|s,_,c|s.select_group(i,true,c)))
+            }).collect::<Vec<_>>()
+        })).track_scroll(&self.group_scroll).flex_1().min_h_0();
+        let left=div().flex().flex_col().w(px(181.)).flex_none().min_h_0().gap_1().child(actions)
+            .child(self.search.clone()).child(button("notes-menu-management","管理分组／回收区",cx,|s,_,_|s.handle.send(Command::ManageInWorkbench)));
+        let mut out=div().flex().size_full().gap_2();
+        if !self.opened_group{return out.child(left);}
+        let ids=self.matches.clone();
+        let snapshot=self.data.catalog.clone();
+        let count=ids.len();
+        let sub=uniform_list("notes-submenu",count,cx.processor(move |this,range:Range<usize>,_,c|{
+            range.filter_map(|i|{
+                let id=ids[i];
+                let note=snapshot.as_ref()?.notes.get(&id)?;
+                Some(div().id(("notes-open-row",i)).h(px(30.)).w_full().flex().items_center().overflow_hidden()
+                    .when(i==this.rows_at && this.in_rows,|el|el.bg(rgb(0xe2ebf8)))
+                    .child(button("show-note",Self::title(note),c,move|s,w,c|s.open_row(id,w,c))))
+            }).collect::<Vec<_>>()
+        })).track_scroll(&self.row_scroll).flex_1().min_h_0();
+        let right=div().flex_1().min_w_0().flex().flex_col().gap_1().min_h_0()
+            .child(if count==0{div().child("此分组没有便签")}else{div().flex_1().min_h_0().child(sub)})
+            .child(button("notes-new-in-group","在此组新建",cx,|s,_,_|{
+                s.close_menu(false);s.handle.send(Command::New(s.ws(),s.group()));
+            }));
+        if self.flip{out=out.child(right).child(left);}else{out=out.child(left).child(right);}
+        out
+    }
+
+    fn manage(&self,cx:&Context<Self>)->gpui::Div{
+        let ws=self.data.catalog.as_ref();
+        let mut root=div().flex().flex_col().min_h_0().flex_1().gap_2();
+        if !self.data.visible{
+            return root.child("便签窗口已收起，不显示标题或正文。打开便签后可编辑分组和回收区。");
         }
-        groups=groups.child(button("notes-trash",if self.filter==Filter::Trash{"▸ 回收区"}else{"回收区"},cx,|s,_,c|s.filter(Filter::Trash,c)));
-        let mut head=div().flex().items_center().gap_1()
-            .child(button("notes-new-group","＋ 分组",cx,|s,w,c|s.edit_name(Form::AddGroup,String::new(),w,c)))
-            .child(button("notes-hide-all","隐藏全部（含固定）",cx,|s,_,_|s.handle.send(Command::HideAll)));
+        let mut groups=div().id("notes-hub-groups").flex().gap_1().overflow_x_scroll().h(px(33.)).flex_none();
+        for (i,(filter,label)) in self.index.groups.iter().enumerate(){
+            let filter=*filter;
+            groups=groups.child(div().id(("hub-group",i)).flex_none().child(button("hub-group-button",
+                if filter==self.filter{format!("▸ {label}")}else{label.clone()},cx,move|s,_,c|s.filter(filter,c))));
+        }
+        groups=groups.child(button("notes-trash","回收区",cx,|s,_,c|s.filter(Filter::Trash,c)));
+        let mut head=div().flex().gap_2().child(button("notes-new-group","新建分组",cx,|s,w,c|s.edit_name(Form::AddGroup,String::new(),w,c)));
         if let Filter::Group(id)=self.filter{
             head=head.child(button("notes-rename-group","改分组名",cx,move|s,w,c|{
-                let value=s.data.catalog.as_ref().and_then(|w|w.groups.get(&id)).cloned().unwrap_or_default();
-                s.edit_name(Form::RenameGroup(id),value,w,c);
+                let name=s.data.catalog.as_ref().and_then(|w|w.groups.get(&id)).cloned().unwrap_or_default();
+                s.edit_name(Form::RenameGroup(id),name,w,c);
             })).child(button("notes-remove-group","删除分组（保留便签）",cx,move|s,_,c|{
                 if let Some(ws)=s.ws(){s.handle.send(Command::Group(ws,Some(id),None));}
                 s.filter(Filter::Ungrouped,c);
             }));
         }
-        let mut panel=div().flex_1().min_h_0().flex().flex_col().gap_1()
-            .child(groups).child(self.search.clone()).child(head);
-        if let Some(id)=self.selected.filter(|_|self.filter!=Filter::Trash){
-            panel=panel.child(self.note_ops(id,cx));
-        }
+        root=root.child(groups).child(self.search.clone()).child(head);
+        if let Some(id)=self.selected.filter(|_|self.filter!=Filter::Trash){root=root.child(self.note_ops(id,cx));}
         if self.form.is_some(){
-            panel=panel.child(div().flex().items_center().gap_2()
-                .child(div().flex_1().child(self.edit.clone())).child(button("notes-apply-name","确定",cx,|s,_,c|s.commit_name(c))));
+            root=root.child(div().flex().gap_2().child(self.edit.clone()).child(button("notes-apply-name","确定",cx,|s,_,c|s.commit_name(c))));
         }
-        if len==0{return panel.child("当前没有便签。");}
-        panel.child(uniform_list("notes-selector",len,cx.processor(move|s,items:Range<usize>,_,c|{
-            items.map(|i|{
-                let (id,note)=&rows[i];let id=*id;
-                let info=if note.trashed{"待恢复"}else if note.open && note.pinned{"固定 · 已打开"}
-                    else if note.open{"已打开"}else{"已关闭"};
-                let name=note.name().to_owned();
-                div().id(("notes-list-row",i)).h(px(30.)).flex().items_center().w_full()
-                    .when(i==s.focus_index,|el|el.bg(rgb(0xe2ebf8)))
-                    .child(div().flex_1().overflow_hidden().child(
-                        button("notes-open-row",format!("{name} · {info}"),c,move|s,w,c|s.open_row(id,w,c))))
-                    .when(!note.trashed,|el|el.child(button("notes-note-options","⋯",c,move|s,_,c|{
+        let ids=self.matches.clone();let data=ws.cloned();let count=ids.len();
+        if count==0{return root.child("此分组没有便签。");}
+        root.child(uniform_list("notes-hub-list",count,cx.processor(move|this,range:Range<usize>,_,c|{
+            range.filter_map(|i|{
+                let id=ids[i];
+                let note=data.as_ref()?.notes.get(&id)?;
+                Some(div().id(("hub-note",i)).h(px(30.)).flex().items_center().justify_between().w_full()
+                    .child(button("hub-open",Self::title(note),c,move|s,w,c|s.open_row(id,w,c)))
+                    .when(!note.trashed,|el|el.child(button("hub-options","更多",c,move|s,_,c|{
                         s.selected=(s.selected!=Some(id)).then_some(id);s.form=None;c.notify();
-                    })))
+                    }))))
             }).collect::<Vec<_>>()
         })).flex_1().min_h_0())
     }
@@ -300,32 +519,34 @@ impl Bar {
 fn folder_label(path:&PathBuf)->String{
     path.file_name().and_then(|p|p.to_str()).unwrap_or("便签工作区").chars().take(64).collect()
 }
-
-impl Render for Bar {
+impl Render for Flyout{
     fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
-        let workspace=self.data.catalog.as_ref().map(|catalog|catalog.name.clone()).unwrap_or_else(||{
-            if self.data.loading{"正在打开工作区…".into()}
-            else if self.data.prefs.enabled{"未打开工作区".into()}else{"便签未启用".into()}
-        });
-        let caption=canvas(|_,_,_|(),|bounds,_,win,_|native::paint_caption(win,bounds)).absolute().size_full();
-        let high=native::high_contrast();
-        let banner=div().text_sm().text_color(rgb(0x18263a)).bg(rgb(if high{0xffffff}else{0xe4ebf7})).px_1()
-            .h(px((native::BAR_HEIGHT-2) as f32)).flex_none().flex().items_center().gap_1()
-            .child(div().relative().h_full().w(px(22.)).flex_none().child(caption).child(" ⠿"))
-            .child(button("notes-file","文件 ▾",cx,|s,w,c|s.select_pane(Pane::File,w,c)))
-            .child(button("notes-view","查看 ▾",cx,|s,w,c|s.select_pane(Pane::View,w,c)))
-            .child(button("notes-new","＋ 新增",cx,|s,_,_|s.handle.send(Command::New(s.ws(),s.group()))))
-            .child(button("notes-settings","设置 ▾",cx,|s,w,c|s.select_pane(Pane::Settings,w,c)))
-            .child(div().flex_1().min_w_0().overflow_hidden().child(workspace))
-            .child(button("notes-hide","收起",cx,|s,_,_|s.handle.send(Command::Collapse)));
-        let mut root=div().id("pa-notes-bar").tab_group().track_focus(&self.focus).size_full().flex().flex_col()
-            .bg(rgb(0xf1f5fc)).text_color(rgb(0x18263a)).on_key_down(cx.listener(Self::key)).child(banner);
-        if self.pane!=Pane::Closed{
-            let panel=match self.pane{Pane::File=>self.file(cx),Pane::View=>self.view(cx),Pane::Settings=>self.settings(cx),Pane::Closed=>unreachable!()};
-            let warning=self.data.feedback.clone().or_else(||self.data.read_only.then(||"工作区只读，可打开原文或备份。".into()));
-            root=root.child(div().flex_1().min_h_0().flex().flex_col().gap_1().p_2().child(panel)
-                .when_some(warning,|el,text|el.child(div().text_xs().bg(rgb(0xffebc5)).child(text))));
+        let mut root=div().id(if self.hub{"notes-workbench-hub"}else{"notes-owned-menu"}).tab_group().track_focus(&self.focus)
+            .size_full().flex().flex_col().min_h_0().gap_2().p_2().bg(rgb(0xf3f6fc)).text_color(rgb(0x18263a))
+            .text_sm().on_key_down(cx.listener(Self::key));
+        if self.hub{
+            let status=format!("{} · {} · 快捷键 {}",
+                if self.data.prefs.enabled{"已启用"}else{"未启用"},
+                if self.data.visible{"窗口已显示"}else{"窗口已隐藏"},
+                if self.data.bound{self.data.prefs.hotkey.as_str()}else{"未注册"});
+            let counts=self.data.catalog.as_ref().map_or((0,0),|c|(c.notes.values().filter(|n|n.open).count(),
+                c.notes.values().filter(|n|n.open && n.pinned).count()));
+            root=root.child(div().flex().items_center().gap_2()
+                .child(button("notes-hub-show","显示便签",cx,|s,_,_|s.handle.send(Command::Show)))
+                .child(button("notes-hub-hide","隐藏全部",cx,|s,_,_|s.handle.send(Command::HideAll)))
+                .child(button("notes-hub-new","＋ 新建",cx,|s,_,_|{
+                    s.handle.send(Command::Show);s.handle.send(Command::New(s.ws(),None));
+                })))
+                .child(format!("{status} · 已打开 {} 张 / 置顶 {} 张",counts.0,counts.1))
+                .child(div().flex().gap_2()
+                    .child(button("notes-hub-manage","分组和回收区",cx,|s,w,c|s.set_pane(Pane::Manage,w,c)))
+                    .child(button("notes-hub-file","工作区",cx,|s,w,c|s.set_pane(Pane::File,w,c)))
+                    .child(button("notes-hub-settings","设置",cx,|s,w,c|s.set_pane(Pane::Settings,w,c))));
         }
-        root
+        let panel=match self.pane{
+            Pane::File=>self.file(cx),Pane::View=>self.view(cx),Pane::Settings=>self.settings(cx),Pane::Manage=>self.manage(cx),
+        };
+        let warning=self.data.feedback.clone().or_else(||self.data.read_only.then(||"工作区只读；可查看或备份。".into()));
+        root.child(panel).when_some(warning,|el,message|el.child(div().text_xs().bg(rgb(0xffebc5)).child(message)))
     }
 }
