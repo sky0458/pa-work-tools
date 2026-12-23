@@ -474,7 +474,7 @@ public static class PaColdPointer {
     public static void Button(bool down) { MouseInput(new Mouse {Flags=down?2u:4u}); }
     public static bool KeyHeld(int key) { return GetAsyncKeyState(key)<0; }
     public static void Key(int key,bool down) {
-        if(key!=0xa0 && key!=0xa2 && key!=0xa4 && key!=0x77 && key!=0x70 && key!=0x2e && key!=0x5a)
+        if(key!=0xa0 && key!=0xa2 && key!=0xa4 && key!=0x77 && key!=0x70 && key!=0x2e && key!=0x5a && key!=0x20 && key!=0x1b)
             throw new InvalidOperationException("not an isolated test chord");
         if(SendKeyboard(1,new[] {new KeyInput {Type=1,VirtualKey=(ushort)key,Flags=down?0u:2u}},40)!=1)
             throw new InvalidOperationException("SendInput did not enqueue isolated test key (Win32 "+Marshal.GetLastWin32Error()+")");
@@ -1029,7 +1029,10 @@ function Test-DesktopWakeReentrant([string]$Exe) {
             }
         }
         Confirm-Condition { [PaColdPointer]::IsWindowVisible($rolan) -and [PaColdPointer]::GetForegroundWindow() -eq $rolan } 'Queued WM_HOTKEY lost its delivery when the borrow conflict ended'
-        $null=[PaColdPointer]::Request($id,$work,0x83d0,[IntPtr]::Zero)
+        Confirm-Condition {
+            $null=[PaColdPointer]::Request($id,$work,0x83d0,[IntPtr]::Zero)
+            (Get-Content -LiteralPath $tracePath -Raw).Contains('stage=desktop-wake-recovered')
+        } 'The reentrant desktop wake never completed its recovered delivery'
         $report=Get-Content -LiteralPath $tracePath -Raw
         $begin=$report.LastIndexOf('stage=fixture-menu-enter')
         $deferred=$report.LastIndexOf('stage=desktop-wake-deferred-borrow')

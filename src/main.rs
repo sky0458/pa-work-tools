@@ -463,9 +463,7 @@ fn main()->anyhow::Result<()>{
                         }
                         Err(error)=>{
                             if !retry.delayed(){
-                                startup_trace::mark(if error.is::<std::cell::BorrowMutError>(){
-                                    "desktop-wake-deferred-borrow"
-                                }else{"desktop-wake-deferred-window"});
+                                startup_trace::mark(desktop_wake_reason(&error));
                             }
                             // Back off only while this undelivered wake is
                             // pending. No timer, retry or key polling at idle.
@@ -585,6 +583,18 @@ async fn check_field_input(main:gpui::WindowHandle<home::Home>,cx:&mut gpui::Asy
         main.update(cx,|h,w,cx|h.check_text_end(w,cx))?;
     }
     Ok(())
+}
+
+// This affects diagnostic labels only, never the retry or shutdown path.
+fn desktop_wake_reason(error:&anyhow::Error)->&'static str{
+    // The pinned GPUI AppCell wraps RefCell's error in its own private
+    // AppBorrowError. Never export the error text, which includes source locations.
+    if error.is::<std::cell::BorrowMutError>() ||
+        error.root_cause().to_string().starts_with("RefCell already borrowed: attempted mutable App borrow") {
+        "desktop-wake-deferred-borrow"
+    } else {
+        "desktop-wake-deferred-window"
+    }
 }
 
 #[derive(Default)]
