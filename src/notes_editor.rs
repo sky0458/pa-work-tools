@@ -576,7 +576,7 @@ impl Render for Hint{
 }
 
 pub fn caption()->impl IntoElement{
-    canvas(|_,_,_|(),|bounds,_,win,_|native::paint_caption(win,bounds)).absolute().size_full()
+    canvas(|_,_,_|(),|bounds,_,win,_|native::paint_caption(win,bounds)).absolute().inset_0().size_full()
 }
 
 // Product line icons. Drawn as paths so Windows 1809 does not depend on
@@ -588,7 +588,7 @@ pub fn icon_button<T:'static>(id:&'static str,name:&'static str,icon:native::Con
         .aria_label(name).relative().flex_none().size(px(29.)).rounded(px(4.)).flex().items_center().justify_center()
         .hover(|s|s.bg(rgb(0xb4c6e0))).focus_visible(|s|s.border_2().border_color(rgb(0x315fa6)))
         .when(toggle==Some(true),|s|s.bg(rgb(0xc0d6fb))).cursor_pointer()
-        .child(canvas(|_,_,_|(),move|bounds,_,win,_|native::paint_control(win,bounds,icon)).absolute().size_full())
+        .child(canvas(|_,_,_|(),move|bounds,_,win,_|native::paint_control(win,bounds,icon)).absolute().inset_0().size_full())
         .child(canvas(|_,_,_|(),move|bounds,_,win,_|{
             use native::Control::*;
             type Stroke=&'static [(f32,f32)];

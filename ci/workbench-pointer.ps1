@@ -232,8 +232,11 @@ public static class PaColdPointer {
         if(dpi==0 || !GetClientRect(hwnd,out client)) throw new InvalidOperationException("bar client missing");
         int x=spot=="left"?4:spot=="right"?client.Right-4:client.Right*2/3;
         var p=ClientPoint(pid,hwnd,x,(int)Math.Round(22*dpi/96.0));
-        if(WindowFromPoint(p)!=hwnd || Hint(pid,hwnd,p)!=2 || Held())
-            throw new InvalidOperationException("bar blank region is not native HTCAPTION: "+spot);
+        bool owns=WindowFromPoint(p)==hwnd;
+        int hit=Hint(pid,hwnd,p);
+        if(!owns || hit!=2 || Held())
+            throw new InvalidOperationException(String.Format("bar blank native destination: {0} screen-owner={1} hit={2} dpi={3} client={4} at={5},{6}",
+                spot,owns,hit,dpi,client,x,(int)Math.Round(22*dpi/96.0)));
         var before=Frame(hwnd);
         var end=new Point(p.X+(spot=="right"?-22:16),p.Y+12);
         Move(p);

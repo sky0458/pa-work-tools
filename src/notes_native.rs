@@ -121,7 +121,11 @@ pub fn paint_caption(window: &Window, bounds: Bounds<Pixels>) {
     if dpi == 0 || unsafe { GetClientRect(hwnd, &mut client) } == 0 { return; }
     SURFACES.with_borrow_mut(|surfaces| {
         if let Some(surface) = surfaces.get_mut(&raw) {
-            surface.painted=Some(Caption{region:pixels(bounds,dpi),width:client.right,height:client.bottom,dpi,
+            // The floating Bar has no other client content. Its actual
+            // padding and edge blanks are caption too; a GPUI flex canvas
+            // may be laid out inside the content insets.
+            let region=if surface.role==Role::Bar{Rect::from_size(0,0,client.right,client.bottom)}else{pixels(bounds,dpi)};
+            surface.painted=Some(Caption{region,width:client.right,height:client.bottom,dpi,
                 controls:[None;CONTROL_COUNT]});
         }
     });
