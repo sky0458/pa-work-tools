@@ -1,6 +1,10 @@
 //! Independent GPUI notes. Disabled by default; no window, filesystem scan, or periodic job until use.
 #[path = "notes_assets.rs"]
 mod assets;
+#[path = "notes_capture.rs"]
+mod capture;
+#[path = "notes_clipboard.rs"]
+mod clipboard;
 #[path = "notes_bar.rs"]
 pub(crate) mod bar;
 #[path = "notes_document.rs"]
@@ -63,6 +67,7 @@ pub struct Handle {
 }
 impl Handle {
     pub fn shown(&self)->bool{self.wants.load(Ordering::Acquire)!=HIDDEN}
+    fn attachment_fence(&self)->Arc<AtomicU64>{self.fence.clone()}
     pub fn lease(&self)->u64{self.leases.fetch_add(1,Ordering::Relaxed)+1}
     pub fn send(&self,command:Command){
         let visibility=match &command{
@@ -565,6 +570,7 @@ impl Controller{
                 if adjust_z{native::top(note.raw_hwnd,meta.pinned);}
                 let requested=focus==Some(id);
                 if !note.visible || requested{
+                    if requested{note.cancel_import(false);}
                     note.visible=true;
                     native::show(note.raw_hwnd,requested);
                     if requested{note.focus(win,cx);}

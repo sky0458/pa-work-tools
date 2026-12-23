@@ -21,8 +21,8 @@ pub enum Role { Bar, Note, Menu }
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
-pub enum Control { File, View, New, Settings, Hide, LocalNew, Image, Source, Pin, Close }
-const CONTROL_COUNT:usize=10;
+pub enum Control { File, View, New, Settings, Hide, LocalNew, Image, Source, Pin, Close, Capture }
+const CONTROL_COUNT:usize=11;
 
 #[derive(Clone,Copy)]
 struct Caption {
@@ -31,7 +31,7 @@ struct Caption {
 }
 impl Caption {
     fn ready(self,role:Role)->bool{
-        let expected=match role{Role::Bar=>0..5,Role::Note=>5..10,Role::Menu=>0..0};
+        let expected=match role{Role::Bar=>0..5,Role::Note=>5..11,Role::Menu=>0..0};
         expected.into_iter().all(|i|self.controls[i].is_some())
     }
     fn drag(self,role:Role,x:i32,y:i32)->bool{

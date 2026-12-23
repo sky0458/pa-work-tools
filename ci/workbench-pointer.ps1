@@ -121,6 +121,20 @@ public static class PaColdPointer {
     [DllImport("user32.dll")] private static extern IntPtr GetDC(IntPtr window);
     [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr window, IntPtr dc);
     [DllImport("gdi32.dll")] private static extern uint GetPixel(IntPtr dc, int x, int y);
+    [DllImport("user32.dll")] private static extern int FillRect(IntPtr dc, ref Rect rect, IntPtr brush);
+    [DllImport("user32.dll")] private static extern bool ValidateRect(IntPtr hwnd, IntPtr area);
+    [DllImport("gdi32.dll")] private static extern IntPtr CreateSolidBrush(uint rgb);
+    [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr brush);
+    [DllImport("user32.dll",SetLastError=true)] private static extern bool OpenClipboard(IntPtr hwnd);
+    [DllImport("user32.dll",SetLastError=true)] private static extern bool EmptyClipboard();
+    [DllImport("user32.dll",SetLastError=true)] private static extern bool CloseClipboard();
+    [DllImport("user32.dll",SetLastError=true)] private static extern IntPtr SetClipboardData(uint format,IntPtr mem);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern uint RegisterClipboardFormat(string name);
+    [DllImport("kernel32.dll",SetLastError=true)] private static extern IntPtr GlobalAlloc(uint flags,UIntPtr size);
+    [DllImport("kernel32.dll",SetLastError=true)] private static extern IntPtr GlobalLock(IntPtr ptr);
+    [DllImport("kernel32.dll",SetLastError=true)] private static extern bool GlobalUnlock(IntPtr ptr);
+    [DllImport("kernel32.dll",SetLastError=true)] private static extern IntPtr GlobalFree(IntPtr ptr);
+
     [StructLayout(LayoutKind.Sequential)] private struct ProcessMemoryEx2 {
         public uint Size, Faults;
         public UIntPtr Peak, Resident, PagedPeak, Paged, NonPagedPeak, NonPaged, PageFile, PageFilePeak, Commit, PrivateResident;
@@ -348,6 +362,133 @@ public static class PaColdPointer {
         return c!=UInt32.MaxValue && WindowFromPoint(p)==hwnd &&
             Math.Abs((int)(c&255)-red)<=7 && Math.Abs((int)((c>>8)&255)-green)<=7 &&
             Math.Abs((int)((c>>16)&255)-blue)<=7;
+    }
+    public static bool PaperColour(uint pid,IntPtr hwnd,byte r,byte g,byte b) {
+        OwnerThread(pid,hwnd);
+        if(!IsWindowVisible(hwnd)) return false;
+        Rect rect;
+        if(!GetClientRect(hwnd,out rect)) return false;
+        IntPtr dc=GetDC(IntPtr.Zero);
+        if(dc==IntPtr.Zero) return false;
+        uint rgb=(uint)(r+(g<<8)+(b<<16));
+        try{
+            for(int y=52;y<rect.Bottom-10;y+=11)
+                for(int x=20;x<rect.Right-12;x+=13){
+                    var p=new Point(x,y);
+                    if(ClientToScreen(hwnd,ref p) && WindowFromPoint(p)==hwnd && GetPixel(dc,p.X,p.Y)==rgb) return true;
+                }
+            return false;
+        } finally{ ReleaseDC(IntPtr.Zero,dc); }
+    }
+    private static void ClipboardChunk(uint format,byte[] bytes) {
+        IntPtr block=GlobalAlloc(2,(UIntPtr)bytes.Length);
+        if(block==IntPtr.Zero) throw new InvalidOperationException("fixture clipboard allocation failed");
+        bool owned=false;
+        try{
+            var data=GlobalLock(block);
+            if(data==IntPtr.Zero) throw new InvalidOperationException("fixture clipboard lock failed");
+            try { Marshal.Copy(bytes,0,data,bytes.Length); } finally { GlobalUnlock(block); }
+            owned=SetClipboardData(format,block)!=IntPtr.Zero;
+            if(!owned) throw new InvalidOperationException("fixture clipboard format could not be set: "+format);
+        }finally{ if(!owned) GlobalFree(block); }
+    }
+    private static byte[] Dib(bool alpha) {
+        int header=alpha?124:40,width=2,height=1;
+        byte[] p=new byte[header+8];
+        Array.Copy(BitConverter.GetBytes(header),0,p,0,4);
+        Array.Copy(BitConverter.GetBytes(width),0,p,4,4);
+        Array.Copy(BitConverter.GetBytes(alpha?-height:height),0,p,8,4);
+        p[12]=1; p[14]=(byte)(alpha?32:24);
+        p[16]=(byte)(alpha?3:0); p[20]=8;
+        if(alpha) {
+            Array.Copy(BitConverter.GetBytes(0x00ff0000u),0,p,40,4);
+            Array.Copy(BitConverter.GetBytes(0x0000ff00u),0,p,44,4);
+            Array.Copy(BitConverter.GetBytes(0x000000ffu),0,p,48,4);
+            Array.Copy(BitConverter.GetBytes(0xff000000u),0,p,52,4);
+            Array.Copy(BitConverter.GetBytes(0x73524742u),0,p,56,4);
+            Array.Copy(new byte[]{23,67,132,73,31,90,140,191},0,p,header,8);
+        }else{
+            Array.Copy(new byte[]{16,86,156,182,72,23,0,0},0,p,header,8);
+        }
+        return p;
+    }
+    public static void ProvideClipboard(IntPtr owner,string mode,byte[] png,string path) {
+        OwnerThread((uint)Process.GetCurrentProcess().Id,owner);
+        var sw=Stopwatch.StartNew();
+        while(!OpenClipboard(owner)) {
+            if(sw.ElapsedMilliseconds>600) throw new InvalidOperationException("isolated clipboard owner busy");
+            Thread.Sleep(10);
+        }
+        try{
+            if(!EmptyClipboard()) throw new InvalidOperationException("fixture clipboard could not empty");
+            if(mode=="png" || mode=="dib"){ ClipboardChunk(8,Dib(false)); }
+            if(mode=="png"){ ClipboardChunk(RegisterClipboardFormat("PNG"),png); }
+            if(mode=="v5"){ ClipboardChunk(17,Dib(true)); }
+            if(mode=="text"){ ClipboardChunk(13,Encoding.Unicode.GetBytes(path+"\0")); }
+            if(mode=="file"){
+                byte[] name=Encoding.Unicode.GetBytes(path+"\0\0"), payload=new byte[20+name.Length];
+                payload[0]=20; payload[16]=1;
+                Array.Copy(name,0,payload,20,name.Length);
+                ClipboardChunk(15,payload);
+            }
+        }finally{ CloseClipboard(); }
+    }
+
+    public sealed class CapturePattern : IDisposable {
+        // An owned, inert 160x96 test window. Never inspect or select an
+        // unrelated process, the taskbar, or a user's desktop.
+        public IntPtr Hwnd;
+        private readonly Thread worker;
+        private readonly ManualResetEventSlim ready=new ManualResetEventSlim();
+        private static readonly uint[] colours={0x00c97748,0x00265ace,0x003bd570,0x00b54e9b};
+        public CapturePattern(Rect avoid) {
+            int l=GetSystemMetrics(76), t=GetSystemMetrics(77), r=l+GetSystemMetrics(78), b=t+GetSystemMetrics(79);
+            Point at=new Point(r-192,t+132);
+            if(r-l<360 || b-t<320 || (at.X<avoid.Right && at.X+160>avoid.Left && at.Y<avoid.Bottom && at.Y+96>avoid.Top)) {
+                at=new Point(r-184,b-156);
+                if(r-l<320 || b-t<276 || (at.X<avoid.Right && at.X+160>avoid.Left && at.Y<avoid.Bottom && at.Y+96>avoid.Top))
+                    throw new InvalidOperationException("cannot place a disjoint synthetic capture surface");
+            }
+            worker=new Thread(() => Run(at)){IsBackground=true};
+            worker.Start();
+            if(!ready.Wait(1600) || Hwnd==IntPtr.Zero){ Dispose(); throw new InvalidOperationException("synthetic capture window was not created"); }
+        }
+        private static IntPtr PatternProc(IntPtr hwnd,uint message,UIntPtr w,IntPtr l) {
+            if(message==0x000f){
+                IntPtr dc=GetDC(hwnd);
+                try{
+                    if(dc!=IntPtr.Zero){
+                        for(int i=0;i<4;i++){
+                            int x=(i%2)*80,y=(i/2)*48;
+                            var rect=new Rect{Left=x,Top=y,Right=x+80,Bottom=y+48};
+                            var brush=CreateSolidBrush(colours[i]);
+                            if(brush!=IntPtr.Zero){FillRect(dc,ref rect,brush);DeleteObject(brush);}
+                        }
+                    }
+                }finally{if(dc!=IntPtr.Zero) ReleaseDC(hwnd,dc); ValidateRect(hwnd,IntPtr.Zero);}
+                return IntPtr.Zero;
+            }
+            return DefWindowProc(hwnd,message,w,l);
+        }
+        private void Run(Point at) {
+            SetThreadDpiAwarenessContext(new IntPtr(-4));
+            var instance=GetModuleHandle(null);
+            string name="PaNotesSynthetic-"+Guid.NewGuid().ToString("N");
+            var cls=new WndClass{Name=name,Instance=instance,Proc=PatternProc};
+            if(RegisterClass(ref cls)==0){ready.Set();return;}
+            try{
+                Hwnd=CreateWindowEx(0x08000088,name,"Pa synthetic colour witness",0x90000000,at.X,at.Y,160,96,
+                    IntPtr.Zero,IntPtr.Zero,instance,IntPtr.Zero);
+                ready.Set();
+                Msg msg;
+                while(Hwnd!=IntPtr.Zero && IsWindow(Hwnd) && GetMessage(out msg,Hwnd,0,0)>0) DispatchMessage(ref msg);
+                if(Hwnd!=IntPtr.Zero && IsWindow(Hwnd)) DestroyWindow(Hwnd);
+            }finally{GC.KeepAlive(cls.Proc);UnregisterClass(name,instance);}
+        }
+        public void Dispose() {
+            if(Hwnd!=IntPtr.Zero) PostMessage(Hwnd,0x0010,UIntPtr.Zero,IntPtr.Zero);
+            if(worker!=null) worker.Join(1200);
+        }
     }
     public static long PrivateWorkingSet(IntPtr process) {
         var len=(uint)Marshal.SizeOf<ProcessMemoryEx2>();
@@ -1448,6 +1589,211 @@ build(96,64,[211,67,131],sys.argv[2])
     }
 }
 
+function Notes-CaptureReferences([string]$Doc) {
+    foreach($match in [regex]::Matches([IO.File]::ReadAllText($Doc),'!\[[^\]]+\]\(\.\./assets/([a-f0-9]{64}\.png)\)')){
+        $match.Groups[1].Value
+    }
+}
+function Notes-PasteAtEnd([uint32]$Id,[IntPtr]$Paper) {
+    [PaColdPointer]::NotesClick($Id,$Paper,31,62)
+    Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $Paper } 'Image paste did not get focus in its own note'
+    [PaColdPointer]::Key(0xa2,$true)
+    try {
+        [PaColdPointer]::Key(0x23,$true);[PaColdPointer]::Key(0x23,$false)
+        [PaColdPointer]::Key(0x56,$true);[PaColdPointer]::Key(0x56,$false)
+    }finally{ [PaColdPointer]::Key(0xa2,$false) }
+}
+function New-NotesSelection([Diagnostics.Process]$App,[IntPtr]$Paper,[PaColdPointer+Point]$Point){
+    $pidUnderTest=[uint32]$App.Id
+    Confirm-Condition { ((Notes-State $pidUnderTest $Paper) -band 0x800) -eq 0 } 'Previous note import did not settle'
+    [PaColdPointer]::NotesClick($pidUnderTest,$Paper,27,53)
+    Click-AccessibleControl $pidUnderTest $Paper '框选截图'
+    $overlay=Wait-Owned $App 'PAWorkTools.Notes.Capture' $true $true
+    Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $overlay -and ![PaColdPointer]::IsWindowVisible($Paper) } 'Native region selector did not take the explicit focus and suspend its source note'
+    [PaColdPointer]::Move($Point)
+    Confirm-Condition { [PaColdPointer]::WindowFromPoint([PaColdPointer]::Cursor()) -eq $overlay } 'Cursor did not arrive in the owned capture surface'
+    [PaColdPointer]::Button($true)
+    $thread=[PaColdPointer]::OwnerThread($pidUnderTest,$overlay)
+    Confirm-Condition { ([PaColdPointer]::Queue($thread)).Capture -eq $overlay } 'Region drag did not really obtain USER32 capture'
+    return $overlay
+}
+function Test-NotesCapture([string]$Exe) {
+    $fx=New-Fixture 'candidate-notes-capture' $false
+    $folder=Join-Path $fx.folder 'workspace'
+    $assets=Join-Path $folder 'assets'
+    $notes=Join-Path $folder 'notes'
+    $null=New-Item -ItemType Directory -Path $assets,$notes,(Join-Path $folder '.recovery') -Force
+    $ws='9681a67e-5e0f-4036-b7e6-2f349cb87e17'
+    $key='80935a74-16a0-4e8d-9677-fe6611655cb9'
+    $index=@{};$index[$key]=@{title='Screen witness';open=$true;pinned=$true}
+    @{version=1;id=$ws;name='Isolated screenshot';groups=@{};notes=$index} |
+        ConvertTo-Json -Depth 6 -Compress | Set-Content -LiteralPath (Join-Path $folder 'workspace.json') -Encoding utf8NoBOM
+    $frames=@{};$frames[$ws]=@{};$frames[$ws][$key]=@{monitor='fixture-primary-fallback';x=28;y=124;width=330;height=340}
+    @{version=1;enabled=$true;login=$false;hotkey='Shift+F1';opacity=90;current=$ws;workspaces=@(@{id=$ws;path=$folder});note_frames=$frames} |
+        ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath (Join-Path $fx.profile 'notes-prefs.json') -Encoding utf8NoBOM
+    $doc=Join-Path $notes "$key.md"
+    [IO.File]::WriteAllText($doc,('Capture witness'+[char]10))
+    $testPng=Join-Path $fx.folder 'clipboard-source.png'
+    $uhd=Join-Path $fx.folder 'clipboard-uhd.png'
+    $generate=@'
+import pathlib,struct,sys,zlib
+def section(tag,b):
+    return struct.pack(">I",len(b))+tag+b+struct.pack(">I",zlib.crc32(tag+b))
+def make(w,h,rgba,path):
+    header=struct.pack(">IIBBBBB",w,h,8,6,0,0,0)
+    raw=(b"\x00"+bytes(rgba)*w)*h
+    pathlib.Path(path).write_bytes(b"\x89PNG\r\n\x1a\n"+section(b"IHDR",header)+section(b"IDAT",zlib.compress(raw))+section(b"IEND",b""))
+make(12,8,[19,213,123,105],sys.argv[1])
+make(3840,2160,[33,172,217,255],sys.argv[2])
+'@
+    & python -c $generate $testPng $uhd
+    if ($LASTEXITCODE) { throw 'Synthetic clipboard files failed' }
+    $bytes=[IO.File]::ReadAllBytes($testPng)
+    $sourceHash=(Get-FileHash -LiteralPath $testPng -Algorithm SHA256).Hash
+    $psi=[Diagnostics.ProcessStartInfo]::new($Exe)
+    $psi.UseShellExecute=$false
+    $psi.WorkingDirectory=$fx.folder
+    $psi.Environment['LOCALAPPDATA']=$fx.local
+    $psi.Environment['APPDATA']=$fx.roam
+    $psi.Environment['PA_CI_STARTUP_TRACE']='1'
+    [void]$psi.Environment.Remove('PA_POINTER_ACTIONS_TOKEN')
+    $app=[Diagnostics.Process]::Start($psi)
+    $pointer=[PaColdPointer]::Cursor()
+    $pattern=$null
+    try{
+        $id=[uint32]$app.Id
+        $null=Wait-Owned $app 'PA Work Tools' $false $true
+        $null=Wait-Owned $app 'RolanTrayWindow' $true $false
+        Notes-Hotkey
+        $paper=Wait-Owned $app 'PA Work Tools · 独立便签' $false $true
+        $frame=[PaColdPointer]::Frame($paper).ToString()
+        $pattern=[PaColdPointer+CapturePattern]::new([PaColdPointer]::Frame($paper))
+        $testId=[uint32][Diagnostics.Process]::GetCurrentProcess().Id
+        $left=[PaColdPointer]::ClientPoint($testId,$pattern.Hwnd,12,12)
+        $right=[PaColdPointer]::ClientPoint($testId,$pattern.Hwnd,148,84)
+        Confirm-Condition { [PaColdPointer]::OwnedPixel($testId,$pattern.Hwnd,30,20,72,119,201) } 'Owned synthetic screen pattern was not drawn'
+        $overlay=New-NotesSelection $app $paper $left
+        $from=[PaColdPointer]::Cursor()
+        [PaColdPointer]::Move($right)
+        Confirm-Condition {
+            $at=[PaColdPointer]::Cursor()
+            [Math]::Abs($right.X-$at.X) -le 1 -and [Math]::Abs($right.Y-$at.Y) -le 1
+        } 'Owned physical drag did not reach the second corner'
+        $to=[PaColdPointer]::Cursor()
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        [PaColdPointer]::Button($false)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($overlay) -and [PaColdPointer]::IsWindowVisible($paper) } 'A completed screen selection did not restore its original paper'
+        Confirm-Condition { [PaColdPointer]::PaperColour($id,$paper,72,119,201) } 'The screenshot did not actually paint its captured source colour on the same paper'
+        $smallPaint=$timer.Elapsed.TotalMilliseconds
+        Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 1 } 'Completed real screen selection did not persist one image'
+        $clip=@(Notes-CaptureReferences $doc)[0]
+        $w=$to.X-$from.X;$h=$to.Y-$from.Y
+        & python (Join-Path $PSScriptRoot 'screenshot-pixels.py') (Join-Path $assets $clip) $w $h 12 12 72 119 201 255 ($w-12) 12 206 90 38 255 12 ($h-12) 112 213 59 255 ($w-12) ($h-12) 155 78 181 255
+        if ($LASTEXITCODE -ne 0) { throw 'Stored rectangle pixels do not match the owned desktop source' }
+        if (![PaColdPointer]::Pinned($id,$paper) -or [PaColdPointer]::Frame($paper).ToString() -ne $frame) { throw 'Screenshot changed paper position, size, or topmost' }
+        Note ('SCREEN REGION: normal EXE, owned real mouse selection {0}x{1}; 4 stored source quadrants & opaque screen alpha verified; framed paper unchanged; one mouse-up to composed thumbnail {2:N1} ms' -f $w,$h,$smallPaint)
+
+        foreach($mode in @('escape','lost-capture','global-hide')){
+            $before=[IO.File]::ReadAllText($doc)
+            $count=@(Get-ChildItem -LiteralPath $assets -File).Count
+            $overlay=New-NotesSelection $app $paper $left
+            [PaColdPointer]::Move($right)
+            if($mode -eq 'escape'){
+                [PaColdPointer]::Key(0x1b,$true);[PaColdPointer]::Key(0x1b,$false)
+            }elseif($mode -eq 'lost-capture'){
+                if([PaColdPointer]::Request($id,$overlay,0x83d4,[IntPtr]::Zero).ToUInt64() -ne 1){throw 'True USER32 release fixture was rejected'}
+            }else{
+                Notes-Hotkey
+                Confirm-Condition { ![PaColdPointer]::IsWindowVisible($paper) -and ![PaColdPointer]::IsWindowVisible($overlay) } 'Global hide did not cancel the active screenshot'
+            }
+            Confirm-Condition { ![PaColdPointer]::IsWindowVisible($overlay) } "Screenshot cancellation did not dismiss: $mode"
+            [PaColdPointer]::Button($false)
+            if($mode -eq 'global-hide'){Notes-Hotkey}
+            Confirm-Condition { [PaColdPointer]::IsWindowVisible($paper) -and ((Notes-State $id $paper) -band 0x800) -eq 0 } "Cancelled interaction did not settle: $mode"
+            if([IO.File]::ReadAllText($doc) -cne $before -or @(Get-ChildItem -LiteralPath $assets -File).Count -ne $count){
+                throw "Cancelled screenshot wrote data: $mode"
+            }
+        }
+        Note 'SCREEN CANCEL: Escape and real USER32 capture loss while left held, plus registered Notes hide; zero written assets/references.'
+
+        [PaColdPointer]::ProvideClipboard($pattern.Hwnd,'png',$bytes,'')
+        Notes-PasteAtEnd $id $paper
+        Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 2 } 'Normal Ctrl+V did not accept a copied PNG'
+        $nativePng=@(Notes-CaptureReferences $doc)[-1]
+        if((Get-FileHash -LiteralPath (Join-Path $assets $nativePng) -Algorithm SHA256).Hash -cne $sourceHash){
+            throw 'Clipboard did not choose the actual original PNG ahead of the competing DIB'
+        }
+        $count=@(Get-ChildItem -LiteralPath $assets -File).Count
+        [PaColdPointer]::ProvideClipboard($pattern.Hwnd,'file',$null,$testPng)
+        Notes-PasteAtEnd $id $paper
+        Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 3 } 'Real CF_HDROP clipboard paste did not import the chosen PNG file'
+        if(@(Notes-CaptureReferences $doc)[-1] -ne $nativePng -or @(Get-ChildItem -LiteralPath $assets -File).Count -ne $count){
+            throw 'Same bytes from clipboard/file did not reuse the workspace attachment'
+        }
+        [PaColdPointer]::ProvideClipboard($pattern.Hwnd,'v5',$null,'')
+        Notes-PasteAtEnd $id $paper
+        Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 4 } 'Real Ctrl+V did not read Windows CF_DIBV5'
+        $v5=@(Notes-CaptureReferences $doc)[-1]
+        & python (Join-Path $PSScriptRoot 'screenshot-pixels.py') (Join-Path $assets $v5) 2 1 0 0 132 67 23 73 1 0 140 90 31 191
+        if ($LASTEXITCODE -ne 0) { throw 'CF_DIBV5 explicit partial alpha or RGB was lost' }
+
+        [PaColdPointer]::ProvideClipboard($pattern.Hwnd,'dib',$null,'')
+        Notes-PasteAtEnd $id $paper
+        Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 5 } 'Real Ctrl+V did not receive an ordinary CF_DIB'
+        $dib=@(Notes-CaptureReferences $doc)[-1]
+        & python (Join-Path $PSScriptRoot 'screenshot-pixels.py') (Join-Path $assets $dib) 2 1 0 0 156 86 16 255 1 0 23 72 182 255
+        if ($LASTEXITCODE -ne 0) { throw '24-bit DIB padding or opaque alpha was misinterpreted' }
+
+        [PaColdPointer]::ProvideClipboard($pattern.Hwnd,'text',$null,'plain clipboard text')
+        Notes-PasteAtEnd $id $paper
+        Confirm-Condition { [IO.File]::ReadAllText($doc).EndsWith('plain clipboard text') } 'Explicit native paste broke plain text'
+        Note 'SCREEN CLIPBOARD: actual Ctrl+V PNG-first original bytes, CF_HDROP dedup, DIBV5 alpha, DIB opaque, and ordinary Unicode text verified.'
+
+        $beforeFailure=[IO.File]::ReadAllText($doc)
+        Rename-Item -LiteralPath $assets -NewName 'assets-moved-by-fixture'
+        try{
+            [IO.File]::WriteAllText($assets,'synthetic obstruction')
+            [PaColdPointer]::ProvideClipboard($pattern.Hwnd,'png',$bytes,'')
+            Notes-PasteAtEnd $id $paper
+            Confirm-Condition { ((Notes-State $id $paper) -band 0x1800) -eq 0x1000 } 'Blocked local storage did not produce an import error'
+            if([IO.File]::ReadAllText($doc) -cne $beforeFailure){throw 'Storage failure left a dangling Markdown reference'}
+        }finally{
+            Remove-Item -LiteralPath $assets -Force
+            Rename-Item -LiteralPath (Join-Path $folder 'assets-moved-by-fixture') -NewName 'assets'
+        }
+        [PaColdPointer]::ProvideClipboard($pattern.Hwnd,'png',[IO.File]::ReadAllBytes($uhd),'')
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        Notes-PasteAtEnd $id $paper
+        Confirm-Condition { [PaColdPointer]::PaperColour($id,$paper,33,172,217) } '4K clipboard paste did not compose a real thumbnail'
+        $bigPaint=$timer.Elapsed.TotalMilliseconds
+        Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 6 } '4K clipboard image did not persist its reference'
+        Note ('SCREEN 4K: one warm clipboard/input workflow to sampled visible thumbnail {0:N1} ms, incl. pointer, key and observer; not physical screen-capture P95' -f $bigPaint)
+        $saved=[IO.File]::ReadAllText($doc)
+        $app.Kill();$null=$app.WaitForExit(4000);$app.Dispose()
+        $app=[Diagnostics.Process]::Start($psi)
+        $null=Wait-Owned $app 'PA Work Tools' $false $true
+        $null=Wait-Owned $app 'RolanTrayWindow' $true $false
+        Notes-Hotkey
+        $paper=Wait-Owned $app 'PA Work Tools · 独立便签' $false $true
+        if([IO.File]::ReadAllText($doc) -cne $saved -or ![PaColdPointer]::Pinned([uint32]$app.Id,$paper) -or
+            @(Get-ChildItem -LiteralPath $assets -File).Count -ne 5){
+            throw 'Restart did not preserve exact screenshot Markdown, deduped assets and pin'
+        }
+        Note 'SCREEN CAPTURE PASS: real region pixels, three cancellations, mixed clipboard/image/file/text, dedup, bounded storage failure and shipping EXE restart.'
+        return $true
+    }finally{
+        if([PaColdPointer]::Held()){[PaColdPointer]::Button($false)}
+        foreach($k in @(0x1b,0xa2,0x23,0x56)){if([PaColdPointer]::KeyHeld($k)){[PaColdPointer]::Key($k,$false)}}
+        if($pattern){
+            try{[PaColdPointer]::ProvideClipboard($pattern.Hwnd,'clear',$null,'')}catch{}
+            $pattern.Dispose()
+        }
+        [PaColdPointer]::Move($pointer)
+        if(!$app.HasExited){$app.Kill();$null=$app.WaitForExit(3000)}
+        $app.Dispose()
+    }
+}
+
 function Invoke-Case([string]$Exe,[string]$Variant,[string]$Area,[bool]$Background=$false) {
     $custom = $Variant -eq 'candidate'
     $case = "$Variant-$Area" + $(if ($Background) {'-inactive'})
@@ -1609,12 +1955,14 @@ try {
     try { $pumpPassed = Test-DesktopWakeReentrant $candidate } catch { Note "ROLAN PUMP FAIL: $($_.Exception.Message)" }
     $notesPassed = $false
     try { $notesPassed = Test-Notes $candidate } catch { Note "NOTES FAIL: $($_.Exception.Message)" }
+    $capturePassed = $false
+    try { $capturePassed = Test-NotesCapture $candidate } catch { Note "SCREEN CAPTURE FAIL: $($_.Exception.Message)" }
     $inactive = $true
     foreach ($area in @('top-caption','page-header','body')) {
         $passed = Invoke-Case $candidate 'candidate' $area $true
         if (!$passed) { $inactive = $false }
     }
-    if (!$system -or !$page -or !$controls -or !$inactive -or !$keyboard -or !$notesPassed -or !$rolanPassed -or !$pumpPassed) {
+    if (!$system -or !$page -or !$controls -or !$inactive -or !$keyboard -or !$notesPassed -or !$rolanPassed -or !$pumpPassed -or !$capturePassed) {
         throw 'Real-input Workbench/launcher qualification failed on verified interactive desktop; inspect workbench-input-* evidence.'
     }
     Note 'PASS: custom frame moved on both mouse routes and after tray reopen; tested initial inactive drag and inactive client activation separately.'

@@ -176,6 +176,15 @@ pub fn bounded_file(path: &Path, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Capture imports never follow a network, device, or reparse path.
+pub fn import_file(path: &Path) -> Result<Vec<u8>> {
+    let parent = path.parent().context("没有图片所在目录")?;
+    let name = path.file_name().and_then(|name| name.to_str()).context("图片文件名无效")?;
+    ensure!(!name.contains(':') && !name.ends_with(['.', ' ']), "图片文件名无效");
+    local_root(parent)?;
+    bounded_file(path, MAX_ASSET)
+}
+
 fn optional(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
     match bounded_file(path, limit) {
         Ok(data) => Ok(Some(data)),
@@ -397,18 +406,48 @@ pub fn asset_file(root: &Path, relative: &str) -> Result<PathBuf> {
     Ok(assets.join(name))
 }
 
-pub fn insert_asset(root: &Path, bytes: &[u8], extension: &str) -> Result<String> {
+pub fn insert_asset(root: &Path, bytes: &[u8], extension: &str, authorized: impl Fn() -> bool) -> Result<String> {
+    use sha2::{Digest, Sha256};
     ensure!(bytes.len() <= MAX_ASSET && matches!(extension, "png" | "jpg"), "图片超限或格式不支持");
     local_root(root)?;
     let assets = root.join("assets");
     ordinary_dir(&assets)?;
-    let name = format!("{}.{extension}", Uuid::new_v4());
+    let mut name = String::with_capacity(68);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in Sha256::digest(bytes).iter().copied() {
+        name.push(char::from(HEX[usize::from(byte >> 4)]));
+        name.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+    name.push('.');
+    name.push_str(extension);
     let path = assets.join(&name);
-    let mut file = tempfile::NamedTempFile::new_in(&assets)?;
-    use std::io::Write;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist_noclobber(path).map_err(|_| anyhow!("不能保存工作区图片"))?;
+    let reuse = || -> Result<bool> {
+        let mut file = match open_regular(&path) {
+            Ok(f) => f,
+            Err(e) if e.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == ErrorKind::NotFound) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        ensure!(file.metadata()?.len() == bytes.len() as u64, "已有附件校验失败");
+        let mut chunk = [0; 32 * 1024];
+        for original in bytes.chunks(chunk.len()) {
+            let copy = &mut chunk[..original.len()];
+            file.read_exact(copy)?;
+            ensure!(&*copy == original, "已有附件校验失败");
+        }
+        ensure!(file.read(&mut chunk[..1])? == 0, "已有附件校验失败");
+        Ok(true)
+    };
+    ensure!(authorized(), "附件导入已取消");
+    if !reuse()? {
+        let mut file = tempfile::NamedTempFile::new_in(&assets)?;
+        use std::io::Write;
+        file.write_all(bytes)?;
+        file.as_file().sync_all()?;
+        ensure!(authorized(), "附件导入已取消");
+        if file.persist_noclobber(&path).is_err() {
+            ensure!(reuse()?, "不能保存工作区图片");
+        }
+    }
     Ok(format!("../assets/{name}"))
 }
 

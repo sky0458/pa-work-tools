@@ -1,5 +1,5 @@
 //! Scrollable GPUI editor for a single portable Markdown document.
-use gpui::{canvas, div, img, point, prelude::*, px, rgb, Bounds, ClipboardEntry, ClipboardItem,
+use gpui::{canvas, div, img, point, prelude::*, px, rgb, Bounds, ClipboardItem,
     Context, ElementInputHandler, EntityInputHandler, ExternalPaths, FocusHandle, Hsla, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, UTF16Selection,
     Window, WindowBackgroundAppearance};
@@ -7,7 +7,7 @@ use std::{cell::{Cell, RefCell}, collections::BTreeSet, ops::Range, path::PathBu
     sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 use uuid::Uuid;
 
-use super::{assets::{self, Picture}, document::{self, Document, ImageRef, Parsed, Projection},
+use super::{assets::{self, Picture}, capture, clipboard, document::{self, Document, ImageRef, Parsed, Projection},
     layout::{Layout, Painted}, native, prefs::OPACITY_MIN, workspace::{self, ImageSize, Meta, Paper},
     Command, Handle, Io, Mutation};
 
@@ -16,6 +16,18 @@ const INLINE_PARSE_LIMIT:usize=24*1024;
 #[derive(Clone,Eq,PartialEq)]
 struct ProjectionKey {
     epoch:u64, raw:bool, active:Option<Range<usize>>, image:Option<Range<usize>>,
+}
+
+struct Insertion {
+    guard: assets::Guard,
+    revision: u64,
+    range: Range<usize>,
+}
+
+enum ImportInput {
+    Clipboard(u32),
+    Files(Vec<PathBuf>),
+    Picker,
 }
 
 pub struct NoteView {
@@ -53,6 +65,8 @@ pub struct NoteView {
     drag: bool,
     hover: Option<ImageRef>,
     preview: Option<Picture>,
+    importing: Option<assets::Guard>,
+    capture: Option<capture::Token>,
     requested: BTreeSet<String>,
     generation: Arc<AtomicU64>,
     changed_since: Option<Instant>,
@@ -79,7 +93,7 @@ impl NoteView {
             typed_image:None,fixture:native::fixture_opt_in() && ws.as_u128()==0x9681a67e_5e0f_4036_b7e6_2f349cb87e17,
             find_new_image:false,shape_epoch:1,painted:Rc::new(RefCell::new(None)),
             scroll:Rc::new(Cell::new(px(0.))),follow:Rc::new(Cell::new(false)),focus:cx.focus_handle(),
-            drag:false,hover:None,preview:None,requested:BTreeSet::new(),generation:Arc::new(AtomicU64::new(1)),
+            drag:false,hover:None,preview:None,importing:None,capture:None,requested:BTreeSet::new(),generation:Arc::new(AtomicU64::new(1)),
             changed_since:None,edited:Instant::now(),delayed:false,saving:false,recoverable:false,
             problem:None,recovery}
     }
@@ -122,6 +136,7 @@ impl NoteView {
         cx.notify();
     }
     pub fn hide(&mut self,cx:&mut Context<Self>){
+        self.cancel_import(false);
         if self.visible{
             self.visible=false;
             self.drag=false;
@@ -141,6 +156,7 @@ impl NoteView {
     pub fn hold_edits(&mut self,held:bool,cx:&mut Context<Self>){
         if self.edits_held==held{return;}
         self.edits_held=held;
+        if held{self.cancel_import(true);}
         if held && self.doc.composing(){self.doc.cancel_composition();self.reproject(cx);}
         cx.notify();
     }
@@ -437,38 +453,143 @@ impl NoteView {
             });
         }).detach();
     }
-    fn import(&mut self,files:Vec<PathBuf>,bitmap:Option<Vec<u8>>,choose:bool,cx:&mut Context<Self>){
-        if !self.can_edit() || self.doc.composing(){return;}
-        let doc_rev=self.doc.revision;
-        let position=self.doc.selection.clone();
+    pub fn cancel_import(&mut self, restore: bool) {
+        if let Some(job) = self.importing.take() { job.stop(); }
+        if let Some(token) = self.capture.take() {
+            capture::cancel(token);
+            if restore && self.visible && self.commands.shown() { native::show(self.raw_hwnd, false); }
+        }
+    }
+
+    fn begin_import(&mut self, cx: &mut Context<Self>) -> Option<Insertion> {
+        if !self.visible || !self.can_edit() || self.doc.composing() { return None; }
+        if self.importing.is_some() {
+            self.problem=Some("已有图片或粘贴正在处理。".into());cx.notify();return None;
+        }
+        let guard = assets::Guard::new(self.commands.attachment_fence());
+        self.importing = Some(guard.clone());
+        Some(Insertion { guard, revision: self.doc.revision, range: self.doc.selection.clone() })
+    }
+
+    fn finish_import(&mut self, job: Insertion, result: clipboard::Paste, alt: &'static str, cx: &mut Context<Self>) {
+        if !self.importing.as_ref().is_some_and(|current| current.same(&job.guard)) { return; }
+        self.importing = None;
+        if !job.guard.current() || !self.visible || !self.commands.shown() { return; }
+        if matches!(&result, clipboard::Paste::Empty) { return; }
+        if !self.can_edit() || self.doc.revision != job.revision || self.doc.selection != job.range || self.doc.composing() {
+            self.problem=Some("期间正文或插入点已变化，请重试；这次没有覆盖内容。".into());cx.notify();return;
+        }
+        match result {
+            clipboard::Paste::Text(text) => {
+                if self.doc.replace(job.range, &text) {
+                    self.reproject(cx);self.dirty(cx);self.follow.set(true);
+                } else if self.doc.text().len() + text.len() > workspace::MAX_TEXT {
+                    self.problem=Some("便签已达正文容量。".into());
+                }
+            }
+            clipboard::Paste::Pictures(images,failed) => {
+                if !images.is_empty() {
+                    let refs=images.iter().map(|image|format!("![{alt}]({})",image.target)).collect::<Vec<_>>().join("\n");
+                    self.doc.literal=None;
+                    self.typed_image=None;
+                    if self.doc.replace(job.range,&refs){
+                        for image in images { self.io.put(self.ws,image.target,Some(image.thumb)); }
+                        self.reproject(cx);self.dirty(cx);self.follow.set(true);
+                        // The image already exists. Publish the Markdown with
+                        // the existing atomic save/conflict/recovery path.
+                        self.start_save(cx);
+                    }else{self.problem=Some("没有插入图片；请检查便签正文容量。".into());}
+                }
+                if failed>0{self.problem=Some("部分图片未导入；请检查文件类型、大小和工作区写入权限。".into());}
+            }
+            clipboard::Paste::Unavailable => {
+                self.problem=Some("剪贴板正被占用或内容已变，请重试。".into());
+            }
+            clipboard::Paste::Rejected => {
+                self.problem=Some("图片未保存：不支持此格式、超过限额，或附件目录不可写。".into());
+            }
+            clipboard::Paste::Empty => {}
+        }
+        cx.notify();
+    }
+
+    fn import(&mut self,input:ImportInput,cx:&mut Context<Self>){
+        let Some(job)=self.begin_import(cx) else{return;};
+        let root=self.root.clone();
+        let gate=self.io.images.clone();
+        let guard=job.guard.clone();
+        cx.spawn(async move|editor,cx|{
+            let input = if matches!(&input,ImportInput::Picker){
+                rfd::AsyncFileDialog::new().add_filter("PNG / JPEG",&["png","jpg","jpeg"]).pick_files().await
+                    .map(|paths| ImportInput::Files(paths.into_iter().map(|h|h.path().to_owned()).collect()))
+            } else { Some(input) };
+            let result=if let Some(input)=input {
+                cx.background_executor().spawn(async move{
+                    let _permit=gate.acquire().await;
+                    if !guard.current(){return clipboard::Paste::Empty;}
+                    match input {
+                        ImportInput::Clipboard(stamp) => clipboard::paste(&root,stamp,&guard),
+                        ImportInput::Files(files) => {
+                            let (images,failed)=assets::imports(&root,files,&guard);
+                            clipboard::Paste::Pictures(images,failed)
+                        }
+                        ImportInput::Picker => unreachable!(),
+                    }
+                }).await
+            }else{clipboard::Paste::Empty};
+            let _=editor.update(cx,|note,cx|note.finish_import(job,result,"图片",cx));
+        }).detach();
+    }
+
+    fn screenshot(&mut self,cx:&mut Context<Self>){
+        let Some(job)=self.begin_import(cx) else{return;};
+        let session = match capture::open(self.raw_hwnd) {
+            Ok(session) => session,
+            Err(error) => {
+                self.cancel_import(false);
+                self.problem=Some(error.to_string());cx.notify();return;
+            }
+        };
+        self.capture=Some(session.token);
+        // Suspend only this HWND, without changing Meta, its Z-order flags
+        // or the current workspace's logical visibility.
+        native::hide(self.raw_hwnd);
         let root=self.root.clone();
         let gate=self.io.images.clone();
         cx.spawn(async move|editor,cx|{
-            let files=if choose{
-                let Some(paths)=rfd::AsyncFileDialog::new().add_filter("PNG / JPEG",&["png","jpg","jpeg"]).pick_files().await else{return;};
-                paths.into_iter().map(|h|h.path().to_owned()).collect()
-            }else{files};
-            let (targets,failures)=cx.background_executor().spawn(async move{
-                let _permit=gate.acquire().await;
-                if let Some(bytes)=bitmap{
-                    if let Ok(target)=assets::import_bytes(&root,&bytes){return (vec![target],0);}
-                    return (vec![],1);
-                }
-                assets::imports(&root,files)
-            }).await;
+            let outcome=session.result.recv().await.ok();
+            let screenshot=if let Some(capture::Outcome{decision:capture::Decision::Selected(selection),..})=outcome.as_ref(){
+                let selection=*selection;
+                let guard=job.guard.clone();
+                Some(cx.background_executor().spawn(async move{capture::grab(selection,&guard)}).await)
+            }else{None};
             let _=editor.update(cx,|note,cx|{
-                if !note.can_edit() || note.doc.revision!=doc_rev || note.doc.composing(){
-                    note.problem=Some("导入时正文已变，图片已保留在附件目录，不覆盖输入。".into());cx.notify();return;
+                if note.capture==Some(session.token){
+                    note.capture=None;
+                    if note.visible && note.commands.shown(){
+                        native::show(note.raw_hwnd, outcome.as_ref().is_some_and(capture::Outcome::can_return_focus));
+                        cx.notify();
+                    }
                 }
-                if !targets.is_empty(){
-                    let refs=targets.into_iter().map(|dest|format!("![图片]({dest})")).collect::<Vec<_>>().join("\n");
-                    if note.doc.replace(position,&refs){
-                        note.reproject(cx);note.dirty(cx);note.follow.set(true);
-                    }else{note.problem=Some("便签已达正文容量，原图仍保留。".into());}
-                }
-                if failures>0{note.problem=Some("部分图片无法导入，仅支持本地 PNG/JPEG 及限额内图像。".into());}
-                cx.notify();
             });
+            let result=match screenshot {
+                Some(Ok(pixels))=>{
+                    let guard=job.guard.clone();
+                    cx.background_executor().spawn(async move{
+                        let _permit=gate.acquire().await;
+                        if !guard.current(){return clipboard::Paste::Empty;}
+                        match assets::import_rgba(&root,pixels,&guard){
+                            Ok(image)=>clipboard::Paste::Pictures(vec![image],0),
+                            Err(_)=>clipboard::Paste::Rejected,
+                        }
+                    }).await
+                }
+                Some(Err(_))=>clipboard::Paste::Rejected,
+                None if outcome.is_some_and(|o|matches!(o.decision,capture::Decision::Invalid))=>clipboard::Paste::Rejected,
+                None=>clipboard::Paste::Empty,
+            };
+            let _=editor.update(cx,|note,cx|note.finish_import(job,result,"截图",cx));
+            drop(session);
         }).detach();
     }
 
@@ -511,16 +632,7 @@ impl NoteView {
                 }
             }
             (true,"v") if self.can_edit()=>{
-                if let Some(clip)=cx.read_from_clipboard(){
-                    if clip.entries().iter().any(|entry|matches!(entry,ClipboardEntry::Image(_)|ClipboardEntry::ExternalPaths(_))){
-                        let mut bitmap=None;let mut paths=vec![];
-                        for entry in clip.into_entries(){
-                            match entry{ClipboardEntry::Image(image)=>{bitmap=Some(image.bytes);break;},
-                                ClipboardEntry::ExternalPaths(files)=>paths.extend(files.0.iter().cloned()),_=>{}}
-                        }
-                        self.import(paths,bitmap,false,cx);
-                    }else if let Some(text)=clip.text(){changed=self.doc.replace(self.doc.selection.clone(),&text);}
-                }
+                self.import(ImportInput::Clipboard(clipboard::sequence()),cx);
             }
             (true,"z"|"y") if self.can_edit()=>{changed=self.doc.undo(key=="y" || mods.shift);}
             (false,"backspace"|"delete") if self.can_edit()=>{changed=self.doc.delete(&self.projection,key=="backspace");}
@@ -611,6 +723,7 @@ pub fn icon_button<T:'static>(id:&'static str,name:&'static str,icon:native::Con
                 Settings=>&[&[(3.,5.),(15.,5.)],&[(3.,9.),(15.,9.)],&[(3.,13.),(15.,13.)],
                     &[(7.,3.),(7.,7.)],&[(12.,7.),(12.,11.)],&[(6.,11.),(6.,15.)]],
                 Hide=>&[&[(3.,10.),(15.,10.)],&[(6.,5.),(9.,8.),(12.,5.)]],
+                Capture=>&[&[(2.,7.),(2.,3.),(6.,3.)],&[(12.,3.),(16.,3.),(16.,7.)],&[(16.,11.),(16.,15.),(12.,15.)],&[(6.,15.),(2.,15.),(2.,11.)],&[(6.,9.),(12.,9.)],&[(9.,6.),(9.,12.)]],
                 Image=>&[&[(2.,3.),(16.,3.),(16.,15.),(2.,15.),(2.,3.)],&[(3.,13.),(7.,8.),(10.,11.),(13.,7.),(15.,10.)]],
                 Source=>&[&[(5.,5.),(2.,9.),(5.,13.)],&[(13.,5.),(16.,9.),(13.,13.)],&[(11.,4.),(7.,14.)]],
                 Pin=>&[&[(6.,3.),(12.,3.),(11.,7.),(14.,10.),(4.,10.),(7.,7.),(6.,3.)],&[(9.,10.),(9.,16.)]],
@@ -638,7 +751,9 @@ impl Render for NoteView{
             let observed=(self.opacity as u32)
                 | (u32::from(self.doc.text().contains("**BoldProbe**"))<<8)
                 | (u32::from(self.projection.text.contains("**BoldProbe**"))<<9)
-                | (u32::from(self.projection.text.contains("BoldProbe"))<<10);
+                | (u32::from(self.projection.text.contains("BoldProbe"))<<10)
+                | (u32::from(self.importing.is_some())<<11)
+                | (u32::from(self.problem.is_some())<<12);
             native::publish_fixture(self.raw_hwnd,observed);
         }
         use native::Control::*;
@@ -650,12 +765,13 @@ impl Render for NoteView{
         let source=icon_button("note-source","查看原文",Source,Some(self.doc.raw),cx,|s,w,c|{
             if !s.doc.composing(){s.doc.raw=!s.doc.raw;s.doc.literal=None;s.typed_image=None;s.focus(w,c);s.sync(false,w,c);}
         });
-        let image=icon_button("note-insert-image","插入图片",Image,None,cx,|s,_,c|s.import(vec![],None,true,c));
+        let shot=icon_button("note-capture","框选截图",Capture,None,cx,|s,_,c|s.screenshot(c));
+        let image=icon_button("note-insert-image","插入图片",Image,None,cx,|s,_,c|s.import(ImportInput::Picker,c));
         let new=icon_button("note-new","新建同组便签",LocalNew,None,cx,|s,_,_|{
             s.commands.send(Command::New(Some(s.ws),s.meta.group));
         });
         let header=div().relative().flex().items_center().h(px(36.)).px_2().gap_1().flex_none().text_sm().bg(strip).text_color(ink)
-            .child(caption()).child(new).child(title).child(image).child(source).child(pin).child(close);
+            .child(caption()).child(new).child(title).child(shot).child(image).child(source).child(pin).child(close);
         let focus=self.focus.clone();
         let model=cx.entity();
         let painter=model.clone();
@@ -674,7 +790,7 @@ impl Render for NoteView{
                 s.scroll.set((s.scroll.get()-delta.y).max(px(0.)));
                 s.follow.set(false);c.stop_propagation();c.notify();
             }))
-            .on_drop(cx.listener(|s,files:&ExternalPaths,_,c|s.import(files.0.iter().cloned().collect(),None,false,c)))
+            .on_drop(cx.listener(|s,files:&ExternalPaths,_,c|s.import(ImportInput::Files(files.0.iter().cloned().collect()),c)))
             .child(canvas(
                 move |bounds,win,app|{
                     let note=model.read(app);

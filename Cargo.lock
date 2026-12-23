@@ -3364,6 +3364,7 @@ dependencies = [
  "rolan-ui",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tracing",
  "unicode-segmentation",
