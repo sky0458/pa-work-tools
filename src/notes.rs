@@ -35,7 +35,7 @@ pub enum Mutation {
 
 pub enum Command {
     Show, Toggle, Collapse, HideAll, Topology, BarResize,
-    New(Option<Uuid>),
+    New(Option<Uuid>,Option<Uuid>),
     Open(Uuid,Uuid),
     Mutate(Uuid,Uuid,Mutation),
     Group(Uuid,Option<Uuid>,Option<String>),
@@ -388,7 +388,16 @@ impl Controller{
             let _=bar.update(cx,|view,w,c|{view.hide_dropdown(w,c);native::hide(view.hwnd);});
         }
         self.reconcile(None,cx).await;
+        // A pinned reference can overlap the toolbar. Raise the toolbar only
+        // on an explicit reveal, without refocusing or raising every note.
+        if mode==Visibility::Expanded && focus_bar && self.eager(){
+            if let Some(bar)=self.bar {let _=bar.update(cx,|view,_,_|native::top(view.hwnd,true));}
+        }
         Ok(())
+    }
+
+    fn hold_all_edits(&self,held:bool,cx:&mut AsyncApp){
+        for window in self.windows.values(){let _=window.update(cx,|note,_,c|note.hold_edits(held,c));}
     }
 
     async fn flush_writes(&mut self,only:Option<Uuid>,allow_recovery:bool,cx:&mut AsyncApp)->bool{
@@ -456,10 +465,11 @@ impl Controller{
         match command{
             Command::Flush(reply)=>{
                 self.frozen=true;
+                self.hold_all_edits(true,cx);
                 let success=self.flush_writes(None,true,cx).await;
                 let _=reply.try_send(success);
             }
-            Command::Resume=>self.frozen=false,
+            Command::Resume=>{self.frozen=false;self.hold_all_edits(false,cx);}
             Command::Show=>{
                 if !self.prefs.enabled{
                     let mut next=self.prefs.clone();next.enabled=true;
@@ -491,8 +501,11 @@ impl Controller{
                     Err(_)=>self.error=Some("无法保存（热键冲突、格式不受支持或配置不可写）；旧设置保留。".into()),
                 }
             }
-            Command::New(group)=>if self.prefs.enabled{self.make_note(group,cx).await?;}
-                else{self.error=Some("请先在「设置」启用便签。".into());},
+            Command::New(origin,group)=>{
+                if origin.is_some() && self.ws.as_ref().map(|target|target.catalog.id)!=origin{return Ok(());}
+                if self.prefs.enabled{self.make_note(group,cx).await?;}
+                else{self.error=Some("请先在「设置」启用便签。".into());}
+            }
             Command::Open(ws,id)=>{
                 if self.ws.as_ref().is_some_and(|work|work.catalog.id==ws && work.read_only){
                     if self.readonly_open.len()<MAX_VISIBLE{self.readonly_open.insert(id);self.reconcile(Some(id),cx).await;}
@@ -524,7 +537,9 @@ impl Controller{
                 self.picker_pending=false;
                 let Some(path)=path else{return Ok(());};
                 if matches!(picker,Picker::Backup){
+                    self.hold_all_edits(true,cx);
                     if !self.flush_writes(None,false,cx).await{
+                        self.hold_all_edits(false,cx);
                         self.error=Some("当前有未保存的稿件，请先保存再备份。".into());return Ok(());
                     }
                     if let Some(work)=self.ws.take(){
@@ -532,6 +547,7 @@ impl Controller{
                         self.ws=Some(work);
                         self.error=Some(if done{"已备份到所选目录中的 PA-Notes 文件夹。"}else{"工作区备份未完成，原件未改动。"}.into());
                     }
+                    self.hold_all_edits(false,cx);
                 }else if !self.prefs.enabled{
                     self.error=Some("请先在「设置」启用便签。".into());
                 }else{
@@ -602,10 +618,13 @@ impl Controller{
         let Ok(work)=work else{
             self.error=Some("无法打开所选工作区；原目录和便签未改动。".into());return Ok(());
         };
+        self.hold_all_edits(true,cx);
         if !self.flush_writes(None,false,cx).await{
+            self.hold_all_edits(false,cx);
             self.error=Some("有未保存的便签，暂未切换工作区。可返回便签重试保存或另存。".into());return Ok(());
         }
         if let Err(_)=self.adopt(work,cx).await{
+            self.hold_all_edits(false,cx);
             self.error=Some("不能登记该工作区，可能是已登记工作区的副本。当前工作区仍保留。".into());
             return Ok(());
         }

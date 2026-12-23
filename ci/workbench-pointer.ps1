@@ -96,7 +96,6 @@ public static class PaColdPointer {
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(Point p);
     [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] private static extern IntPtr WindowFlags(IntPtr hwnd, int index);
-    [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
 
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
@@ -783,6 +782,13 @@ function Test-Notes([string]$Exe) {
     $marks = @{}
     $marks[$fixed] = @{ title='Synthetic fixed'; open=$true; pinned=$true }
     $marks[$normal] = @{ title='Synthetic ordinary'; open=$true; pinned=$false }
+    $third='ccad1394-1b37-461c-94cc-9d04bbe92014'
+    $marks[$third]=@{title='Synthetic second ordinary';open=$true;pinned=$false}
+    for ($record=0;$record -lt 497;$record++){
+        $closed=[Guid]::NewGuid().ToString()
+        $marks[$closed]=@{title="Synthetic closed $record";open=$false;pinned=$false}
+        [IO.File]::WriteAllText((Join-Path $drafts "$closed.md"),"Closed synthetic note $record")
+    }
     $index = Join-Path $dir 'workspace.json'
     @{version=1;id=$ws;name='Isolated Notes';groups=@{};notes=$marks} | ConvertTo-Json -Depth 8 -Compress |
         Set-Content -LiteralPath $index -Encoding utf8NoBOM
@@ -793,8 +799,21 @@ function Test-Notes([string]$Exe) {
     $before = "first`n![synthetic](../assets/source.png)`nlast"
     [IO.File]::WriteAllText($md,$before)
     [IO.File]::WriteAllText((Join-Path $drafts "$normal.md"),'ordinary')
+    [IO.File]::WriteAllText((Join-Path $drafts "$third.md"),'second ordinary')
     $pic = Join-Path $files 'source.png'
-    [IO.File]::WriteAllBytes($pic,[Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGMIbjxKEmIY1TCqYfhqAAD9r5kQSWt3vwAAAABJRU5ErkJggg=='))
+    # Synthetic 4K pixels; no capture and no user data.
+    $makeSyntheticPng=@'
+import pathlib, struct, sys, zlib
+def chunk(kind, payload):
+    return struct.pack(">I", len(payload))+kind+payload+struct.pack(">I", zlib.crc32(kind+payload))
+w,h=3840,2160
+pixels=(bytes([0])+bytes([83,129,197])*w)*h
+png=bytes([137,80,78,71,13,10,26,10])+chunk(b"IHDR",struct.pack(">IIBBBBB",w,h,8,2,0,0,0))
+png+=chunk(b"IDAT",zlib.compress(pixels))+chunk(b"IEND",b"")
+pathlib.Path(sys.argv[1]).write_bytes(png)
+'@
+    & python -c $makeSyntheticPng $pic
+    if ($LASTEXITCODE -ne 0) { throw 'Could not generate the synthetic 4K image' }
     $hash = (Get-FileHash -LiteralPath $pic -Algorithm SHA256).Hash
     $psi = [Diagnostics.ProcessStartInfo]::new($Exe)
     $psi.UseShellExecute=$false
@@ -826,13 +845,13 @@ function Test-Notes([string]$Exe) {
         [PaColdPointer]::Key(0xa0,$true)
         [PaColdPointer]::Key(0x70,$true)
         $bar=Wait-Owned $app $barTitle $false $true
-        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 2 } 'Shift+F1 did not open the two saved notes'
+        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 3 } 'Shift+F1 did not open the three saved notes'
         $coldBothVisible=$coldClock.Elapsed.TotalMilliseconds
 
         for ($i=0;$i -lt 3;$i++){
             [PaColdPointer]::Key(0x70,$true)
             Start-Sleep -Milliseconds 35
-            if (@([PaColdPointer]::Notes($id)).Count -ne 2 -or ![PaColdPointer]::IsWindowVisible($bar)){
+            if (@([PaColdPointer]::Notes($id)).Count -ne 3 -or ![PaColdPointer]::IsWindowVisible($bar)){
                 throw 'Repeated held Shift+F1 toggled Notes'
             }
         }
@@ -865,7 +884,7 @@ function Test-Notes([string]$Exe) {
         [PaColdPointer]::Key(0x70,$true)
         [PaColdPointer]::Key(0x70,$false)
         [PaColdPointer]::Key(0xa0,$false)
-        Confirm-Condition { [PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 1 } 'Closed fixed reference revived or ordinary reference did not reopen'
+        Confirm-Condition { [PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 2 } 'Closed fixed reference revived or ordinary reference did not reopen'
         $saved = Get-Content -LiteralPath $index -Raw | ConvertFrom-Json -AsHashtable
         if ($saved.notes[$fixed].open -or !$saved.notes[$fixed].pinned -or [IO.File]::ReadAllText($md) -cne $before){
             throw 'Closing did not persist state independently of the fixed note text and pin preference'
@@ -880,13 +899,13 @@ function Test-Notes([string]$Exe) {
                 $sample=[Diagnostics.Stopwatch]::StartNew()
                 [PaColdPointer]::Key(0x70,$true)
                 [PaColdPointer]::Key(0x70,$false)
-                Confirm-Condition { [PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 1 } 'Notes warm restore lost the ordinary window or revived the closed reference'
+                Confirm-Condition { [PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 2 } 'Notes warm restore lost the ordinary window or revived the closed reference'
                 $warm.Add($sample.Elapsed.TotalMilliseconds)
             }finally{[PaColdPointer]::Key(0xa0,$false)}
         }
         $ordered=@($warm | Sort-Object)
         $app.Refresh()
-        Note ("NOTES OBSERVED: synth keyboard to checked native visibility, no physical presentation claim; cold-both-ms={0:N1}, warm-30-p50-ms={1:N1}, warm-30-p95-ms={2:N1}, private-commit-before-MiB={3:N2}, private-commit-after-warm-MiB={4:N2}" -f
+        Note ("NOTES OBSERVED (500-index / 3-open / synthetic 4K): synth keyboard to checked native visibility, no physical presentation claim; cold-group-ms={0:N1}, warm-30-p50-ms={1:N1}, warm-30-p95-ms={2:N1}, private-commit-before-MiB={3:N2}, private-commit-after-warm-MiB={4:N2}" -f
             $coldBothVisible,$ordered[14],$ordered[28],($privateCommitBefore/1MB),($app.PrivateMemorySize64/1MB))
         Note 'NOTES PASS: native caption mouse movement; exact packaged normal entry; no notes on startup, OS-generated Shift+F1 toggled, held key did not repeat, fixed native window remained, a real editor click+Delete+Ctrl+Z restored the original reference and asset, and close did not revive or delete the note.'
         return $true

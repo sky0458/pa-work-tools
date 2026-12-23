@@ -21,6 +21,7 @@ pub struct NoteView {
     pub meta: Meta,
     pub raw_hwnd: u64,
     pub read_only: bool,
+    edits_held: bool,
     pub visible: bool,
     pub opacity: u8,
     high_contrast: bool,
@@ -54,7 +55,7 @@ impl NoteView {
         let doc=Document::new(text.clone());
         let projection=Rc::new(doc.project());
         let recovery=recovery.filter(|draft|draft!=&text);
-        Self{ws,id,root,app_root,commands,io,meta,raw_hwnd,read_only,visible:false,opacity,
+        Self{ws,id,root,app_root,commands,io,meta,raw_hwnd,read_only,edits_held:false,visible:false,opacity,
             high_contrast:native::high_contrast(),paper_alpha:native::transparency(),
             doc,persisted:text,projection,shape_epoch:1,painted:Rc::new(RefCell::new(None)),
             scroll:Rc::new(Cell::new(px(0.))),follow:Rc::new(Cell::new(false)),focus:cx.focus_handle(),
@@ -88,13 +89,20 @@ impl NoteView {
             self.preview=None;
             self.generation.fetch_add(1,Ordering::Relaxed);
             self.requested.clear();
-            self.doc.cancel_composition();
-            self.reproject();
-            self.painted.borrow_mut().take();
+            if self.doc.composing(){self.doc.cancel_composition();self.reproject();}
+            // Keep the small logical layout of still-open notes for a warm recall.
+            // No new frames are requested while hidden; actual Close destroys this view.
             native::hide(self.raw_hwnd);
         }
         self.flush(cx);
     }
+    pub fn hold_edits(&mut self,held:bool,cx:&mut Context<Self>){
+        if self.edits_held==held{return;}
+        self.edits_held=held;
+        if held && self.doc.composing(){self.doc.cancel_composition();self.reproject();}
+        cx.notify();
+    }
+    fn can_edit(&self)->bool{!self.read_only && !self.edits_held}
     pub fn terminal_ready(&self)->bool {
         !self.saving && (self.changed_since.is_none() || self.recoverable)
     }
@@ -305,7 +313,7 @@ impl NoteView {
         }).detach();
     }
     fn import(&mut self,files:Vec<PathBuf>,bitmap:Option<Vec<u8>>,choose:bool,cx:&mut Context<Self>){
-        if self.read_only || self.doc.composing(){return;}
+        if !self.can_edit() || self.doc.composing(){return;}
         let doc_rev=self.doc.revision;
         let position=self.doc.selection.clone();
         let root=self.root.clone();
@@ -324,7 +332,7 @@ impl NoteView {
                 assets::imports(&root,files)
             }).await;
             let _=editor.update(cx,|note,cx|{
-                if note.doc.revision!=doc_rev || note.doc.composing(){
+                if !note.can_edit() || note.doc.revision!=doc_rev || note.doc.composing(){
                     note.problem=Some("导入时正文已变，图片已保留在附件目录，不覆盖输入。".into());cx.notify();return;
                 }
                 if !targets.is_empty(){
@@ -367,17 +375,17 @@ impl NoteView {
         let old_literal=self.doc.literal.clone();
         let mut changed=false;
         match (mods.control,key){
-            (true,"n")=>self.commands.send(Command::New(self.meta.group)),
+            (true,"n") if !self.edits_held=>self.commands.send(Command::New(Some(self.ws),self.meta.group)),
             (true,"a")=>self.doc.select(0..self.doc.text().len(),false),
             (true,"c"|"x")=>{
                 if let Some(pic)=self.selected_image().filter(|_|key=="c"){
                     self.copy_bitmap(pic,cx);
                 }else if !self.doc.selection.is_empty(){
                     cx.write_to_clipboard(ClipboardItem::new_string(self.doc.text()[self.doc.selection.clone()].to_owned()));
-                    if key=="x" && !self.read_only {changed=self.doc.replace(self.doc.selection.clone(),"");}
+                    if key=="x" && self.can_edit() {changed=self.doc.replace(self.doc.selection.clone(),"");}
                 }
             }
-            (true,"v") if !self.read_only=>{
+            (true,"v") if self.can_edit()=>{
                 if let Some(clip)=cx.read_from_clipboard(){
                     if clip.entries().iter().any(|entry|matches!(entry,ClipboardEntry::Image(_)|ClipboardEntry::ExternalPaths(_))){
                         let mut bitmap=None;let mut paths=vec![];
@@ -389,9 +397,9 @@ impl NoteView {
                     }else if let Some(text)=clip.text(){changed=self.doc.replace(self.doc.selection.clone(),&text);}
                 }
             }
-            (true,"z"|"y") if !self.read_only=>{changed=self.doc.undo(key=="y" || mods.shift);}
-            (false,"backspace"|"delete") if !self.read_only=>{changed=self.doc.delete(&self.projection,key=="backspace");}
-            (false,"enter") if !self.read_only=>{changed=self.doc.replace(self.doc.selection.clone(),"\n");}
+            (true,"z"|"y") if self.can_edit()=>{changed=self.doc.undo(key=="y" || mods.shift);}
+            (false,"backspace"|"delete") if self.can_edit()=>{changed=self.doc.delete(&self.projection,key=="backspace");}
+            (false,"enter") if self.can_edit()=>{changed=self.doc.replace(self.doc.selection.clone(),"\n");}
             (false,"space") if self.selected_image().is_some()=>{
                 if let Some(pic)=self.selected_image(){self.preview_image(pic,cx);}
             }
@@ -451,7 +459,7 @@ impl Render for NoteView{
             .absolute().size_full();
         let mut title=div().relative().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden()
             .child(caption).child(self.meta.name().to_owned());
-        if self.read_only{title=title.child(" · 只读");}
+        if self.read_only{title=title.child(" · 只读");}else if self.edits_held{title=title.child(" · 正在保存");}
         let close=button("note-close","关闭 ×",cx,|s,_,_|s.mutate(Mutation::Close));
         let pin=button("note-pin",if self.meta.pinned{"取消固定"}else{"固定"},cx,|s,_,_|s.mutate(Mutation::Pin(!s.meta.pinned)));
         let source=button("note-source",if self.doc.raw{"预览"}else{"原文"},cx,|s,w,c|{
@@ -590,14 +598,14 @@ impl EntityInputHandler for NoteView{
         let changed=self.doc.finish_composition(None); self.sync(changed,win,cx);
     }
     fn replace_text_in_range(&mut self,range:Option<Range<usize>>,text:&str,win:&mut Window,cx:&mut Context<Self>){
-        if self.read_only{return;}
+        if !self.can_edit(){return;}
         let source=range.map(|r|self.projection.source_range(document::bytes_at_utf16(&self.projection.text,r.start)..
             document::bytes_at_utf16(&self.projection.text,r.end))).unwrap_or_else(||self.doc.selection.clone());
         let changed=self.doc.replace(source,text);self.sync(changed,win,cx);
     }
     fn replace_and_mark_text_in_range(&mut self,range:Option<Range<usize>>,text:&str,
         selected:Option<Range<usize>>,win:&mut Window,cx:&mut Context<Self>){
-        if self.read_only{return;}
+        if !self.can_edit(){return;}
         let source=range.map(|r|self.projection.source_range(document::bytes_at_utf16(&self.projection.text,r.start)..
             document::bytes_at_utf16(&self.projection.text,r.end))).unwrap_or_else(||self.doc.selection.clone());
         self.doc.mark(source,text,selected);self.sync(false,win,cx);

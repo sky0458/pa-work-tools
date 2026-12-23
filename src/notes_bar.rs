@@ -139,7 +139,7 @@ impl Bar {
     }
     fn key(&mut self,event:&KeyDownEvent,win:&mut Window,cx:&mut Context<Self>){
         match (event.keystroke.modifiers.control,event.keystroke.key.as_str()){
-            (true,"n")=>self.handle.send(Command::New(self.group())),
+            (true,"n")=>self.handle.send(Command::New(self.ws(),self.group())),
             (_,"tab")=>if event.keystroke.modifiers.shift{win.focus_prev(cx);}else{win.focus_next(cx);},
             (false,"escape") if self.form.is_some()=>{self.form=None;cx.notify();},
             (false,"escape") if self.pane!=Pane::Closed=>self.set_pane(Pane::Closed,win,cx),
@@ -314,7 +314,7 @@ impl Render for Bar {
             .child(div().relative().h_full().w(px(22.)).flex_none().child(caption).child(" ⠿"))
             .child(button("notes-file","文件 ▾",cx,|s,w,c|s.select_pane(Pane::File,w,c)))
             .child(button("notes-view","查看 ▾",cx,|s,w,c|s.select_pane(Pane::View,w,c)))
-            .child(button("notes-new","＋ 新增",cx,|s,_,_|s.handle.send(Command::New(s.group()))))
+            .child(button("notes-new","＋ 新增",cx,|s,_,_|s.handle.send(Command::New(s.ws(),s.group()))))
             .child(button("notes-settings","设置 ▾",cx,|s,w,c|s.select_pane(Pane::Settings,w,c)))
             .child(div().flex_1().min_w_0().overflow_hidden().child(workspace))
             .child(button("notes-hide","收起",cx,|s,_,_|s.handle.send(Command::Collapse)));
