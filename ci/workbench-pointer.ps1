@@ -2066,6 +2066,16 @@ function Test-NotesFileMenu([Diagnostics.Process]$App,[IntPtr]$Bar){
     Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $picker } 'Keyboard Enter did not open the native owned folder picker'
     [PaColdPointer]::NotesMenuKey($id,$picker,0x1b)
     Confirm-Condition { ![PaColdPointer]::IsWindowVisible($picker) } 'Folder picker did not cancel'
+    # The distinct first row must also reach its real entry point by mouse.
+    # Cancel both dialogs: no filesystem choice or production workspace.
+    if(((Notes-State $id $Bar) -shr 8) -ne 0){Reveal-NotesBarByHover $id $Bar}
+    Click-AccessibleControl $id $Bar '文件'
+    $menu=Wait-Owned $App 'PA Work Tools · 便签菜单' $false $true
+    Click-AccessibleControl $id $menu '新建工作区'
+    $picker=Wait-Owned $App '#32770' $true $true
+    Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $picker } 'New-workspace row mouse click did not open its native picker'
+    [PaColdPointer]::NotesMenuKey($id,$picker,0x1b)
+    Confirm-Condition { ![PaColdPointer]::IsWindowVisible($picker) } 'New-workspace picker did not cancel'
     # Re-open with a real toolbar click and exercise Esc on the menu itself.
     if(((Notes-State $id $Bar) -shr 8) -ne 0){Reveal-NotesBarByHover $id $Bar}
     Click-AccessibleControl $id $Bar '文件'
@@ -2073,7 +2083,7 @@ function Test-NotesFileMenu([Diagnostics.Process]$App,[IntPtr]$Bar){
     Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $menu } 'Reopened file menu did not own navigation'
     [PaColdPointer]::NotesMenuKey($id,$menu,0x1b)
     Confirm-Condition { ![PaColdPointer]::IsWindowVisible($menu) } 'File Escape did not dismiss the normal menu'
-    Note 'NOTES FILE MENU PASS: four complete vertical actual UIA bounds, hover highlight, Up/Down/Enter opened native folder picker, cancel, Escape, no background auto-fold inside menu.'
+    Note 'NOTES FILE MENU PASS: four complete vertical actual UIA bounds, hover highlight, Up/Down/Enter and distinct mouse-create opened actual native folder pickers, cancel, Escape, no background auto-fold inside menu.'
 }
 
 function Test-NotesEditingAndBar([string]$Exe){
@@ -2192,9 +2202,13 @@ function Test-NotesEditingAndBar([string]$Exe){
             ((Notes-State $id $bar) -shr 8) -eq 1 -and [PaColdPointer]::IsWindowVisible($bar) -and
             [PaColdPointer]::IsWindowVisible($paper) -and [PaColdPointer]::IsWindowVisible($ordinary)
         } 'Global shortcut did not revive the exact windows and preserved small toolbar'
+        $manualStamp=(Get-Item -LiteralPath $prefs).LastWriteTimeUtc
         Reveal-NotesBarByHover $id $bar
         Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 0 -and [PaColdPointer]::Frame($bar).ToString() -ceq $originalFrame.ToString() } 'Explicit expansion moved or failed to grow the original bar'
-        Confirm-Condition { !([PaColdPointer]::ReadNotesFixture($prefs) | ConvertFrom-Json).bar_manually_collapsed } 'First real hover did not consume the manual collapse preference'
+        # Windows cannot replace a target while our read handle is open.
+        # Wait for new-file metadata, then verify the actual saved bytes.
+        Confirm-Condition { (Get-Item -LiteralPath $prefs).LastWriteTimeUtc -ne $manualStamp -and
+            !([PaColdPointer]::ReadNotesFixture($prefs) | ConvertFrom-Json).bar_manually_collapsed } 'First real hover did not consume the manual collapse preference'
 
         Test-NotesFileMenu $app $bar
         # Cross from a native blank caption to a client control; neither
