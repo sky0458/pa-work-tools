@@ -1,10 +1,11 @@
 //! One fixed floating strip. The compact owned popup and the embedded
 //! Workbench hub are different presentations of the same controller data.
 use gpui::{div, prelude::*, px, rgb, uniform_list, Context, Entity, FocusHandle,
-    KeyDownEvent, UniformListScrollHandle, Window, WindowBackgroundAppearance};
+    KeyDownEvent, Task, UniformListScrollHandle, Window, WindowBackgroundAppearance};
 use rolan_ui::field::Field;
-use std::{collections::BTreeMap, ops::Range, rc::Rc,path::PathBuf};
+use std::{collections::BTreeMap, ops::Range, rc::Rc,path::PathBuf,time::Duration};
 use uuid::Uuid;
+use rolan_core::geometry::Rect;
 use super::{editor::{button,caption,icon_button}, native::{self,Control}, prefs::Prefs,
     workspace::{Catalog,Meta,Paper}, Command, Handle, Mutation, Picker};
 
@@ -35,8 +36,21 @@ fn observe<T:'static>(state:&Entity<Data>,cx:&mut Context<T>){
     cx.observe(state,|_,_,c|c.notify()).detach();
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+#[repr(u8)]
+pub enum BarMode { Expanded, Manual, Automatic }
+impl BarMode{
+    pub fn folded(self)->bool{self!=Self::Expanded}
+}
+
+const BAR_LEAVE:Duration=Duration::from_millis(850);
+
 pub struct Bar {
     pub hwnd:u64,
+    mode:BarMode,
+    expanded:Rect,
+    epoch:u64,
+    idle:Option<Task<()>>,
     handle:Handle,
     data:Entity<Data>,
     focus:FocusHandle,
@@ -45,9 +59,46 @@ pub struct Bar {
     fixture:bool,
 }
 impl Bar {
-    pub fn new(hwnd:u64,handle:Handle,data:Entity<Data>,cx:&mut Context<Self>)->Self{
+    pub fn new(hwnd:u64,expanded:Rect,handle:Handle,data:Entity<Data>,cx:&mut Context<Self>)->Self{
         observe(&data,cx);
-        Self{hwnd,handle,data,focus:cx.focus_handle(),high:native::high_contrast(),translucent:native::transparency(),fixture:native::fixture_opt_in()}
+        let folded=data.read(cx).prefs.bar_manually_collapsed;
+        let mode=if folded{BarMode::Manual}else{BarMode::Expanded};
+        if folded{native::bar_folded(hwnd,true);native::set_bounds(hwnd,native::bar_tab(hwnd,expanded));}
+        Self{hwnd,mode,expanded,epoch:0,idle:None,handle,data,focus:cx.focus_handle(),
+            high:native::high_contrast(),translucent:native::transparency(),fixture:native::fixture_opt_in()}
+    }
+    pub fn mode(&self)->BarMode{self.mode}
+    pub fn stop_leave(&mut self){
+        self.epoch=self.epoch.wrapping_add(1);
+        self.idle=None;
+    }
+    pub fn hide(&mut self){self.stop_leave();native::hide(self.hwnd);}
+    pub fn set_frame(&mut self,wide:Rect,w:&mut Window,c:&mut Context<Self>){
+        self.expanded=wide;
+        let frame=if self.mode.folded(){native::bar_tab(self.hwnd,wide)}else{wide};
+        if native::actual(self.hwnd)!=Some(frame){native::set_bounds(self.hwnd,frame);}
+        w.bounds_changed(c);c.notify();
+    }
+    pub fn change_mode(&mut self,next:BarMode,w:&mut Window,c:&mut Context<Self>){
+        self.stop_leave();
+        if self.mode==next{return;}
+        if !self.mode.folded(){self.expanded=native::actual(self.hwnd).unwrap_or(self.expanded);}
+        self.mode=next;
+        native::bar_folded(self.hwnd,next.folded());
+        self.set_frame(self.expanded,w,c);
+    }
+    pub fn contact(&mut self,enabled:bool,c:&mut Context<Self>){
+        self.stop_leave();
+        if !enabled || !self.handle.shown() || self.mode.folded() || native::bar_busy(self.hwnd){return;}
+        let epoch=self.epoch;
+        let handle=self.handle.clone();
+        self.idle=Some(c.spawn(async move|_,cx|{
+            cx.background_executor().timer(BAR_LEAVE).await;
+            handle.send(Command::BarIdle(epoch));
+        }));
+    }
+    pub fn may_fold(&self,epoch:u64)->bool{
+        self.epoch==epoch && !self.mode.folded() && !native::bar_busy(self.hwnd)
     }
     pub fn focus(&self,w:&mut Window,cx:&mut Context<Self>){w.focus(&self.focus,cx);}
     pub fn appearance(&mut self,high:bool,translucent:bool,w:&mut Window,cx:&mut Context<Self>){
@@ -66,13 +117,23 @@ impl Render for Bar{
         let d=self.data.read(cx);
         let title=d.catalog.as_ref().map(|c|c.name.clone()).unwrap_or_else(||
             if d.loading{"正在打开工作区…".into()}else{"便签".into()});
-        if self.fixture{native::publish_fixture(self.hwnd,d.effective_opacity as u32);}
+        if self.fixture{native::publish_fixture(self.hwnd,d.effective_opacity as u32|((self.mode as u32)<<8));}
         let alpha=if self.translucent{d.effective_opacity.clamp(60,100)as f32/100.}else{1.};
         let background=rgb(if self.high{0xffffff}else{0xe4ebf7}).opacity(alpha);
+        if self.mode.folded(){
+            return div().id("notes-bar-tab").size_full().tab_group().track_focus(&self.focus)
+                .bg(background).text_color(rgb(0x18263a)).flex().items_center().justify_center()
+                .on_key_down(cx.listener(|s,event:&KeyDownEvent,w,c|match event.keystroke.key.as_str(){
+                    "enter"|"space"=>{s.handle.send(Command::BarFold(false));c.stop_propagation();}
+                    "tab"=>{if event.keystroke.modifiers.shift{w.focus_prev(c);}else{w.focus_next(c);}c.stop_propagation();}
+                    _=>{}
+                }))
+                .child(button("notes-expand-bar","展开便签工具栏",cx,|s,_,_|s.handle.send(Command::BarFold(false))));
+        }
         div().id("pa-notes-bar").relative().tab_group().track_focus(&self.focus).size_full().flex().items_center().px_2().gap_2()
             .bg(background).text_color(rgb(0x18263a))
             .on_key_down(cx.listener(|s,event:&KeyDownEvent,w,c|match event.keystroke.key.as_str(){
-                "escape"=>{s.handle.send(Command::HideAll);c.stop_propagation();}
+                "escape"=>{s.handle.send(Command::BarFold(true));c.stop_propagation();}
                 "tab"=>{if event.keystroke.modifiers.shift{w.focus_prev(c);}else{w.focus_next(c);}c.stop_propagation();}
                 "n" if event.keystroke.modifiers.control=>{s.handle.send(Command::New(None,None));c.stop_propagation();}
                 _=>{}
@@ -83,7 +144,7 @@ impl Render for Bar{
             .child(icon_button("notes-new","新建便签",Control::New,None,cx,|s,_,_|s.handle.send(Command::New(None,None))))
             .child(icon_button("notes-settings","便签设置",Control::Settings,None,cx,|s,_,_|s.open(Pane::Settings,Control::Settings)))
             .child(div().flex_1().min_w_0().overflow_hidden().truncate().text_sm().child(title))
-            .child(icon_button("notes-hide","隐藏全部便签，包括置顶",Control::Hide,None,cx,|s,_,_|s.handle.send(Command::HideAll)))
+            .child(icon_button("notes-hide","收起便签工具栏",Control::Hide,None,cx,|s,_,_|s.handle.send(Command::BarFold(true))))
     }
 }
 
@@ -144,6 +205,7 @@ pub struct Flyout {
     draft_opacity:u8,
     draft_enabled:bool,
     draft_login:bool,
+    draft_auto_collapse:bool,
     draft_revision:u64,
     lease:u64,
 }
@@ -208,6 +270,7 @@ impl Flyout{
         self.draft_opacity=self.data.prefs.opacity;
         self.draft_enabled=self.data.prefs.enabled;
         self.draft_login=self.data.prefs.login;
+        self.draft_auto_collapse=self.data.prefs.auto_collapse_bar;
         self.draft_revision=self.data.pref_revision;
         self.lease=self.handle.lease();
         self.field.update(cx,|f,c|{
@@ -240,7 +303,7 @@ impl Flyout{
     }
     pub fn dimensions(&self)->(i32,i32){
         match self.pane{
-            Pane::File=>(324,276),Pane::Settings=>(362,276),Pane::Manage=>(586,350),
+            Pane::File=>(324,276),Pane::Settings=>(362,309),Pane::Manage=>(586,350),
             Pane::View=>{
                 let rows=self.index.groups.len().max(if self.opened_group{self.matches.len()+1}else{0});
                 (if self.opened_group{480}else{199},(81+30*rows.min(8)as i32).max(146))
@@ -293,6 +356,7 @@ impl Flyout{
     fn save_settings(&mut self,cx:&mut Context<Self>){
         self.handle.send(Command::Settings {enabled:self.draft_enabled,login:self.draft_enabled && self.draft_login,
             hotkey:self.field.read(cx).text().trim().to_owned(),opacity:self.draft_opacity,
+            auto_collapse_bar:self.draft_auto_collapse,
             lease:self.lease,revision:self.draft_revision});
     }
     fn key(&mut self,event:&KeyDownEvent,w:&mut Window,cx:&mut Context<Self>){
@@ -390,6 +454,8 @@ impl Flyout{
                     s.draft_opacity=(s.draft_opacity+5).min(100);
                     s.preview();c.notify();
                 })))
+            .child(button("notes-auto-fold",if self.draft_auto_collapse{"工具栏自动收起：开"}else{"工具栏自动收起：关"},
+                cx,|s,_,c|{s.draft_auto_collapse=!s.draft_auto_collapse;c.notify();}))
             .child(button("notes-save-settings","保存设置",cx,|s,_,c|s.save_settings(c)))
     }
 

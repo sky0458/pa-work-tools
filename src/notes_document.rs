@@ -85,6 +85,9 @@ pub struct Parsed {
     styles: Vec<(usize, u8, bool)>,
     spans: Vec<(Range<usize>,u8)>,
     multiline: Vec<Range<usize>>,
+    protected: Vec<Range<usize>>,
+    quotes: Vec<Range<usize>>,
+    items: Vec<(usize, Option<u64>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -110,6 +113,8 @@ impl Parsed {
         let mut spans=Vec::new();
         let mut images = BTreeMap::<String, usize>::new();
         let mut multiline=Vec::new();
+        let (mut protected,mut quotes,mut items)=(Vec::new(),Vec::new(),Vec::new());
+        let mut list=Vec::<Option<u64>>::new();
         let mut image: Option<(ImageRef, usize)> = None;
         let parser_options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
         for (event, range) in Parser::new_ext(source, parser_options).into_offset_iter() {
@@ -160,10 +165,33 @@ impl Parsed {
                                 substitute(&mut subs, range.start..range.start + n + ws, "");
                             }
                         }
-                        Tag::BlockQuote(_) if raw_text.starts_with('>') =>
-                            substitute(&mut subs, range.start..range.start + 1, "│"),
-                        Tag::Item if raw_text.starts_with(['-', '*', '+']) =>
-                            substitute(&mut subs, range.start..range.start + 1, "•"),
+                        Tag::BlockQuote(_) => {
+                            quotes.push(range.clone());
+                            if raw_text.starts_with('>'){substitute(&mut subs,range.start..range.start+1,"│");}
+                        }
+                        Tag::List(first) => list.push(first),
+                        Tag::Item => {
+                            let ordinal=list.last_mut().and_then(|counter|{
+                                let n=(*counter)?;
+                                *counter=Some(n.saturating_add(1));
+                                Some(n)
+                            });
+                            let offset=super::editing::spaces(raw_text);
+                            if let Some((kind,len))=super::editing::marker(&raw_text[offset..]){
+                                let at=range.start+offset;
+                                items.push((at,ordinal));
+                                match kind{
+                                    super::editing::Marker::Bullet(_)=>substitute(&mut subs,at..at+len,"•"),
+                                    super::editing::Marker::Ordered(sep) if ordinal.is_some()=>{
+                                        let label=format!("{}{sep}",ordinal.unwrap());
+                                        if raw_text[offset..offset+len]!=label{substitute(&mut subs,at..at+len,&label);}
+                                    }
+                                    _=>{}
+                                }
+                            }
+                        }
+                        Tag::HtmlBlock | Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Indented) =>
+                            protected.push(range.clone()),
                         Tag::Link { .. } if raw_text.starts_with('[') => {
                             // The parser established this link's enclosing range. Search backwards from the
                             // destination syntax, ignoring escaped brackets; images inside a label win priority.
@@ -178,6 +206,7 @@ impl Parsed {
                             }
                         }
                         Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(_)) => {
+                            protected.push(range.clone());
                             if let Some(first_end) = raw_text.find('\n') {
                                 substitute(&mut subs, range.start..range.start + first_end, "");
                                 let trimmed = raw_text.trim_end_matches(['\r', '\n']);
@@ -213,6 +242,7 @@ impl Parsed {
                         _ => {}
                     }
                 }
+                Event::End(TagEnd::List(_)) => {list.pop();}
                 Event::Code(_) => {
                     spans.push((range.clone(),CODE));
                     let n = raw_text.bytes().take_while(|&b| b == b'\x60').count();
@@ -238,9 +268,22 @@ impl Parsed {
         });
         subs.sort_by_key(|item|(item.source.start,usize::MAX-item.source.end));
         multiline.sort_unstable_by_key(|r|(r.start,usize::MAX-r.end));
-        let mut out=Self{subs,styles:Vec::new(),spans,multiline};
+        items.sort_unstable_by_key(|(at,_)|*at);
+        let mut out=Self{subs,styles:Vec::new(),spans,multiline,protected,quotes,items};
         out.rebuild_styles();
         out
+    }
+
+    pub fn ordinal_at(&self, at:usize)->Option<Option<u64>>{
+        self.items.binary_search_by_key(&at,|(start,_)|*start).ok().map(|i|self.items[i].1)
+    }
+
+    pub fn protected_at(&self, at:usize)->bool{
+        self.protected.iter().any(|span|span.contains(&at))
+    }
+
+    pub fn quoted_at(&self, at:usize)->bool{
+        self.quotes.iter().any(|span|span.contains(&at))
     }
 
     pub fn unit(&self, source:&str, caret:usize)->Range<usize>{
@@ -326,6 +369,21 @@ impl Projection {
         Parsed::parse(source).project(source,raw,literal,literal)
     }
     fn push(&mut self, source: Range<usize>, text: &str, style: u8, image: Option<ImageRef>, linear: bool) {
+        if !linear || !text.as_bytes().contains(&b'\t') {
+            return self.push_piece(source,text,style,image,linear);
+        }
+        // One visual grapheme for one source tab. Unlike four UTF-8 spaces,
+        // this never creates extra mouse, arrow, IME or deletion stops.
+        let mut from=0;
+        for (at,_) in text.match_indices('\t'){
+            self.push_piece(source.start+from..source.start+at,&text[from..at],style,None,true);
+            self.push_piece(source.start+at..source.start+at+1,"\u{2003}",style,None,false);
+            from=at+1;
+        }
+        self.push_piece(source.start+from..source.end,&text[from..],style,None,true);
+    }
+
+    fn push_piece(&mut self,source:Range<usize>,text:&str,style:u8,image:Option<ImageRef>,linear:bool){
         if text.is_empty() { return; }
         let start = self.text.len();
         self.text.push_str(text);
@@ -610,6 +668,42 @@ mod tests {
         let projection = Projection::from_source(text, false, None);
         let range = projection.images().next().unwrap().0.source.clone();
         (projection, range)
+    }
+
+    #[test]
+    fn tab_is_one_source_byte_and_one_display_caret_unit() {
+        let mut doc=Document::new("中🎵文".into());
+        let start="中".len();
+        let end="中🎵".len();
+        doc.select(start..end,true);
+        assert!(doc.replace(doc.selection.clone(),"\t"));
+        assert_eq!(doc.text(),"中\t文");
+        let p=doc.project();
+        assert_eq!(p.text,"中\u{2003}文");
+        assert_eq!(p.source_range(p.view_range(start..start+1)),start..start+1);
+        assert_eq!(p.view_at(start+1)-p.view_at(start),"\u{2003}".len());
+        assert!(doc.delete(&p,true));
+        assert_eq!(doc.text(),"中文");
+        assert!(doc.undo(false));
+        assert_eq!(doc.text(),"中\t文");
+        assert!(doc.undo(false));
+        assert_eq!(doc.text(),"中🎵文");
+        assert_eq!(doc.selection,start..end);
+        assert!(doc.reversed());
+    }
+
+    #[test]
+    fn lists_project_standard_ordinals_and_checkmarks_without_rewriting_active_source() {
+        let source="1. [ ] 一\n1. [x] 二\n\n- item\n\n> quote";
+        let parsed=Parsed::parse(source);
+        let rendered=parsed.project(source,false,None,None);
+        assert!(rendered.text.contains("1. ☐ 一\n2. ☑ 二"));
+        assert!(rendered.text.contains("• item"));
+        assert!(rendered.text.contains("│ quote"));
+        let at=source.find('二').unwrap();
+        let unit=parsed.unit(source,at);
+        assert!(parsed.project(source,false,Some(&unit),None).text.contains("1. [x] 二"));
+        assert_eq!(parsed.project(source,true,None,None).text,source);
     }
 
     #[test]

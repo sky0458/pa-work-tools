@@ -296,6 +296,44 @@ public static class PaColdPointer {
             if(SendKeyboard(2,ends,40)!=2) throw new InvalidOperationException("Notes witness input was not enqueued");
         }
     }
+    public static void NotesTyping(uint pid,IntPtr hwnd,string text) {
+        OwnerThread(pid,hwnd);
+        if(GetForegroundWindow()!=hwnd || Held() || KeyHeld(0x11) || text.Length>64)
+            throw new InvalidOperationException("unowned or non-neutral Notes typing target");
+        foreach(char ch in text){
+            if(ch<' ' || ch>'~') throw new InvalidOperationException("fixture ASCII typing only");
+            var pair=new[]{new KeyInput{Type=1,ScanCode=(ushort)ch,Flags=4},
+                new KeyInput{Type=1,ScanCode=(ushort)ch,Flags=6}};
+            if(SendKeyboard(2,pair,40)!=2)throw new InvalidOperationException("fixture character was not sent");
+        }
+    }
+    public static void NotesSpecial(uint pid,IntPtr hwnd,string action) {
+        OwnerThread(pid,hwnd);
+        if(GetForegroundWindow()!=hwnd || Held() || KeyHeld(0x10) || KeyHeld(0x11) || KeyHeld(0x12))
+            throw new InvalidOperationException("unowned or non-neutral Notes key target");
+        ushort vk; ushort modifier=0;
+        switch(action){
+          case "tab": vk=0x09; break;
+          case "back-tab": vk=0x09; modifier=0xa0; break;
+          case "literal-enter": vk=0x0d; modifier=0xa0; break;
+          case "select-left": vk=0x25; modifier=0xa0; break;
+          case "end": vk=0x23; modifier=0xa2; break;
+          case "undo": vk=0x5a; modifier=0xa2; break;
+          default: throw new InvalidOperationException("invalid isolated Notes key");
+        }
+        var key=new KeyInput{Type=1,VirtualKey=vk};
+        var up=new KeyInput{Type=1,VirtualKey=vk,Flags=2};
+        var mod=new KeyInput{Type=1,VirtualKey=modifier};
+        var modUp=new KeyInput{Type=1,VirtualKey=modifier,Flags=2};
+        var batch=modifier==0?new[]{key,up}:new[]{mod,key,up,modUp};
+        if(SendKeyboard((uint)batch.Length,batch,40)==batch.Length){
+            var settle=Stopwatch.StartNew();
+            while(modifier!=0 && KeyHeld(modifier) && settle.ElapsedMilliseconds<250) Thread.Sleep(4);
+            if(modifier==0 || !KeyHeld(modifier)) return;
+        }
+        SendKeyboard((uint)(modifier==0?1:2),modifier==0?new[]{up}:new[]{up,modUp},40);
+        throw new InvalidOperationException("Notes key sequence could not complete");
+    }
     public static void NotesDrag(uint pid,IntPtr hwnd) {
         OwnerThread(pid,hwnd);
         uint dpi=GetDpiForWindow(hwnd);
@@ -1419,7 +1457,7 @@ function Test-Notes([string]$Exe) {
     $frames[$ws][$fixed]=@{monitor='fixture-primary-fallback';x=22;y=96;width=310;height=250}
     $frames[$ws][$normal]=@{monitor='fixture-primary-fallback';x=367;y=96;width=302;height=244}
     $frames[$ws][$third]=@{monitor='fixture-primary-fallback';x=378;y=370;width=296;height=225}
-    @{version=1;enabled=$true;login=$false;hotkey='Shift+F1';opacity=90;current=$ws;workspaces=@(@{id=$ws;path=$dir});note_frames=$frames} |
+    @{version=1;enabled=$true;login=$false;hotkey='Shift+F1';opacity=90;auto_collapse_bar=$false;current=$ws;workspaces=@(@{id=$ws;path=$dir});note_frames=$frames} |
         ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath $prefs -Encoding utf8NoBOM
     $md = Join-Path $drafts "$fixed.md"
     $before = "first`n![synthetic](../assets/source.png)`nlast"
@@ -1618,8 +1656,10 @@ build(96,64,[211,67,131],sys.argv[2])
         }
         Click-AccessibleControl $id $bar '新建便签'
         Confirm-Condition { (Get-Content -LiteralPath $index -Raw | ConvertFrom-Json -AsHashtable).notes.Count -eq 501 } 'The new icon did not create one note'
-        Click-AccessibleControl $id $bar '隐藏全部便签，包括置顶'
-        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 0 -and ![PaColdPointer]::IsWindowVisible($bar) } 'Bar hide icon did not hide everything'
+        Click-AccessibleControl $id $bar '收起便签工具栏'
+        Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 1 -and @([PaColdPointer]::Notes($id)).Count -eq 3 } 'Bar collapse changed an existing paper'
+        Notes-Hotkey
+        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 0 -and ![PaColdPointer]::IsWindowVisible($bar) } 'Registered global hotkey did not hide the bar and all papers'
         $message=[PaColdPointer]::RegisterWindowMessage('PaWorkTools.Gpui.Wake')
         [PaColdPointer]::Post($id,$tray,$message)
         Confirm-Condition { [PaColdPointer]::IsWindowVisible($workbench) -and [PaColdPointer]::GetForegroundWindow() -eq $workbench } 'Workbench did not restore'
@@ -1847,6 +1887,173 @@ make(3840,2160,[33,172,217,255],sys.argv[2])
     }
 }
 
+function Test-NotesEditingAndBar([string]$Exe){
+    $fx=New-Fixture 'candidate-notes-keyboard-bar' $false
+    $workspace=Join-Path $fx.folder 'workspace'
+    $drafts=Join-Path $workspace 'notes'
+    $null=New-Item -ItemType Directory -Path $drafts,(Join-Path $workspace 'assets'),(Join-Path $workspace '.recovery') -Force
+    $ws='9681a67e-5e0f-4036-b7e6-2f349cb87e17'
+    $fixed='80935a74-16a0-4e8d-9677-fe6611655cb9';$normal='9a735032-8389-4a8c-ace0-19a98eebe09a'
+    $marks=@{};$marks[$fixed]=@{ title='Key witness';open=$true;pinned=$true }
+    $marks[$normal]=@{ title='Other paper';open=$true;pinned=$false }
+    @{version=1;id=$ws;name='Isolated typing';groups=@{};notes=$marks} |
+        ConvertTo-Json -Depth 6 -Compress | Set-Content -LiteralPath (Join-Path $workspace 'workspace.json') -Encoding utf8NoBOM
+    $frames=@{};$frames[$ws]=@{}
+    $frames[$ws][$fixed]=@{monitor='fixture-primary-fallback';x=24;y=128;width=310;height=285}
+    $frames[$ws][$normal]=@{monitor='fixture-primary-fallback';x=366;y=144;width=296;height=242}
+    $prefs=Join-Path $fx.profile 'notes-prefs.json'
+    @{version=1;enabled=$true;login=$false;hotkey='Shift+F1';opacity=90;current=$ws;workspaces=@(@{id=$ws;path=$workspace});note_frames=$frames} |
+        ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath $prefs -Encoding utf8NoBOM
+    $doc=Join-Path $drafts "$fixed.md"
+    [IO.File]::WriteAllText($doc,'QR')
+    [IO.File]::WriteAllText((Join-Path $drafts "$normal.md"),'Untouched by toolbar')
+    $nl=[string][char]10;$tab=[string][char]9
+    $psi=[Diagnostics.ProcessStartInfo]::new($Exe)
+    $psi.UseShellExecute=$false
+    $psi.WorkingDirectory=$fx.folder
+    $psi.Environment['LOCALAPPDATA']=$fx.local
+    $psi.Environment['APPDATA']=$fx.roam
+    $psi.Environment['PA_CI_STARTUP_TRACE']='1'
+    [void]$psi.Environment.Remove('PA_POINTER_ACTIONS_TOKEN')
+    $app=[Diagnostics.Process]::Start($psi)
+    $cursor=[PaColdPointer]::Cursor()
+    try {
+        $id=[uint32]$app.Id
+        $null=Wait-Owned $app 'PA Work Tools' $false $true
+        $null=Wait-Owned $app 'RolanTrayWindow' $true $false
+        Notes-Hotkey
+        $bar=Wait-Owned $app 'PA Work Tools · 便签工具栏' $false $true
+        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 2 } 'Editing fixture did not show two original papers'
+        $papers=@([PaColdPointer]::Notes($id))
+        $paper=$papers | Where-Object { [PaColdPointer]::Pinned($id,$_) } | Select-Object -First 1
+        $ordinary=$papers | Where-Object { $_ -ne $paper } | Select-Object -First 1
+        [PaColdPointer]::NotesClick($id,$paper,28,61)
+        Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $paper -and ((Notes-State $id $paper) -band 0x2000) -ne 0 } 'Editor did not get actual keyboard focus'
+        [PaColdPointer]::NotesSpecial($id,$paper,'end')
+        [PaColdPointer]::NotesSpecial($id,$paper,'select-left')
+        [PaColdPointer]::NotesSpecial($id,$paper,'tab')
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq ('Q'+$tab) -and ((Notes-State $id $paper) -band 0x12000) -eq 0x12000 } 'Tab was not one byte replacing selection, with a visible tab advance and editor focus retained'
+        [PaColdPointer]::NotesSpecial($id,$paper,'undo')
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq 'QR' } 'One undo did not restore the Tab selection and source'
+        [PaColdPointer]::NotesSpecial($id,$paper,'end')
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        [PaColdPointer]::NotesTyping($id,$paper,'1. ListOne')
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        [PaColdPointer]::NotesTyping($id,$paper,'ListTwo')
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        $lists='QR'+$nl+'1. ListOne'+$nl+'2. ListTwo'+$nl
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq ($lists+'3. ') } 'Physical Enter did not increment the ordered list'
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $lists } 'Physical Enter on the empty ordered item did not exit the list'
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        $tasks=$lists+$nl
+        [PaColdPointer]::NotesTyping($id,$paper,'[] 1.')
+        [PaColdPointer]::Key(0x20,$true);[PaColdPointer]::Key(0x20,$false)
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq ($tasks+'1. [ ] ') } 'Keyboard shorthand did not produce canonical numbered task source'
+        [PaColdPointer]::NotesSpecial($id,$paper,'undo')
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq ($tasks+'[] 1.') } 'One undo did not reverse just the shortcut'
+        [PaColdPointer]::Key(0x20,$true);[PaColdPointer]::Key(0x20,$false)
+        [PaColdPointer]::NotesTyping($id,$paper,'TaskOne')
+        Confirm-Condition { ((Notes-State $id $paper) -band 0xc000) -eq 0x4000 } 'Active numbered task did not retain literal source'
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        [PaColdPointer]::NotesTyping($id,$paper,'TaskTwo')
+        $taskText=$tasks+'1. [ ] TaskOne'+$nl+'2. [ ] TaskTwo'
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $taskText -and ((Notes-State $id $paper) -band 0xc000) -eq 0x8000 } 'Numbered task failed to continue, or inactive checkbox did not render'
+        [PaColdPointer]::NotesSpecial($id,$paper,'back-tab')
+        Confirm-Condition { ((Notes-State $id $paper) -band 0x2000) -eq 0 -and [PaColdPointer]::GetForegroundWindow() -eq $paper -and [IO.File]::ReadAllText($doc) -ceq $taskText } 'Shift+Tab did not navigate focus without inserting or changing the note'
+        [PaColdPointer]::NotesClick($id,$paper,28,61)
+        [PaColdPointer]::NotesSpecial($id,$paper,'end')
+        [PaColdPointer]::NotesSpecial($id,$paper,'literal-enter')
+        [PaColdPointer]::NotesSpecial($id,$paper,'literal-enter')
+        $fence=([string][char]96)*3
+        [PaColdPointer]::NotesTyping($id,$paper,($fence+'text'))
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        [PaColdPointer]::NotesTyping($id,$paper,'[] 1. ')
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        [PaColdPointer]::NotesTyping($id,$paper,'1. code')
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        [PaColdPointer]::NotesTyping($id,$paper,$fence)
+        $final=$taskText+$nl+$nl+$fence+'text'+$nl+'[] 1. '+$nl+'1. code'+$nl+$fence
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $final } 'Shift+Enter or fenced source acquired unexpected list formatting'
+        Note 'NOTES KEYS PASS: actual Tab replaces selection with U+0009 and remains focused; one undo; actual Enter numbers tasks; active raw/inactive checkbox; Shift+Tab focus; literal fenced typing.'
+
+        $originalFrame=[PaColdPointer]::Frame($bar)
+        $paperFrame=[PaColdPointer]::Frame($paper).ToString()
+        Click-AccessibleControl $id $bar '收起便签工具栏'
+        Confirm-Condition {
+            ((Notes-State $id $bar) -shr 8) -eq 1 -and [PaColdPointer]::IsWindowVisible($bar) -and
+               ([PaColdPointer]::Frame($bar)).Width -lt ($originalFrame.Width/2) -and
+               [PaColdPointer]::IsWindowVisible($paper) -and [PaColdPointer]::IsWindowVisible($ordinary)
+        } 'Manual toolbar collapse was not a smaller same HWND or hid an ordinary/pinned note'
+        Confirm-Condition { (Get-Content -LiteralPath $prefs -Raw | ConvertFrom-Json).bar_manually_collapsed } 'Explicit collapse state did not persist'
+        Notes-Hotkey
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 0 } 'Global shortcut did not fully hide the collapsed toolbar and all notes'
+        Notes-Hotkey
+        Confirm-Condition {
+            ((Notes-State $id $bar) -shr 8) -eq 1 -and [PaColdPointer]::IsWindowVisible($bar) -and
+            [PaColdPointer]::IsWindowVisible($paper) -and [PaColdPointer]::IsWindowVisible($ordinary)
+        } 'Global shortcut did not revive the exact windows and preserved small toolbar'
+        Click-AccessibleControl $id $bar '展开便签工具栏'
+        Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 0 -and [PaColdPointer]::Frame($bar).ToString() -ceq $originalFrame.ToString() } 'Explicit expansion moved or failed to grow the original bar'
+
+        Click-AccessibleControl $id $bar '文件'
+        $menu=Wait-Owned $app 'PA Work Tools · 便签菜单' $false $true
+        [PaColdPointer]::Move([PaColdPointer]::ClientPoint($id,$menu,54,58))
+        Start-Sleep -Milliseconds 1000
+        if(![PaColdPointer]::IsWindowVisible($menu) -or ((Notes-State $id $bar) -shr 8) -ne 0){
+            throw 'Moving into the owned menu allowed toolbar auto-collapse'
+        }
+        [PaColdPointer]::Key(0x1b,$true);[PaColdPointer]::Key(0x1b,$false)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($menu) } 'Could not leave the menu normally'
+        # Cross from a native blank caption to a client control; neither
+        # USER32 tracking zone is a true leave from the whole toolbar.
+        $middle=[PaColdPointer+Point]::new($originalFrame.Left+($originalFrame.Width/2),$originalFrame.Top+21)
+        [PaColdPointer]::Move($middle)
+        Confirm-Condition { [PaColdPointer]::WindowFromPoint([PaColdPointer]::Cursor()) -eq $bar -and [PaColdPointer]::Hint($id,$bar,$middle) -eq 2 } 'Original blank caption was no longer draggable'
+        Start-Sleep -Milliseconds 1000
+        if(((Notes-State $id $bar) -shr 8) -ne 0){throw 'Toolbar collapsed while hovered'}
+        [PaColdPointer]::Button($true)
+        $thread=[PaColdPointer]::OwnerThread($id,$bar)
+        Confirm-Condition { (([PaColdPointer]::Queue($thread)).Flags -band 2) -ne 0 } 'Mouse did not enter the real USER32 toolbar move loop'
+        [PaColdPointer]::Move([PaColdPointer+Point]::new($middle.X+32,$middle.Y+39))
+        Start-Sleep -Milliseconds 1000
+        if(((Notes-State $id $bar) -shr 8) -ne 0){throw 'Toolbar collapsed during its native move loop'}
+        [PaColdPointer]::Button($false)
+        Confirm-Condition { (([PaColdPointer]::Queue($thread)).Flags -band 2) -eq 0 } 'Toolbar move loop did not unwind'
+        [PaColdPointer]::NotesClick($id,$paper,27,60)
+        Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 2 -and [PaColdPointer]::GetForegroundWindow() -eq $paper } 'True mouse leave did not automatically fold, or it stole focus'
+        if(![PaColdPointer]::Pinned($id,$paper) -or ![PaColdPointer]::IsWindowVisible($ordinary) -or
+           [PaColdPointer]::Frame($paper).ToString() -ne $paperFrame -or [IO.File]::ReadAllText($doc) -cne $final){
+            throw 'Folding the bar unexpectedly changed a paper or its Markdown'
+        }
+        Notes-Hotkey
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 0 } 'Global hide lost the automatic collapsed Bar case'
+        Notes-Hotkey
+        Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 2 -and [PaColdPointer]::IsWindowVisible($paper) -and [PaColdPointer]::Pinned($id,$paper) } 'Global reveal lost the automatic collapsed state or pin'
+        Click-AccessibleControl $id $bar '展开便签工具栏'
+        Click-AccessibleControl $id $bar '便签设置'
+        $menu=Wait-Owned $app 'PA Work Tools · 便签菜单' $false $true
+        Click-AccessibleControl $id $menu '工具栏自动收起：开'
+        Click-AccessibleControl $id $menu '保存设置'
+        Confirm-Condition { (Get-Content -LiteralPath $prefs -Raw | ConvertFrom-Json).auto_collapse_bar -eq $false } 'Auto collapse setting did not persist'
+        [PaColdPointer]::Key(0x1b,$true);[PaColdPointer]::Key(0x1b,$false)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($menu) } 'Settings did not dismiss'
+        [PaColdPointer]::NotesClick($id,$paper,28,61)
+        Start-Sleep -Milliseconds 1000
+        if(((Notes-State $id $bar) -shr 8) -ne 0){throw 'Disabled auto-collapse continued to close the toolbar'}
+        Note 'NOTES BAR PASS: same HWND manual fold, actual menu/hover/native-move protection, real mouse leave with no focus take, persisted opt-out and global restore of manual/auto + both original papers.'
+        return $true
+    }finally{
+        if([PaColdPointer]::Held()){[PaColdPointer]::Button($false)}
+        foreach($key in @(0xa0,0xa2,0x0d,0x09,0x20,0x1b)){if([PaColdPointer]::KeyHeld($key)){
+            if($key -ne 0x09){[PaColdPointer]::Key($key,$false)}
+        }}
+        [PaColdPointer]::Move($cursor)
+        if(!$app.HasExited){$app.Kill();$null=$app.WaitForExit(3000)}
+        $app.Dispose()
+    }
+}
+
 function Invoke-Case([string]$Exe,[string]$Variant,[string]$Area,[bool]$Background=$false) {
     $custom = $Variant -eq 'candidate'
     $case = "$Variant-$Area" + $(if ($Background) {'-inactive'})
@@ -2010,12 +2217,14 @@ try {
     try { $notesPassed = Test-Notes $candidate } catch { Note "NOTES FAIL: $($_.Exception.Message)" }
     $capturePassed = $false
     try { $capturePassed = Test-NotesCapture $candidate } catch { Note "SCREEN CAPTURE FAIL: $($_.Exception.Message)" }
+    $editingBarPassed = $false
+    try { $editingBarPassed = Test-NotesEditingAndBar $candidate } catch { Note "NOTES KEYS/BAR FAIL: $($_.Exception.Message)" }
     $inactive = $true
     foreach ($area in @('top-caption','page-header','body')) {
         $passed = Invoke-Case $candidate 'candidate' $area $true
         if (!$passed) { $inactive = $false }
     }
-    if (!$system -or !$page -or !$controls -or !$inactive -or !$keyboard -or !$notesPassed -or !$rolanPassed -or !$pumpPassed -or !$capturePassed) {
+    if (!$system -or !$page -or !$controls -or !$inactive -or !$keyboard -or !$notesPassed -or !$rolanPassed -or !$pumpPassed -or !$capturePassed -or !$editingBarPassed) {
         throw 'Real-input Workbench/launcher qualification failed on verified interactive desktop; inspect workbench-input-* evidence.'
     }
     Note 'PASS: custom frame moved on both mouse routes and after tray reopen; tested initial inactive drag and inactive client activation separately.'

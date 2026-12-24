@@ -7,7 +7,7 @@ use std::{cell::{Cell, RefCell}, collections::BTreeSet, ops::Range, path::PathBu
     sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 use uuid::Uuid;
 
-use super::{assets::{self, Picture}, capture, clipboard, document::{self, Document, ImageRef, Parsed, Projection},
+use super::{assets::{self, Picture}, capture, clipboard, editing, document::{self, Document, ImageRef, Parsed, Projection},
     layout::{Layout, Painted}, native, prefs::OPACITY_MIN, workspace::{self, ImageSize, Meta, Paper},
     Command, Handle, Io, Mutation};
 
@@ -613,8 +613,12 @@ impl NoteView {
         let mods=event.keystroke.modifiers;
         if key=="escape" && self.preview.take().is_some(){self.focus(win,cx);cx.notify();cx.stop_propagation();return;}
         if self.doc.composing(){return;}
-        if key=="tab"{
-            if mods.shift{win.focus_prev(cx);}else{win.focus_next(cx);}
+        if key=="tab" && !mods.control && !mods.alt && !mods.platform {
+            if mods.shift{win.focus_prev(cx);}
+            else if self.focus.is_focused(win) && self.visible && self.can_edit() && self.preview.is_none(){
+                let changed=self.doc.replace(self.doc.selection.clone(),"\t");
+                self.sync(changed,win,cx);
+            }else{win.focus_next(cx);}
             cx.stop_propagation();return;
         }
         if !self.focus.is_focused(win){return;}
@@ -636,7 +640,10 @@ impl NoteView {
             }
             (true,"z"|"y") if self.can_edit()=>{changed=self.doc.undo(key=="y" || mods.shift);}
             (false,"backspace"|"delete") if self.can_edit()=>{changed=self.doc.delete(&self.projection,key=="backspace");}
-            (false,"enter") if self.can_edit()=>{changed=self.doc.replace(self.doc.selection.clone(),"\n");}
+            (false,"enter") if self.can_edit()&&!mods.alt&&!mods.platform=>{
+                let syntax=(self.exact_parse&&self.parsed_epoch==self.doc.content_epoch).then_some(&self.parsed);
+                changed=editing::enter(&mut self.doc,mods.shift,syntax);
+            }
             (false,"space") if self.selected_image().is_some()=>{
                 if let Some(pic)=self.selected_image(){self.preview_image(pic,cx);}
             }
@@ -745,7 +752,7 @@ pub fn icon_button<T:'static>(id:&'static str,name:&'static str,icon:native::Con
 }
 
 impl Render for NoteView{
-    fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+    fn render(&mut self,win:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let (paper,strip,ink,selection,placeholder)=self.theme();
         if self.fixture{
             let observed=(self.opacity as u32)
@@ -753,7 +760,11 @@ impl Render for NoteView{
                 | (u32::from(self.projection.text.contains("**BoldProbe**"))<<9)
                 | (u32::from(self.projection.text.contains("BoldProbe"))<<10)
                 | (u32::from(self.importing.is_some())<<11)
-                | (u32::from(self.problem.is_some())<<12);
+                | (u32::from(self.problem.is_some())<<12)
+                | (u32::from(self.focus.is_focused(win))<<13)
+                | (u32::from(self.projection.text.contains("1. [ ] TaskOne"))<<14)
+                | (u32::from(self.projection.text.contains("1. ☐ TaskOne"))<<15)
+                | (u32::from(self.projection.text.contains('\u{2003}'))<<16);
             native::publish_fixture(self.raw_hwnd,observed);
         }
         use native::Control::*;
@@ -907,10 +918,12 @@ impl EntityInputHandler for NoteView{
     fn replace_text_in_range(&mut self,range:Option<Range<usize>>,text:&str,win:&mut Window,cx:&mut Context<Self>){
         if !self.accepts_text_input(win){return;}
         self.editing=true;
+        let direct=range.is_none() && !self.doc.composing();
         let source=range.map(|r|document::bytes_at_utf16(self.doc.text(),r.start)..
             document::bytes_at_utf16(self.doc.text(),r.end)).unwrap_or_else(||self.doc.selection.clone());
         self.find_new_image|=text.len()<=4 && (text.ends_with(')')||text.ends_with(']'));
-        let changed=self.doc.replace(source,text);self.sync(changed,win,cx);
+        let syntax=(self.exact_parse&&self.parsed_epoch==self.doc.content_epoch).then_some(&self.parsed);
+        let changed=editing::type_text(&mut self.doc,source,text,direct,syntax);self.sync(changed,win,cx);
     }
     fn replace_and_mark_text_in_range(&mut self,range:Option<Range<usize>>,text:&str,
         selected:Option<Range<usize>>,win:&mut Window,cx:&mut Context<Self>){

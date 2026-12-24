@@ -32,6 +32,8 @@ pub struct Prefs {
     pub login: bool,
     pub hotkey: String,
     pub opacity: u8,
+    pub auto_collapse_bar: bool,
+    pub bar_manually_collapsed: bool,
     pub current: Option<Uuid>,
     pub workspaces: Vec<Location>,
     pub note_frames: BTreeMap<Uuid, BTreeMap<Uuid, Frame>>,
@@ -42,7 +44,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             version: 1, enabled: false, login: false, hotkey: "Shift+F1".into(),
-            opacity: 90, current: None, workspaces: vec![],
+            opacity: 90, auto_collapse_bar: true, bar_manually_collapsed: false, current: None, workspaces: vec![],
             note_frames: BTreeMap::new(), bar_frames: BTreeMap::new(),
         }
     }

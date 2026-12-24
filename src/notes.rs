@@ -9,6 +9,8 @@ mod clipboard;
 pub(crate) mod bar;
 #[path = "notes_document.rs"]
 mod document;
+#[path = "notes_editing.rs"]
+mod editing;
 #[path = "notes_editor.rs"]
 mod editor;
 #[path = "notes_layout.rs"]
@@ -27,7 +29,7 @@ use std::{cell::{Cell,RefCell},collections::{BTreeMap,BTreeSet},path::PathBuf,rc
 use uuid::Uuid;
 use crate::desk::Desk;
 use rolan_core::geometry::{Rect,MonitorSet};
-use self::{bar::{Bar,Data,Flyout,Pane},editor::NoteView,prefs::{Frame,Location,Prefs},
+use self::{bar::{Bar,BarMode,Data,Flyout,Pane},editor::NoteView,prefs::{Frame,Location,Prefs},
     workspace::{Catalog,ImageSize,Meta,Paper,Visibility,Workspace,MAX_VISIBLE}};
 
 #[derive(Clone,Copy)]
@@ -40,12 +42,13 @@ pub enum Mutation {
 
 pub enum Command {
     Show, Toggle, HideAll, Topology,
+    BarFold(bool), BarContact, BarIdle(u64),
     Flyout(Pane,Rect), MenuLayout(u64), DismissMenu(u64,bool), ManageInWorkbench,
     New(Option<Uuid>,Option<Uuid>),
     Open(Uuid,Uuid),
     Mutate(Uuid,Uuid,Mutation),
     Group(Uuid,Option<Uuid>,Option<String>),
-    Settings{enabled:bool,login:bool,hotkey:String,opacity:u8,lease:u64,revision:u64},
+    Settings{enabled:bool,login:bool,hotkey:String,opacity:u8,auto_collapse_bar:bool,lease:u64,revision:u64},
     Preview{lease:u64,revision:u64,value:u8}, CancelPreview(u64), Switch(Uuid),
     Pick(Picker), Picked(Picker,Option<PathBuf>), Reveal,
     NoteFrame(Uuid,Uuid,Frame), BarFrame(Frame),
@@ -218,7 +221,7 @@ pub fn start(desk:Arc<Desk>,cx:&mut App)->(Handle,Link){
                     (live.bar,live.menu,live.notes.values().copied().collect::<Vec<_>>())};
                 let mut busy=false;
                 if let Some(w)=menu{busy|=w.update(cx,|menu,_,c|{native::hide(menu.hwnd);menu.end(c);}).is_err();}
-                if let Some(w)=bar{busy|=w.update(cx,|bar,_,_|native::hide(bar.hwnd)).is_err();}
+                if let Some(w)=bar{busy|=w.update(cx,|bar,_,_|bar.hide()).is_err();}
                 for w in notes{busy|=w.update(cx,|note,_,c|note.hide(c)).is_err();}
                 if !busy{
                     // Do not publish an older hidden state over a new Show.
@@ -323,10 +326,12 @@ impl Controller{
                     let drag=api.clone();
                     let ready=native::install(hwnd,native::Role::Bar,move|frame|notify.send(Command::BarFrame(frame)),
                         move||drag.send(Command::DismissMenu(0,false))).is_ok() && native::set_bounds(hwnd,rect);
+                    let contact=api.clone();
+                    if ready{native::watch_bar(hwnd,move||contact.send(Command::BarContact));}
                     let close=api.clone();
-                    win.on_window_should_close(cx,move|_,_|{close.send(Command::HideAll);false});
+                    win.on_window_should_close(cx,move|_,_|{close.send(Command::BarFold(true));false});
                     win.bounds_changed(cx);
-                    Bar::new(if ready{hwnd}else{0},api,data,cx)
+                    Bar::new(if ready{hwnd}else{0},rect,api,data,cx)
                 })
             }).await?;
             if bar.update(cx,|view,w,_|{if view.hwnd==0{w.remove_window();false}else{true}})?{
@@ -336,9 +341,10 @@ impl Controller{
         self.refresh_bar(cx);
         if let Some(bar)=self.bar.filter(|_|self.mode==Visibility::Expanded && self.eager()){
             let _=bar.update(cx,|view,w,c|{
-                native::top(view.hwnd,true);
-                native::show(view.hwnd,focus);
-                if focus{view.focus(w,c);}
+                if !native::is_topmost(view.hwnd){native::top(view.hwnd,true);}
+                let activate=focus&&!view.mode().folded();
+                native::show(view.hwnd,activate);
+                if activate{view.focus(w,c);}
             });
         }
         Ok(())
@@ -349,9 +355,8 @@ impl Controller{
         let screens=rolan_platform_windows::monitors::enumerate();
         let Some(screen)=self.bar_screen.as_deref().and_then(|key|screens.by_key(key)).or_else(||screens.primary())else{return;};
         let _=bar.update(cx,|root,w,c|{
-            native::set_bounds(root.hwnd,native::place_bar(screen,self.prefs.bar_frames.get(&screen.key),native::BAR_HEIGHT));
+            root.set_frame(native::place_bar(screen,self.prefs.bar_frames.get(&screen.key),native::BAR_HEIGHT),w,c);
             root.appearance(native::high_contrast(),native::transparency(),w,c);
-            w.bounds_changed(c);c.notify();
         });
         self.layout_menu(0,&screens,cx);
     }
@@ -371,17 +376,23 @@ impl Controller{
 
     fn dismiss_menu(&mut self,serial:u64,focus:bool,cx:&mut AsyncApp){
         if serial!=0 && serial!=self.menu_serial{return;}
-        self.anchor=None;
+        let was_open=self.anchor.take().is_some();
         if let Some(menu)=self.menu{let _=menu.update(cx,|root,_,c|{native::hide(root.hwnd);root.end(c);});}
-        if focus && self.handle.shown(){
-            if let Some(bar)=self.bar{let _=bar.update(cx,|root,w,c|{native::show(root.hwnd,true);root.focus(w,c);});}
+        if let Some(bar)=self.bar{
+            let _=bar.update(cx,|root,w,c|{
+                if focus && self.handle.shown() && !root.mode().folded(){
+                    native::show(root.hwnd,true);root.focus(w,c);
+                }
+                if was_open{root.contact(self.prefs.auto_collapse_bar,c);}
+            });
         }
     }
 
     async fn open_menu(&mut self,pane:Pane,anchor:Rect,cx:&mut AsyncApp)->Result<()>{
         if !self.eager(){return Ok(());}
         let Some(bar)=self.bar else{return Ok(());};
-        let owner=bar.update(cx,|root,_,_|root.hwnd)?;
+        let owner=bar.update(cx,|root,_,_|{root.stop_leave();if root.mode().folded(){0}else{root.hwnd}})?;
+        if owner==0{return Ok(());}
         if self.menu.is_none(){
             let data=self.data.state.clone();
             let api=self.handle.clone();
@@ -585,7 +596,7 @@ impl Controller{
         if demand==HIDDEN {
             self.mode=Visibility::Hidden;
             self.dismiss_menu(0,false,cx);
-            if let Some(bar)=self.bar{let _=bar.update(cx,|root,_,_|native::hide(root.hwnd));}
+            if let Some(bar)=self.bar{let _=bar.update(cx,|root,_,_|root.hide());}
             self.reconcile(None,cx).await;
             return Ok(());
         }
@@ -693,6 +704,30 @@ impl Controller{
             }
             Command::Resume=>{self.frozen=false;self.hold_all_edits(false,cx);}
             Command::Show|Command::Toggle|Command::HideAll=>unreachable!("separate visibility mailbox"),
+            Command::BarFold(fold)=>{
+                if !self.eager(){return Ok(());}
+                self.dismiss_menu(0,false,cx);
+                if let Some(bar)=self.bar{
+                    bar.update(cx,|root,w,c|root.change_mode(if fold{BarMode::Manual}else{BarMode::Expanded},w,c))?;
+                    if self.prefs.bar_manually_collapsed!=fold{
+                        let mut next=self.prefs.clone();next.bar_manually_collapsed=fold;
+                        self.save_prefs(next,false,cx).await?;
+                    }
+                }
+            }
+            Command::BarContact=>{
+                if let Some(bar)=self.bar{
+                    let auto=self.eager()&&self.prefs.auto_collapse_bar&&self.anchor.is_none();
+                    let _=bar.update(cx,|root,_,c|root.contact(auto,c));
+                }
+            }
+            Command::BarIdle(epoch)=>{
+                if self.eager()&&self.prefs.auto_collapse_bar&&self.anchor.is_none(){
+                    if let Some(bar)=self.bar{
+                        let _=bar.update(cx,|root,w,c|if root.may_fold(epoch){root.change_mode(BarMode::Automatic,w,c);});
+                    }
+                }
+            }
             Command::Flyout(pane,anchor)=>self.open_menu(pane,anchor,cx).await?,
             Command::MenuLayout(serial)=>self.layout_menu(serial,&rolan_platform_windows::monitors::enumerate(),cx),
             Command::DismissMenu(serial,focus)=>self.dismiss_menu(serial,focus,cx),
@@ -711,19 +746,26 @@ impl Controller{
             Command::CancelPreview(lease)=>{
                 if self.preview.is_some_and(|p|p.lease==lease){self.preview=None;self.opacity(cx);}
             }
-            Command::Settings{enabled,login,hotkey,opacity,lease,revision}=>{
+            Command::Settings{enabled,login,hotkey,opacity,auto_collapse_bar,lease,revision}=>{
                 if revision!=self.pref_revision || self.preview.is_some_and(|p|p.lease>lease){
                     self.error=Some("另一处已更新便签设置；请使用当前值重新保存。".into());
                     return Ok(());
                 }
                 let mut next=self.prefs.clone();
                 next.enabled=enabled;next.login=login;next.hotkey=hotkey;next.opacity=opacity;
+                next.auto_collapse_bar=auto_collapse_bar;
                 match self.save_prefs(next,true,cx).await{
                     Ok(())=>{
                         self.error=Some("便签设置已保存。".into());
                         self.pref_revision=self.pref_revision.wrapping_add(1);
                         self.preview_epoch=self.preview_epoch.max(lease).saturating_add(1);
                         self.preview=None;self.opacity(cx);
+                        if let Some(bar)=self.bar{
+                            if !auto_collapse_bar{let _=bar.update(cx,|root,w,c|{
+                                root.stop_leave();
+                                if root.mode()==BarMode::Automatic{root.change_mode(BarMode::Expanded,w,c);}
+                            });}
+                        }
                         if enabled && self.mode==Visibility::Expanded && self.eager(){self.ensure_workspace(cx).await?;}
                         if !enabled && self.handle.shown(){self.handle.send(Command::HideAll);}
                         self.reconcile(None,cx).await;

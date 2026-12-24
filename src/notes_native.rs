@@ -9,7 +9,7 @@ use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
     Graphics::{Dwm::DwmIsCompositionEnabled, Gdi::{ClientToScreen,ScreenToClient}},
     System::Threading::GetCurrentThreadId,
-    UI::{HiDpi::GetDpiForWindow, Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass}, WindowsAndMessaging::*},
+    UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::{GetCapture,TrackMouseEvent,TRACKMOUSEEVENT,TME_LEAVE,TME_NONCLIENT}, Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass}, WindowsAndMessaging::*},
 };
 
 use super::prefs::Frame;
@@ -39,12 +39,21 @@ impl Caption {
     }
 }
 
+struct BarContact {
+    change: Rc<dyn Fn()>,
+    zone: u8,
+    inside: bool,
+    moving: bool,
+    folded: bool,
+}
+
 struct Surface {
     role: Role,
     painted: Option<Caption>,
     changed: Rc<dyn Fn(Frame)>,
     moving: Rc<dyn Fn()>,
     observed:u32,
+    bar:Option<BarContact>,
 }
 thread_local! {
     static SURFACES: RefCell<HashMap<u64, Surface>> = RefCell::new(HashMap::new());
@@ -91,7 +100,7 @@ pub fn install(raw: u64, role: Role, moved: impl Fn(Frame) + 'static, moving:imp
         let cleaned = style & !((WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_POPUP | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU) as isize);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SURFACES.with_borrow_mut(|surfaces| {
-            surfaces.insert(raw, Surface { role, painted: None, changed: Rc::new(moved),moving:Rc::new(moving),observed:0 });
+            surfaces.insert(raw, Surface { role, painted: None, changed: Rc::new(moved),moving:Rc::new(moving),observed:0,bar:None });
         });
         if SetWindowSubclass(hwnd, Some(proc), SUBCLASS, 0) == 0 {
             SURFACES.with_borrow_mut(|surfaces| { surfaces.remove(&raw); });
@@ -104,6 +113,77 @@ pub fn install(raw: u64, role: Role, moved: impl Fn(Frame) + 'static, moving:imp
             "系统未接受便签窗口边框");
     }
     Ok(())
+}
+
+pub fn watch_bar(raw:u64,change:impl Fn()+'static){
+    SURFACES.with_borrow_mut(|s|if let Some(surface)=s.get_mut(&raw).filter(|s|s.role==Role::Bar){
+        surface.bar=Some(BarContact{change:Rc::new(change),zone:0,inside:false,moving:false,folded:false});
+    });
+}
+
+pub fn bar_folded(raw:u64,folded:bool){
+    SURFACES.with_borrow_mut(|s|if let Some(surface)=s.get_mut(&raw){
+        if let Some(bar)=surface.bar.as_mut(){bar.folded=folded;}
+        surface.painted=None;
+    });
+}
+
+fn cursor_in(raw:u64)->bool{
+    let mut cursor=POINT::default();
+    unsafe{GetPhysicalCursorPos(&mut cursor)!=0}.then(||actual(raw))
+        .flatten().is_some_and(|rect|rect.contains(cursor.x,cursor.y))
+}
+
+// Terminal checks, not a poll. Read the actual pointer and capture again just
+// before an expired leave can fold the HWND.
+pub fn bar_busy(raw:u64)->bool{
+    !visible(raw)||cursor_in(raw)||unsafe{GetCapture()==raw as HWND}||
+        SURFACES.with_borrow(|s|s.get(&raw).and_then(|s|s.bar.as_ref()).is_some_and(|b|b.moving))
+}
+
+pub fn bar_tab(raw:u64,expanded:Rect)->Rect{
+    let dpi=unsafe{GetDpiForWindow(raw as HWND)}.max(96);
+    let width=((132*dpi).div_ceil(96)as i32).min(expanded.width());
+    let height=((30*dpi).div_ceil(96)as i32).min(expanded.height());
+    Rect::from_size(expanded.left+(expanded.width()-width)/2,expanded.top,width,height)
+}
+
+fn bar_message(hwnd:HWND,msg:u32,w:WPARAM){
+    let raw=hwnd as u64;
+    let mut track=0;
+    let mut signal=false;
+    let in_rect=matches!(msg,WM_MOUSELEAVE|WM_NCMOUSELEAVE|WM_EXITSIZEMOVE|WM_CAPTURECHANGED)&&cursor_in(raw);
+    let callback=SURFACES.with_borrow_mut(|s|{
+        let b=s.get_mut(&raw)?.bar.as_mut()?;
+        match msg{
+            WM_MOUSEMOVE|WM_NCMOUSEMOVE=>{
+                let zone=if msg==WM_MOUSEMOVE{1}else{2};
+                if b.zone!=zone{b.zone=zone;track=zone;}
+                if !b.inside{b.inside=true;signal=true;}
+            }
+            WM_MOUSELEAVE|WM_NCMOUSELEAVE=>{
+                let zone=if msg==WM_MOUSELEAVE{1}else{2};
+                if b.zone==zone{b.zone=0;}
+                // A transition between HTCAPTION and a client button is
+                // not departure from the Bar itself.
+                if b.inside&&!in_rect{b.inside=false;signal=true;}
+            }
+            WM_ENTERSIZEMOVE=>{b.moving=true;signal=true;}
+            WM_EXITSIZEMOVE=>{b.moving=false;b.inside=in_rect;signal=true;}
+            WM_CAPTURECHANGED if !in_rect=>{b.inside=false;signal=true;}
+            WM_SHOWWINDOW if w==0=>{b.zone=0;b.inside=false;b.moving=false;}
+            _=>{}
+        }
+        signal.then(||b.change.clone())
+    });
+    if track!=0{
+        let mut request=TRACKMOUSEEVENT{cbSize:std::mem::size_of::<TRACKMOUSEEVENT>()as u32,
+            dwFlags:TME_LEAVE|if track==2{TME_NONCLIENT}else{0},hwndTrack:hwnd,dwHoverTime:0};
+        if unsafe{TrackMouseEvent(&mut request)}==0{
+            SURFACES.with_borrow_mut(|s|if let Some(b)=s.get_mut(&raw).and_then(|s|s.bar.as_mut()){b.zone=0;});
+        }
+    }
+    if let Some(change)=callback{change();}
 }
 
 fn pixels(bounds:Bounds<Pixels>,dpi:u32)->Rect{
@@ -186,6 +266,8 @@ pub fn publish_fixture(hwnd:u64,value:u32){
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usize, _: usize) -> isize {
     unsafe {
+        if matches!(msg,WM_MOUSEMOVE|WM_NCMOUSEMOVE|WM_MOUSELEAVE|WM_NCMOUSELEAVE|
+            WM_ENTERSIZEMOVE|WM_EXITSIZEMOVE|WM_SHOWWINDOW|WM_CAPTURECHANGED){bar_message(hwnd,msg,w);}
         match msg {
             CI_OBSERVATION if w==0 && l==0 && fixture_opt_in()=>{
                 return SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).map_or(0,|surface|surface.observed))as isize;
@@ -198,8 +280,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usi
             WM_NCHITTEST => {
                 let (x,y) = screen_coords(l);
                 let dpi = GetDpiForWindow(hwnd);
-                let info = SURFACES.with_borrow(|s| s.get(&(hwnd as u64)).map(|s| (s.role,s.painted)));
-                if let Some((role, painted)) = info {
+                let info = SURFACES.with_borrow(|s| s.get(&(hwnd as u64)).map(|s| (s.role,s.painted,s.bar.as_ref().is_some_and(|b|b.folded))));
+                if let Some((role, painted, folded)) = info {
                     // A right/bottom drag edge can never eat a painted title button.
                     let mut r = RECT::default();
                     if role == Role::Note && GetWindowRect(hwnd, &mut r) != 0 {
@@ -223,7 +305,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usi
                     let mut point = POINT { x,y };
                     let mut client = RECT::default();
                     if ScreenToClient(hwnd, &mut point) != 0 && GetClientRect(hwnd, &mut client) != 0 {
-                        if role!=Role::Menu && painted.is_some_and(|paint|
+                        if role!=Role::Menu && !folded && painted.is_some_and(|paint|
                             paint.dpi==dpi && paint.width==client.right && paint.height==client.bottom && paint.drag(role,point.x,point.y)) {
                             return HTCAPTION as isize;
                         }
