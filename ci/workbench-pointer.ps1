@@ -441,27 +441,32 @@ public static class PaColdPointer {
     public static string NotesObserverProof(string directory){
         string original=Path.Combine(directory,"observer-current.txt");
         string next=Path.Combine(directory,"observer-next.txt");
-        File.WriteAllText(original,"old");File.WriteAllText(next,"new");
-        bool ordinaryReaderBlocks=false;
+        bool[] blocked=new bool[2];
         try{
-            using(var held=new FileStream(original,FileMode.Open,FileAccess.Read,FileShare.Read)){
-                try{ File.Move(next,original,true); }
-                catch(IOException error){
-                    int reason=error.HResult&65535;
-                    if(reason!=5 && reason!=32 && reason!=33)throw;
-                    ordinaryReaderBlocks=true;
+            for(int pass=0;pass<2;pass++){
+                File.WriteAllText(original,"old");File.WriteAllText(next,"new");
+                FileShare share=pass==0?FileShare.Read:FileShare.ReadWrite|FileShare.Delete;
+                using(var held=new FileStream(original,FileMode.Open,FileAccess.Read,share))
+                using(var reader=new StreamReader(held)){
+                    try { File.Move(next,original,true); }
+                    catch(Exception error) when(error is IOException || error is UnauthorizedAccessException){
+                        int reason=error.HResult&65535;
+                        if(reason!=5&&reason!=32&&reason!=33)throw;
+                        blocked[pass]=true;
+                    }
+                    if(reader.ReadToEnd()!="old")throw new InvalidOperationException("open snapshot was modified during replacement");
+                    if(!blocked[pass] && ReadNotesFixture(original)!="new")
+                        throw new InvalidOperationException("shared observation did not open the new pathname");
                 }
+                // Legacy Windows rename semantics can reject replacement
+                // even when delete-sharing is requested. We never require
+                // overriding an existing reader/user's sharing rights.
+                if(blocked[pass])File.Move(next,original,true);
+                if(ReadNotesFixture(original)!="new")
+                    throw new InvalidOperationException("atomic replacement after observer release did not commit the new bytes");
             }
-            // The shared observer must allow replacement and both the
-            // original still-open snapshot and the new pathname read.
-            File.WriteAllText(original,"old");File.WriteAllText(next,"new");
-            using(var held=new FileStream(original,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete))
-            using(var reader=new StreamReader(held)){
-                File.Move(next,original,true);
-                if(reader.ReadToEnd()!="old" || ReadNotesFixture(original)!="new")
-                    throw new InvalidOperationException("delete-sharing observer did not preserve atomic old/new snapshots");
-            }
-            return "default read blocks replace="+ordinaryReaderBlocks+"; delete-shared observer permits replace, old/new snapshots verified";
+            return "ordinary reader blocks="+blocked[0]+"; delete-shared reader blocks="+blocked[1]+
+                "; atomic old/new snapshots and replace after observer release verified";
         }finally{
             if(File.Exists(next))File.Delete(next);
             if(File.Exists(original))File.Delete(original);
@@ -1498,6 +1503,9 @@ function Notes-Hotkey {
 function Notes-State([uint32]$Id,[IntPtr]$Hwnd){
     return [PaColdPointer]::Request($Id,$Hwnd,0x83d3,[IntPtr]::Zero).ToUInt64()
 }
+function Notes-Durable([uint32]$Id,[IntPtr]$Hwnd){
+    return ((Notes-State $Id $Hwnd) -band 0x400000) -ne 0
+}
 function Test-Notes([string]$Exe) {
     Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
     $notesFixture = New-Fixture 'candidate-notes' $false
@@ -1678,7 +1686,7 @@ build(96,64,[211,67,131],sys.argv[2])
         $saveRect=(Find-AccessibleControl $popup '保存设置').Current.BoundingRectangle
         Click-AccessibleControl $id $popup '保存设置'
         try {
-            Confirm-Condition { ([PaColdPointer]::ReadNotesFixture($prefs) | ConvertFrom-Json).opacity -eq 85 } 'Global opacity did not persist in the one preferences file'
+            Confirm-Condition { (((Notes-State $id $popup) -shr 16) -band 255) -eq 85 -and ([PaColdPointer]::ReadNotesFixture($prefs) | ConvertFrom-Json).opacity -eq 85 } 'Global opacity did not persist in the one preferences file'
         }catch{
             $saveAfter=Notes-State $id $popup
             $afterControl=Find-AccessibleControl $popup '保存设置'
@@ -1695,9 +1703,9 @@ build(96,64,[211,67,131],sys.argv[2])
         [PaColdPointer]::NotesClick($id,$fixedH,32,108)
         Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $fixedH } 'Editing did not take native focus'
         [PaColdPointer]::Key(0x2e,$true);[PaColdPointer]::Key(0x2e,$false)
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($md) -ceq "first`n`nlast" } 'Delete did not remove exactly the entire image reference'
+        Confirm-Condition { (Notes-Durable $id $fixedH) -and [PaColdPointer]::ReadNotesFixture($md) -ceq "first`n`nlast" } 'Delete did not remove exactly the entire image reference'
         [PaColdPointer]::Key(0xa2,$true);[PaColdPointer]::Key(0x5a,$true);[PaColdPointer]::Key(0x5a,$false);[PaColdPointer]::Key(0xa2,$false)
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($md) -ceq $before } 'Undo did not restore the original image reference'
+        Confirm-Condition { (Notes-Durable $id $fixedH) -and [PaColdPointer]::ReadNotesFixture($md) -ceq $before } 'Undo did not restore the original image reference'
         if ((Get-FileHash -LiteralPath $pic -Algorithm SHA256).Hash -cne $hash){throw 'Image editing modified the original asset'}
 
         Notes-Hotkey
@@ -1711,7 +1719,7 @@ build(96,64,[211,67,131],sys.argv[2])
         [PaColdPointer]::TypeNotesWitness($id,$fixedH)
         Confirm-Condition { ((Notes-State $id $fixedH) -band 0x700) -eq 0x700 } 'Completing Markdown hid syntax while the caret was in the edited source node'
         Note ('NOTES EDIT PROBE: first verified typed Markdown paint after a warm reveal {0:N1} ms, includes synthetic mouse/key workflow and observer; not physical first-frame latency' -f $editClock.Elapsed.TotalMilliseconds)
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($md).EndsWith("last`n**BoldProbe**") } 'Typed Markdown was not persisted verbatim'
+        Confirm-Condition { (Notes-Durable $id $fixedH) -and [PaColdPointer]::ReadNotesFixture($md).EndsWith("last`n**BoldProbe**") } 'Typed Markdown was not persisted verbatim'
         [PaColdPointer]::NotesClick($id,$fixedH,28,56)
         Confirm-Condition { ((Notes-State $id $fixedH) -band 0x700) -eq 0x500 } 'Leaving the active node did not render its formatting'
         Note 'NOTES INPUT: typed Markdown markers visible at caret, then rendered after a real click elsewhere; original image Delete/Undo still passed'
@@ -1733,12 +1741,12 @@ build(96,64,[211,67,131],sys.argv[2])
         Confirm-Condition { [PaColdPointer]::Pinned($id,$fixedH) } 'Pin icon did not restore topmost'
         Click-AccessibleControl $id $fixedH '关闭便签'
         Confirm-Condition { ![PaColdPointer]::IsWindowVisible($fixedH) } 'Close icon did not hide its own note'
-        $saved=Get-Content -LiteralPath $index -Raw | ConvertFrom-Json -AsHashtable
+        $saved=[PaColdPointer]::ReadNotesFixture($index) | ConvertFrom-Json -AsHashtable
         if ($saved.notes[$fixed].open -or !$saved.notes[$fixed].pinned -or !(Test-Path -LiteralPath $md)){
             throw 'Close deleted the note or its pin preference'
         }
         Click-AccessibleControl $id $bar '新建便签'
-        Confirm-Condition { (Get-Content -LiteralPath $index -Raw | ConvertFrom-Json -AsHashtable).notes.Count -eq 501 } 'The new icon did not create one note'
+        Confirm-Condition { ([PaColdPointer]::ReadNotesFixture($index) | ConvertFrom-Json -AsHashtable).notes.Count -eq 501 } 'The new icon did not create one note'
         Click-AccessibleControl $id $bar '收起便签工具栏'
         Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 1 -and @([PaColdPointer]::Notes($id)).Count -eq 3 } 'Bar collapse changed an existing paper'
         Notes-Hotkey
@@ -1861,7 +1869,7 @@ make(3840,2160,[33,172,217,255],sys.argv[2])
         $restoreTime=$timer.Elapsed.TotalMilliseconds
         Confirm-Condition { [PaColdPointer]::PaperColour($id,$paper,72,119,201) } 'The screenshot did not actually paint its captured source colour on the same paper'
         $smallPaint=$timer.Elapsed.TotalMilliseconds
-        Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 1 } 'Completed real screen selection did not persist one image'
+        Confirm-Condition { (Notes-Durable $id $paper) -and @(Notes-CaptureReferences $doc).Count -eq 1 } 'Completed real screen selection did not persist one image'
         $clip=@(Notes-CaptureReferences $doc)[0]
         $w=$to.X-$from.X;$h=$to.Y-$from.Y
         & python (Join-Path $PSScriptRoot 'screenshot-pixels.py') (Join-Path $assets $clip) $w $h 12 12 72 119 201 255 ($w-12) 12 206 90 38 255 12 ($h-12) 112 213 59 255 ($w-12) ($h-12) 155 78 181 255
@@ -1894,7 +1902,7 @@ make(3840,2160,[33,172,217,255],sys.argv[2])
 
         [PaColdPointer]::ProvideClipboard($pattern.Hwnd,'png',$bytes,'')
         Notes-PasteAtEnd $id $paper
-        Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 2 } 'Normal Ctrl+V did not accept a copied PNG'
+        Confirm-Condition { (Notes-Durable $id $paper) -and @(Notes-CaptureReferences $doc).Count -eq 2 } 'Normal Ctrl+V did not accept a copied PNG'
         $nativePng=@(Notes-CaptureReferences $doc)[-1]
         if((Get-FileHash -LiteralPath (Join-Path $assets $nativePng) -Algorithm SHA256).Hash -cne $sourceHash){
             throw 'Clipboard did not choose the actual original PNG ahead of the competing DIB'
@@ -1902,27 +1910,27 @@ make(3840,2160,[33,172,217,255],sys.argv[2])
         $count=@(Get-ChildItem -LiteralPath $assets -File).Count
         [PaColdPointer]::ProvideClipboard($pattern.Hwnd,'file',$null,$testPng)
         Notes-PasteAtEnd $id $paper
-        Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 3 } 'Real CF_HDROP clipboard paste did not import the chosen PNG file'
+        Confirm-Condition { (Notes-Durable $id $paper) -and @(Notes-CaptureReferences $doc).Count -eq 3 } 'Real CF_HDROP clipboard paste did not import the chosen PNG file'
         if(@(Notes-CaptureReferences $doc)[-1] -ne $nativePng -or @(Get-ChildItem -LiteralPath $assets -File).Count -ne $count){
             throw 'Same bytes from clipboard/file did not reuse the workspace attachment'
         }
         [PaColdPointer]::ProvideClipboard($pattern.Hwnd,'v5',$null,'')
         Notes-PasteAtEnd $id $paper
-        Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 4 } 'Real Ctrl+V did not read Windows CF_DIBV5'
+        Confirm-Condition { (Notes-Durable $id $paper) -and @(Notes-CaptureReferences $doc).Count -eq 4 } 'Real Ctrl+V did not read Windows CF_DIBV5'
         $v5=@(Notes-CaptureReferences $doc)[-1]
         & python (Join-Path $PSScriptRoot 'screenshot-pixels.py') (Join-Path $assets $v5) 2 1 0 0 132 67 23 73 1 0 140 90 31 191
         if ($LASTEXITCODE -ne 0) { throw 'CF_DIBV5 explicit partial alpha or RGB was lost' }
 
         [PaColdPointer]::ProvideClipboard($pattern.Hwnd,'dib',$null,'')
         Notes-PasteAtEnd $id $paper
-        Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 5 } 'Real Ctrl+V did not receive an ordinary CF_DIB'
+        Confirm-Condition { (Notes-Durable $id $paper) -and @(Notes-CaptureReferences $doc).Count -eq 5 } 'Real Ctrl+V did not receive an ordinary CF_DIB'
         $dib=@(Notes-CaptureReferences $doc)[-1]
         & python (Join-Path $PSScriptRoot 'screenshot-pixels.py') (Join-Path $assets $dib) 2 1 0 0 156 86 16 255 1 0 23 72 182 255
         if ($LASTEXITCODE -ne 0) { throw '24-bit DIB padding or opaque alpha was misinterpreted' }
 
         [PaColdPointer]::ProvideClipboard($pattern.Hwnd,'text',$null,'plain clipboard text')
         Notes-PasteAtEnd $id $paper
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc).EndsWith('plain clipboard text') } 'Explicit native paste broke plain text'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc).EndsWith('plain clipboard text') } 'Explicit native paste broke plain text'
         Note 'SCREEN CLIPBOARD: actual Ctrl+V PNG-first original bytes, CF_HDROP dedup, DIBV5 alpha, DIB opaque, and ordinary Unicode text verified.'
 
         $beforeFailure=[PaColdPointer]::ReadNotesFixture($doc)
@@ -1947,7 +1955,7 @@ make(3840,2160,[33,172,217,255],sys.argv[2])
             throw
         }
         $bigPaint=$timer.Elapsed.TotalMilliseconds
-        Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 6 } '4K clipboard image did not persist its reference'
+        Confirm-Condition { (Notes-Durable $id $paper) -and @(Notes-CaptureReferences $doc).Count -eq 6 } '4K clipboard image did not persist its reference'
         Note ('SCREEN 4K: one warm clipboard/input workflow to sampled visible thumbnail {0:N1} ms, incl. pointer, key and observer; not physical screen-capture P95' -f $bigPaint)
         $saved=[PaColdPointer]::ReadNotesFixture($doc)
         $app.Kill();$null=$app.WaitForExit(4000);$app.Dispose()
@@ -2020,10 +2028,10 @@ function Test-NotesEditingAndBar([string]$Exe){
         [PaColdPointer]::NotesSpecial($id,$paper,'end')
         [PaColdPointer]::NotesSpecial($id,$paper,'select-left')
         [PaColdPointer]::NotesSpecial($id,$paper,'tab')
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq ('Q'+$tab) -and ((Notes-State $id $paper) -band 0x12000) -eq 0x12000 } 'Tab was not one byte replacing selection, with a visible tab advance and editor focus retained'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq ('Q'+$tab) -and ((Notes-State $id $paper) -band 0x12000) -eq 0x12000 } 'Tab was not one byte replacing selection, with a visible tab advance and editor focus retained'
         [PaColdPointer]::NotesSpecial($id,$paper,'undo')
         try {
-            Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq 'QR' } 'One undo did not restore the Tab selection and source'
+            Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq 'QR' } 'One undo did not restore the Tab selection and source'
         }catch{
             Note "NOTES KEYS UNDO EVIDENCE: state=$(Notes-State $id $paper) synthetic-source=$([PaColdPointer]::ReadNotesFixture($doc)) foreground=$([PaColdPointer]::GetForegroundWindow() -eq $paper)"
             throw
@@ -2035,9 +2043,9 @@ function Test-NotesEditingAndBar([string]$Exe){
         [PaColdPointer]::NotesTyping($id,$paper,'ListTwo')
         [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
         $lists='QR'+$nl+'1. ListOne'+$nl+'2. ListTwo'+$nl
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq ($lists+'3. ') } 'Physical Enter did not increment the ordered list'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq ($lists+'3. ') } 'Physical Enter did not increment the ordered list'
         [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq $lists } 'Physical Enter on the empty ordered item did not exit the list'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $lists } 'Physical Enter on the empty ordered item did not exit the list'
         [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
         # CommonMark treats a blank line alone as a loose continuation
         # of the first list. Type a real paragraph to start a second list.
@@ -2046,19 +2054,19 @@ function Test-NotesEditingAndBar([string]$Exe){
         $tasks=$lists+$nl+'Tasks'+$nl
         [PaColdPointer]::NotesTyping($id,$paper,'[] 1.')
         [PaColdPointer]::Key(0x20,$true);[PaColdPointer]::Key(0x20,$false)
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq ($tasks+'1. [ ] ') } 'Keyboard shorthand did not produce canonical numbered task source'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq ($tasks+'1. [ ] ') } 'Keyboard shorthand did not produce canonical numbered task source'
         [PaColdPointer]::NotesSpecial($id,$paper,'undo')
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq ($tasks+'[] 1.') } 'One undo did not reverse just the shortcut'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq ($tasks+'[] 1.') } 'One undo did not reverse just the shortcut'
         [PaColdPointer]::Key(0x20,$true);[PaColdPointer]::Key(0x20,$false)
         [PaColdPointer]::NotesTyping($id,$paper,'TaskOne')
         Confirm-Condition { ((Notes-State $id $paper) -band 0xc000) -eq 0x4000 } 'Active numbered task did not retain source-node editing with its checkbox control'
         [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
         [PaColdPointer]::NotesTyping($id,$paper,'TaskTwo')
         $taskText=$tasks+'1. [ ] TaskOne'+$nl+'2. [ ] TaskTwo'
-        try { Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq $taskText } 'Numbered task source failed to continue' }catch{ Note ('NOTES KEYS EVIDENCE: fixture source tail '+((([PaColdPointer]::ReadNotesFixture($doc) -split [char]10)|Select-Object -Last 5) -join '|'));throw }
+        try { Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $taskText } 'Numbered task source failed to continue' }catch{ Note ('NOTES KEYS EVIDENCE: fixture source tail '+((([PaColdPointer]::ReadNotesFixture($doc) -split [char]10)|Select-Object -Last 5) -join '|'));throw }
         Confirm-Condition { ((Notes-State $id $paper) -band 0xc000) -eq 0x8000 } 'Inactive checkbox did not render'
         [PaColdPointer]::NotesSpecial($id,$paper,'back-tab')
-        Confirm-Condition { ((Notes-State $id $paper) -band 0x2000) -eq 0 -and [PaColdPointer]::GetForegroundWindow() -eq $paper -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $taskText } 'Shift+Tab did not navigate focus without inserting or changing the note'
+        Confirm-Condition { (Notes-Durable $id $paper) -and ((Notes-State $id $paper) -band 0x2000) -eq 0 -and [PaColdPointer]::GetForegroundWindow() -eq $paper -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $taskText } 'Shift+Tab did not navigate focus without inserting or changing the note'
         [PaColdPointer]::NotesClick($id,$paper,28,61)
         [PaColdPointer]::NotesSpecial($id,$paper,'end')
         [PaColdPointer]::NotesSpecial($id,$paper,'literal-enter')
@@ -2072,7 +2080,7 @@ function Test-NotesEditingAndBar([string]$Exe){
         [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
         [PaColdPointer]::NotesTyping($id,$paper,$fence)
         $final=$taskText+$nl+$nl+$fence+'text'+$nl+'[] 1. '+$nl+'1. code'+$nl+$fence
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq $final } 'Shift+Enter or fenced source acquired unexpected list formatting'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $final } 'Shift+Enter or fenced source acquired unexpected list formatting'
         Note 'NOTES KEYS PASS: actual Tab replaces selection with U+0009 and remains focused; one undo; actual Enter numbers tasks; active raw/inactive checkbox; Shift+Tab focus; literal fenced typing.'
 
         $originalFrame=[PaColdPointer]::Frame($bar)
@@ -2151,7 +2159,7 @@ function Test-NotesEditingAndBar([string]$Exe){
         $menu=Wait-Owned $app 'PA Work Tools · 便签菜单' $false $true
         Click-AccessibleControl $id $menu '工具栏自动收起：开'
         Click-AccessibleControl $id $menu '保存设置'
-        Confirm-Condition { ([PaColdPointer]::ReadNotesFixture($prefs) | ConvertFrom-Json).auto_collapse_bar -eq $false } 'Auto collapse setting did not persist'
+        Confirm-Condition { ((Notes-State $id $menu) -band 0x80000000L) -eq 0 -and ([PaColdPointer]::ReadNotesFixture($prefs) | ConvertFrom-Json).auto_collapse_bar -eq $false } 'Auto collapse setting did not persist'
         [PaColdPointer]::Key(0x1b,$true);[PaColdPointer]::Key(0x1b,$false)
         Confirm-Condition { ![PaColdPointer]::IsWindowVisible($menu) } 'Settings did not dismiss'
         [PaColdPointer]::NotesClick($id,$paper,28,61)
@@ -2223,7 +2231,7 @@ function Test-NotesTaskActions([string]$Exe){
         if($ink0 -lt 0){throw 'Cannot observe the isolated unchecked box'}
         $at=[PaColdPointer]::ClientPoint($id,$paper,($box.X+[int]($box.Width/2)),($box.Y+[int]($box.Height/2)))
         [PaColdPointer]::ClickOwnedPoint($id,$paper,$at)
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq $checked -and ((Notes-State $id $paper) -band 0xe0000) -eq 0xe0000 } 'Real checkbox click did not persist one checked marker and strike its body but not the marker'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $checked -and ((Notes-State $id $paper) -band 0xe0000) -eq 0xe0000 } 'Real checkbox click did not persist one checked marker and strike its body but not the marker'
         Confirm-Condition {
             $b=Notes-TaskBox $id $paper 0
             [PaColdPointer]::CheckboxInk($id,$paper,$b.X,$b.Y,$b.Width,$b.Height) -gt $ink0
@@ -2234,25 +2242,25 @@ function Test-NotesTaskActions([string]$Exe){
         # No caret reposition before Enter: the checkbox click must have
         # preserved the caret in the checked second item.
         [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq ($checked+$nl+'3. [ ] ') } 'Checked task Enter did not preserve the prior caret and continue as unchecked'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq ($checked+$nl+'3. [ ] ') } 'Checked task Enter did not preserve the prior caret and continue as unchecked'
         [PaColdPointer]::NotesSpecial($id,$paper,'undo')
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq $checked } 'Undo did not remove one complete task continuation'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $checked } 'Undo did not remove one complete task continuation'
         [PaColdPointer]::NotesSpecial($id,$paper,'undo')
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq $original -and ((Notes-State $id $paper) -band 0xe0000) -eq 0x80000 } 'One undo did not uncheck and remove the completion strike'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $original -and ((Notes-State $id $paper) -band 0xe0000) -eq 0x80000 } 'One undo did not uncheck and remove the completion strike'
         [PaColdPointer]::NotesSpecial($id,$paper,'redo')
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq $checked -and ((Notes-State $id $paper) -band 0xe0000) -eq 0xe0000 } 'Redo did not restore completion'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $checked -and ((Notes-State $id $paper) -band 0xe0000) -eq 0xe0000 } 'Redo did not restore completion'
         # Same hit path in full source mode, but the literal token is shown.
         Click-AccessibleControl $id $paper '查看原文'
         Confirm-Condition { $b=Notes-TaskBox $id $paper 0; $b.Width -gt 0 -and ((Notes-State $id $paper) -band 0x200000) -eq 0x200000 } 'Source mode did not expose the literal task marker'
         $literal=Notes-TaskBox $id $paper 0
         [PaColdPointer]::ClickOwnedPoint($id,$paper,[PaColdPointer]::ClientPoint($id,$paper,($literal.X+[int]($literal.Width/2)),($literal.Y+[int]($literal.Height/2))))
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq $original -and ((Notes-State $id $paper) -band 0xe0000) -eq 0x80000 } 'Literal source checkbox did not toggle its own Markdown marker'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $original -and ((Notes-State $id $paper) -band 0xe0000) -eq 0x80000 } 'Literal source checkbox did not toggle its own Markdown marker'
         Click-AccessibleControl $id $paper '查看原文'
         [PaColdPointer]::NotesSpecial($id,$paper,'end')
         [PaColdPointer]::NotesSpecial($id,$paper,'delete-line')
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq '1. [ ] **TodoOne**' } 'Physical Ctrl+D did not remove the entire last logical line and its preceding newline'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq '1. [ ] **TodoOne**' } 'Physical Ctrl+D did not remove the entire last logical line and its preceding newline'
         [PaColdPointer]::NotesSpecial($id,$paper,'undo')
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq $original } 'One undo did not restore the complete line deletion'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $original } 'One undo did not restore the complete line deletion'
         [PaColdPointer]::NotesSpecial($id,$paper,'back-tab')
         Confirm-Condition { ((Notes-State $id $paper) -band 0x2000) -eq 0 } 'Actual Shift+Tab did not leave the editor'
         [PaColdPointer]::NotesSpecial($id,$paper,'delete-line')
@@ -2262,7 +2270,7 @@ function Test-NotesTaskActions([string]$Exe){
         $menu=Wait-Owned $app 'PA Work Tools · 便签菜单' $false $true
         Click-AccessibleControl $id $menu 'Ctrl+D 删除整行：开'
         Click-AccessibleControl $id $menu '保存设置'
-        Confirm-Condition { ([PaColdPointer]::ReadNotesFixture($prefs) | ConvertFrom-Json).delete_line_hotkey -eq $false } 'Ctrl+D opt-out did not persist'
+        Confirm-Condition { ((Notes-State $id $menu) -band 0x40000000) -eq 0 -and ([PaColdPointer]::ReadNotesFixture($prefs) | ConvertFrom-Json).delete_line_hotkey -eq $false } 'Ctrl+D opt-out did not persist'
         [PaColdPointer]::Key(0x1b,$true);[PaColdPointer]::Key(0x1b,$false)
         Confirm-Condition { ![PaColdPointer]::IsWindowVisible($menu) } 'Settings did not dismiss'
         [PaColdPointer]::NotesClick($id,$paper,250,165)
@@ -2290,14 +2298,14 @@ function Test-NotesTaskActions([string]$Exe){
         $menu=Wait-Owned $app 'PA Work Tools · 便签菜单' $false $true
         Click-AccessibleControl $id $menu 'Ctrl+D 删除整行：关'
         Click-AccessibleControl $id $menu '保存设置'
-        Confirm-Condition { ([PaColdPointer]::ReadNotesFixture($prefs) | ConvertFrom-Json).delete_line_hotkey -eq $true } 'Ctrl+D did not re-enable'
+        Confirm-Condition { ((Notes-State $id $menu) -band 0x40000000) -ne 0 -and ([PaColdPointer]::ReadNotesFixture($prefs) | ConvertFrom-Json).delete_line_hotkey -eq $true } 'Ctrl+D did not re-enable'
         [PaColdPointer]::Key(0x1b,$true);[PaColdPointer]::Key(0x1b,$false)
         Confirm-Condition { ![PaColdPointer]::IsWindowVisible($menu) } 'Settings did not dismiss after re-enable'
         [PaColdPointer]::NotesClick($id,$paper,250,165)
         Confirm-Condition { ((Notes-State $id $paper) -band 0x102000) -eq 0x102000 } 'Re-enabled preference did not reach the live editor'
         [PaColdPointer]::NotesSpecial($id,$paper,'end')
         [PaColdPointer]::NotesSpecial($id,$paper,'delete-line')
-        Confirm-Condition { [PaColdPointer]::ReadNotesFixture($doc) -ceq '1. [ ] **TodoOne**' } 'Re-enabled actual Ctrl+D did not delete the line'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq '1. [ ] **TodoOne**' } 'Re-enabled actual Ctrl+D did not delete the line'
         Note "NOTES TASKS PASS: real $($box.Width)x$($box.Height) physical-pixel checkbox, DPI=$([PaColdPointer]::GetDpiForWindow($paper)), interior ink=$ink0->$ink1, marker/body render evidence, exact source toggling, retained caret, unchecked Enter, one-step undo/redo, Ctrl+D editor-only + persisted opt-out/restart/re-enable."
         return $true
     }finally{

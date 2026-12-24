@@ -610,7 +610,8 @@ impl Render for Flyout{
                     _=>0,
                 };
                 page|(u32::from(self.draft_opacity)<<8)|(u32::from(self.data.prefs.opacity)<<16)|
-                    (u32::from(self.fixture_save_clicks)<<24)|(result<<28)
+                    (u32::from(self.fixture_save_clicks)<<24)|(result<<28)|
+                    (u32::from(self.data.prefs.delete_line_hotkey)<<30)|(u32::from(self.data.prefs.auto_collapse_bar)<<31)
             }else{page | (u32::from(self.opened_group)<<4) | ((self.matches.len() as u32)<<8)};
             native::publish_fixture(self.hwnd,snapshot);
         }

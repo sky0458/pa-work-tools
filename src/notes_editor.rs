@@ -831,7 +831,9 @@ impl Render for NoteView{
                 | (u32::from(!active_task&&task_visible)<<15)
                 | (u32::from(self.projection.text.contains('\u{2003}'))<<16)
                 | (u32::from(complete)<<17)|(u32::from(struck)<<18)|(u32::from(marker_clear)<<19)
-                | (u32::from(self.delete_line_hotkey)<<20)|(u32::from(self.doc.raw)<<21);
+                | (u32::from(self.delete_line_hotkey)<<20)|(u32::from(self.doc.raw)<<21)
+                | (u32::from(!self.saving&&self.changed_since.is_none()&&!self.doc.composing()&&
+                    self.problem.is_none()&&self.doc.text()==self.persisted)<<22);
             native::publish_fixture(self.raw_hwnd,observed);
         }
         use native::Control::*;
