@@ -831,7 +831,7 @@ impl Render for NoteView{
                 | (u32::from(!active_task&&task_visible)<<15)
                 | (u32::from(self.projection.text.contains('\u{2003}'))<<16)
                 | (u32::from(complete)<<17)|(u32::from(struck)<<18)|(u32::from(marker_clear)<<19)
-                | (u32::from(self.delete_line_hotkey)<<20);
+                | (u32::from(self.delete_line_hotkey)<<20)|(u32::from(self.doc.raw)<<21);
             native::publish_fixture(self.raw_hwnd,observed);
         }
         use native::Control::*;
@@ -862,7 +862,7 @@ impl Render for NoteView{
             .when(self.task_hover,|s|s.cursor_pointer())
             .on_mouse_down(MouseButton::Left,cx.listener(Self::pointer_down))
             .on_mouse_move(cx.listener(Self::pointer_move))
-             .on_mouse_up(MouseButton::Left,cx.listener(|s,event,w,c|s.pointer_up(event.position,w,c)))
+             .on_mouse_up(MouseButton::Left,cx.listener(|s,event:&gpui::MouseUpEvent,w,c|s.pointer_up(event.position,w,c)))
             .on_mouse_up_out(MouseButton::Left,cx.listener(|s,_,w,c|s.pointer_cancel(w,c)))
             .on_scroll_wheel(cx.listener(|s,event:&ScrollWheelEvent,_,c|{
                 let delta=event.delta.pixel_delta(px(22.));

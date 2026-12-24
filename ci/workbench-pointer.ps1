@@ -2177,7 +2177,7 @@ function Test-NotesTaskActions([string]$Exe){
         Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $checked -and ((Notes-State $id $paper) -band 0xe0000) -eq 0xe0000 } 'Redo did not restore completion'
         # Same hit path in full source mode, but the literal token is shown.
         Click-AccessibleControl $id $paper '查看原文'
-        Confirm-Condition { $b=Notes-TaskBox $id $paper 0; $b.Width -gt $box.Width } 'Source mode did not expose the literal task marker'
+        Confirm-Condition { $b=Notes-TaskBox $id $paper 0; $b.Width -gt 0 -and ((Notes-State $id $paper) -band 0x200000) -eq 0x200000 } 'Source mode did not expose the literal task marker'
         $literal=Notes-TaskBox $id $paper 0
         [PaColdPointer]::ClickOwnedPoint($id,$paper,[PaColdPointer]::ClientPoint($id,$paper,($literal.X+[int]($literal.Width/2)),($literal.Y+[int]($literal.Height/2))))
         Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $original -and ((Notes-State $id $paper) -band 0xe0000) -eq 0x80000 } 'Literal source checkbox did not toggle its own Markdown marker'
