@@ -83,6 +83,7 @@ impl Bar {
         self.expanded=wide;
         let frame=if self.mode.folded(){native::bar_tab(self.hwnd,wide)}else{wide};
         if native::actual(self.hwnd)!=Some(frame){native::set_bounds(self.hwnd,frame);}
+        native::bar_geometry(self.hwnd);
         w.bounds_changed(c);c.notify();
     }
     pub fn change_mode(&mut self,next:BarMode,w:&mut Window,c:&mut Context<Self>){
@@ -92,7 +93,6 @@ impl Bar {
         self.mode=next;
         native::bar_folded(self.hwnd,next.folded());
         self.set_frame(self.expanded,w,c);
-        native::bar_geometry(self.hwnd);
     }
     pub fn contact(&mut self,enabled:bool,c:&mut Context<Self>){
         self.stop_leave();

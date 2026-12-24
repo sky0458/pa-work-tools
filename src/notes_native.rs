@@ -48,6 +48,7 @@ struct BarContact {
     folded: bool,
     reveal_armed:bool,
     reveal_pending:bool,
+    min_overrides:u8,
     leaves:u8,
     rearms:u8,
 }
@@ -124,7 +125,7 @@ pub fn install(raw: u64, role: Role, moved: impl Fn(Frame) + 'static, moving:imp
 
 pub fn watch_bar(raw:u64,change:impl Fn()+'static){
     SURFACES.with_borrow_mut(|s|if let Some(surface)=s.get_mut(&raw).filter(|s|s.role==Role::Bar){
-        surface.bar=Some(BarContact{change:Rc::new(change),zone:0,inside:false,moving:false,folded:false,reveal_armed:false,reveal_pending:false,leaves:0,rearms:0});
+        surface.bar=Some(BarContact{change:Rc::new(change),zone:0,inside:false,moving:false,folded:false,reveal_armed:false,reveal_pending:false,min_overrides:0,leaves:0,rearms:0});
     });
 }
 
@@ -163,11 +164,21 @@ pub fn bar_busy(raw:u64)->bool{
         SURFACES.with_borrow(|s|s.get(&raw).and_then(|s|s.bar.as_ref()).is_some_and(|b|b.moving))
 }
 
-pub fn bar_tab(raw:u64,expanded:Rect)->Rect{
-    let dpi=unsafe{GetDpiForWindow(raw as HWND)}.max(96);
+fn bar_tab_rect(expanded:Rect,dpi:u32)->Rect{
     let width=((104*dpi).div_ceil(96)as i32).min(expanded.width());
     let height=((11*dpi).div_ceil(96)as i32).min(expanded.height());
     Rect::from_size(expanded.left+(expanded.width()-width)/2,expanded.top,width,height)
+}
+pub fn bar_tab(raw:u64,expanded:Rect)->Rect{
+    let fallback=unsafe{GetDpiForWindow(raw as HWND)}.max(96);
+    // Normal collapse keeps its current monitor and avoids enumeration.
+    // A relocated folded Bar uses the destination monitor's scale, not
+    // the DPI of its old HWND before SetWindowPos processes DPI changes.
+    let dpi=if actual(raw).is_some_and(|r|r==expanded){fallback}else{
+        let (x,y)=expanded.center();
+        monitors::enumerate().from_point(x,y).map_or(fallback,|m|(m.scale*96.).round()as u32).max(96)
+    };
+    bar_tab_rect(expanded,dpi)
 }
 
 fn current_bar_zone(hwnd:HWND)->u8{
@@ -377,7 +388,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usi
             CI_BAR_CONTACT if w==0&&l==0&&fixture_opt_in()=>{
                 let bits=SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).and_then(|v|v.bar.as_ref()).map_or(0,|b|
                     u32::from(b.zone)|(u32::from(b.inside)<<2)|(u32::from(b.moving)<<3)|
-                    (u32::from(b.reveal_armed)<<6)|(u32::from(b.reveal_pending)<<7)|(u32::from(b.leaves)<<8)|(u32::from(b.rearms)<<16)));
+                    (u32::from(b.reveal_armed)<<6)|(u32::from(b.reveal_pending)<<7)|(u32::from(b.leaves)<<8)|(u32::from(b.rearms)<<16)|(u32::from(b.min_overrides)<<24)));
                 return (bits|(u32::from(cursor_in(hwnd as u64))<<4)|(u32::from(GetCapture()==hwnd)<<5))as isize;
             }
             CI_CHECKBOX if w<4&&l==0&&fixture_opt_in()=>{
@@ -392,6 +403,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usi
             WM_NCDESTROY => {
                 RemoveWindowSubclass(hwnd, Some(proc), id);
                 SURFACES.with_borrow_mut(|s| { s.remove(&(hwnd as u64)); });
+            }
+            WM_GETMINMAXINFO if l!=0&&SURFACES.with_borrow(|s|s.get(&(hwnd as u64))
+                .and_then(|v|v.bar.as_ref()).is_some_and(|b|b.folded))=>{
+                // WS_CAPTION's default minimum is about 39 physical px at
+                // 96 DPI; even an 11px SetWindowPos request gets clamped.
+                // Preserve that standard native frame for expanded dragging,
+                // override only the non-resizable collapsed Bar's minimum.
+                let _=DefSubclassProc(hwnd,msg,w,l);
+                let info=&mut *(l as *mut MINMAXINFO);
+                info.ptMinTrackSize.x=1;info.ptMinTrackSize.y=1;
+                SURFACES.with_borrow_mut(|s|if let Some(b)=s.get_mut(&(hwnd as u64)).and_then(|v|v.bar.as_mut()){
+                    b.min_overrides=b.min_overrides.saturating_add(1);
+                });
+                return 0;
             }
             WM_NCCALCSIZE => return 0,
             WM_NCHITTEST => {
@@ -519,6 +544,18 @@ mod tests {
         assert!(caption.drag(Role::Bar,300,20));
         assert!(caption.drag(Role::Bar,577,20));
         for i in 0..5{assert!(!caption.drag(Role::Bar,15+(i as i32)*39,20));}
+    }
+
+    #[test]
+    fn thin_grip_keeps_the_expanded_anchor_and_scales_at_negative_origin(){
+        let wide=Rect::from_size(-900,-420,876,66);
+        let normal=bar_tab_rect(wide,96);
+        let mixed=bar_tab_rect(wide,144);
+        assert_eq!((normal.width(),normal.height()),(104,11));
+        assert_eq!((mixed.width(),mixed.height()),(156,17));
+        assert_eq!(mixed.top,wide.top);
+        assert_eq!(mixed.center().0,wide.center().0);
+        assert!(mixed.left>=wide.left&&mixed.right<=wide.right);
     }
 
     #[test]

@@ -2017,6 +2017,8 @@ function Reveal-NotesBarByHover([uint32]$Id,[IntPtr]$Bar){
     }
     if($null -ne (Find-AccessibleControl $Bar '展开便签工具栏')){throw 'Obsolete labelled expansion button still exists'}
     Confirm-Condition { ([PaColdPointer]::Request($Id,$Bar,0x83d6,[IntPtr]::Zero).ToUInt64() -band 0x40) -ne 0 } 'New grip was not armed for a fresh entry'
+    $tracking=[PaColdPointer]::Request($Id,$Bar,0x83d6,[IntPtr]::Zero).ToUInt64()
+    if((($tracking -shr 24) -band 255) -eq 0){throw 'Folded native caption did not visit its minimum tracking override'}
     $before=[PaColdPointer]::GetForegroundWindow()
     $point=[PaColdPointer]::ClientPoint($Id,$Bar,[int]($grip.Width/2),[int]($grip.Height/2))
     if([PaColdPointer]::WindowFromPoint($point) -ne $Bar -or [PaColdPointer]::Held()){throw 'Grip is not an owned native input target'}
@@ -2024,7 +2026,7 @@ function Reveal-NotesBarByHover([uint32]$Id,[IntPtr]$Bar){
     [PaColdPointer]::Move($point)
     Confirm-Condition { ((Notes-State $Id $Bar) -shr 8) -eq 0 -and [PaColdPointer]::IsWindowVisible($Bar) } 'Hover alone did not expand the same toolbar HWND'
     if([PaColdPointer]::GetForegroundWindow() -ne $before){throw 'Hover expansion stole foreground focus'}
-    Note ('NOTES BAR HOVER: {0}x{1} px grip; hover-only expansion {2:N1} ms, foreground unchanged' -f $grip.Width,$grip.Height,$clock.Elapsed.TotalMilliseconds)
+    Note ('NOTES BAR HOVER: {0}x{1} px grip; hover-only expansion {2:N1} ms, minimum override count={3}, foreground unchanged' -f $grip.Width,$grip.Height,$clock.Elapsed.TotalMilliseconds,(($tracking -shr 24) -band 255))
 }
 
 function Test-NotesFileMenu([Diagnostics.Process]$App,[IntPtr]$Bar){
