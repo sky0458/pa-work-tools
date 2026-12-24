@@ -714,7 +714,11 @@ impl Controller{
                 if !self.eager(){return Ok(());}
                 self.dismiss_menu(0,false,cx);
                 if let Some(bar)=self.bar{
-                    bar.update(cx,|root,w,c|root.change_mode(if fold{BarMode::Manual}else{BarMode::Expanded},w,c))?;
+                    let accepted=bar.update(cx,|root,w,c|{
+                        root.change_mode(if fold{BarMode::Manual}else{BarMode::Expanded},w,c);
+                        root.mode().folded()==fold
+                    })?;
+                    if !accepted{return Ok(());}
                     if self.prefs.bar_manually_collapsed!=fold{
                         let mut next=self.prefs.clone();next.bar_manually_collapsed=fold;
                         self.save_prefs(next,false,cx).await?;
@@ -731,7 +735,7 @@ impl Controller{
                             // Same HWND; SetWindowPos NOACTIVATE/NOZORDER,
                             // never activate, show notes or open Workbench.
                             root.change_mode(BarMode::Expanded,w,c);
-                            manual
+                            manual&&root.mode()==BarMode::Expanded
                         }else{root.contact(auto,c);false}
                     })?;
                     // Only the first reveal of a persisted manual collapse

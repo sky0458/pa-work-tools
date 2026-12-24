@@ -67,9 +67,9 @@ pub struct Bar {
 impl Bar {
     pub fn new(hwnd:u64,expanded:Rect,handle:Handle,data:Entity<Data>,cx:&mut Context<Self>)->Self{
         observe(&data,cx);
-        let folded=data.read(cx).prefs.bar_manually_collapsed;
+        let folded=data.read(cx).prefs.bar_manually_collapsed&&native::bar_folded(hwnd,true);
         let mode=if folded{BarMode::Manual}else{BarMode::Expanded};
-        if folded{native::bar_folded(hwnd,true);native::set_bounds(hwnd,native::bar_tab(hwnd,expanded));native::bar_geometry(hwnd);}
+        if folded{native::set_bounds(hwnd,native::bar_tab(hwnd,expanded));native::bar_geometry(hwnd);}
         Self{hwnd,mode,expanded,epoch:0,idle:None,handle,data,focus:cx.focus_handle(),
             high:native::high_contrast(),translucent:native::transparency(),fixture:native::fixture_opt_in()}
     }
@@ -90,8 +90,8 @@ impl Bar {
         self.stop_leave();
         if self.mode==next{return;}
         if !self.mode.folded(){self.expanded=native::actual(self.hwnd).unwrap_or(self.expanded);}
+        if !native::bar_folded(self.hwnd,next.folded()){return;}
         self.mode=next;
-        native::bar_folded(self.hwnd,next.folded());
         self.set_frame(self.expanded,w,c);
     }
     pub fn contact(&mut self,enabled:bool,c:&mut Context<Self>){

@@ -2017,8 +2017,8 @@ function Reveal-NotesBarByHover([uint32]$Id,[IntPtr]$Bar){
     }
     if($null -ne (Find-AccessibleControl $Bar '展开便签工具栏')){throw 'Obsolete labelled expansion button still exists'}
     Confirm-Condition { ([PaColdPointer]::Request($Id,$Bar,0x83d6,[IntPtr]::Zero).ToUInt64() -band 0x40) -ne 0 } 'New grip was not armed for a fresh entry'
-    $tracking=[PaColdPointer]::Request($Id,$Bar,0x83d6,[IntPtr]::Zero).ToUInt64()
-    if((($tracking -shr 24) -band 255) -eq 0){throw 'Folded native caption did not visit its minimum tracking override'}
+    $style=[PaColdPointer]::Request($Id,$Bar,0x83d9,[IntPtr]::Zero).ToUInt64()
+    if(($style -band 0x80000000L) -eq 0 -or ($style -band 0x00cc0000L) -ne 0){throw "Collapsed Bar still carries a native caption/resize frame: $style"}
     $before=[PaColdPointer]::GetForegroundWindow()
     $point=[PaColdPointer]::ClientPoint($Id,$Bar,[int]($grip.Width/2),[int]($grip.Height/2))
     if([PaColdPointer]::WindowFromPoint($point) -ne $Bar -or [PaColdPointer]::Held()){throw 'Grip is not an owned native input target'}
@@ -2026,7 +2026,9 @@ function Reveal-NotesBarByHover([uint32]$Id,[IntPtr]$Bar){
     [PaColdPointer]::Move($point)
     Confirm-Condition { ((Notes-State $Id $Bar) -shr 8) -eq 0 -and [PaColdPointer]::IsWindowVisible($Bar) } 'Hover alone did not expand the same toolbar HWND'
     if([PaColdPointer]::GetForegroundWindow() -ne $before){throw 'Hover expansion stole foreground focus'}
-    Note ('NOTES BAR HOVER: {0}x{1} px grip; hover-only expansion {2:N1} ms, minimum override count={3}, foreground unchanged' -f $grip.Width,$grip.Height,$clock.Elapsed.TotalMilliseconds,(($tracking -shr 24) -band 255))
+    $expandedStyle=[PaColdPointer]::Request($Id,$Bar,0x83d9,[IntPtr]::Zero).ToUInt64()
+    if(($expandedStyle -band 0x00c80000L) -ne 0x00c80000L -or ($expandedStyle -band 0x80000000L) -ne 0){throw 'Hover failed to restore the standard native caption on the same HWND'}
+    Note ('NOTES BAR HOVER: {0}x{1} px grip; hover-only expansion {2:N1} ms, popup->caption native styles verified, foreground unchanged' -f $grip.Width,$grip.Height,$clock.Elapsed.TotalMilliseconds)
 }
 
 function Test-NotesFileMenu([Diagnostics.Process]$App,[IntPtr]$Bar){
@@ -2461,7 +2463,11 @@ function Test-NotesTaskActions([string]$Exe){
         [PaColdPointer]::ClickOwnedPoint($id,$paper,[PaColdPointer]::ClientPoint($id,$paper,($bullet.X+[int]($bullet.Width/2)),($bullet.Y+[int]($bullet.Height/2))))
         Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq ($bullets.Replace('- [ ] Same'+$nl+'- [ ] Same','- [x] Same'+$nl+'- [ ] Same')) } 'Actual unnumbered task toggle changed the wrong row'
         Assert-NotesTaskColumns $id $paper 1 2
-        Note 'NOTES THEME PASS: default paper header and Bar actual shared colour at full opacity; same layout tokens for hover and folded grip.'
+        Click-AccessibleControl $id $bar '收起便签工具栏'
+        Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 1 -and [PaColdPointer]::IsWindowVisible($paper) } 'Theme grip fixture did not collapse without hiding the paper'
+        Confirm-Condition { [PaColdPointer]::OwnedPixel($id,$bar,6,3,242,222,160) } 'Collapsed grip did not paint the shared default title colour'
+        Reveal-NotesBarByHover $id $bar
+        Note 'NOTES THEME PASS: default paper title, expanded Bar and folded grip actual shared colour at full opacity; paper stayed visible.'
         Note "NOTES TASKS PASS: real $($box.Width)x$($box.Height) physical-pixel checkbox, DPI=$([PaColdPointer]::GetDpiForWindow($paper)), interior ink=$ink0->$ink1, marker/body render evidence, exact source toggling, retained caret, unchecked Enter, one-step undo/redo, Ctrl+D editor-only + persisted opt-out/restart/re-enable."
         return $true
     }finally{

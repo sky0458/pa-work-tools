@@ -48,7 +48,6 @@ struct BarContact {
     folded: bool,
     reveal_armed:bool,
     reveal_pending:bool,
-    min_overrides:u8,
     leaves:u8,
     rearms:u8,
 }
@@ -125,15 +124,39 @@ pub fn install(raw: u64, role: Role, moved: impl Fn(Frame) + 'static, moving:imp
 
 pub fn watch_bar(raw:u64,change:impl Fn()+'static){
     SURFACES.with_borrow_mut(|s|if let Some(surface)=s.get_mut(&raw).filter(|s|s.role==Role::Bar){
-        surface.bar=Some(BarContact{change:Rc::new(change),zone:0,inside:false,moving:false,folded:false,reveal_armed:false,reveal_pending:false,min_overrides:0,leaves:0,rearms:0});
+        surface.bar=Some(BarContact{change:Rc::new(change),zone:0,inside:false,moving:false,folded:false,reveal_armed:false,reveal_pending:false,leaves:0,rearms:0});
     });
 }
 
-pub fn bar_folded(raw:u64,folded:bool){
+pub fn bar_folded(raw:u64,folded:bool)->bool{
+    if raw==0{return false;}
+    let hwnd=raw as HWND;
+    // A captioned top-level window is clamped by USER32 to the minimum
+    // caption height even with a custom NCCALCSIZE/MINMAXINFO. The grip
+    // has no caption, resize border or system menu. Restore the original
+    // standard caption for the expanded native move loop on the SAME HWND.
+    let old=unsafe{GetWindowLongPtrW(hwnd,GWL_STYLE)};
+    let mask=(WS_POPUP|WS_CAPTION|WS_SYSMENU)as isize;
+    let frame=if folded{WS_POPUP}else{WS_CAPTION|WS_SYSMENU};
+    let next=(old&!mask)|(frame as isize);
+    if old!=next{
+        unsafe{
+            SetWindowLongPtrW(hwnd,GWL_STYLE,next);
+            if GetWindowLongPtrW(hwnd,GWL_STYLE)&mask!=next&mask{return false;}
+            if SetWindowPos(hwnd,std::ptr::null_mut(),0,0,0,0,
+                SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED)==0{
+                SetWindowLongPtrW(hwnd,GWL_STYLE,old);
+                let _=SetWindowPos(hwnd,std::ptr::null_mut(),0,0,0,0,
+                    SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED);
+                return false;
+            }
+        }
+    }
     SURFACES.with_borrow_mut(|s|if let Some(surface)=s.get_mut(&raw){
         if let Some(bar)=surface.bar.as_mut(){bar.folded=folded;bar.inside=false;bar.zone=0;bar.reveal_armed=false;bar.reveal_pending=false;}
         surface.painted=None;
     });
+    true
 }
 
 /// Geometry changes re-arm tracking, not a synthetic user entry.
@@ -351,6 +374,7 @@ const CI_OBSERVATION:u32=WM_APP+0x3d3;
 const CI_BAR_CONTACT:u32=WM_APP+0x3d6;
 const CI_CHECKBOX:u32=WM_APP+0x3d7;
 const CI_TASK_COLUMN:u32=WM_APP+0x3d8;
+const CI_BAR_STYLE:u32=WM_APP+0x3d9;
 pub fn fixture_opt_in()->bool{
     crate::startup_trace::ci_enabled() && std::env::var("GITHUB_REPOSITORY").as_deref()==Ok("sky0458/pa-work-tools")
 }
@@ -388,7 +412,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usi
             CI_BAR_CONTACT if w==0&&l==0&&fixture_opt_in()=>{
                 let bits=SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).and_then(|v|v.bar.as_ref()).map_or(0,|b|
                     u32::from(b.zone)|(u32::from(b.inside)<<2)|(u32::from(b.moving)<<3)|
-                    (u32::from(b.reveal_armed)<<6)|(u32::from(b.reveal_pending)<<7)|(u32::from(b.leaves)<<8)|(u32::from(b.rearms)<<16)|(u32::from(b.min_overrides)<<24)));
+                    (u32::from(b.reveal_armed)<<6)|(u32::from(b.reveal_pending)<<7)|(u32::from(b.leaves)<<8)|(u32::from(b.rearms)<<16)));
                 return (bits|(u32::from(cursor_in(hwnd as u64))<<4)|(u32::from(GetCapture()==hwnd)<<5))as isize;
             }
             CI_CHECKBOX if w<4&&l==0&&fixture_opt_in()=>{
@@ -404,19 +428,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usi
                 RemoveWindowSubclass(hwnd, Some(proc), id);
                 SURFACES.with_borrow_mut(|s| { s.remove(&(hwnd as u64)); });
             }
-            WM_GETMINMAXINFO if l!=0&&SURFACES.with_borrow(|s|s.get(&(hwnd as u64))
-                .and_then(|v|v.bar.as_ref()).is_some_and(|b|b.folded))=>{
-                // WS_CAPTION's default minimum is about 39 physical px at
-                // 96 DPI; even an 11px SetWindowPos request gets clamped.
-                // Preserve that standard native frame for expanded dragging,
-                // override only the non-resizable collapsed Bar's minimum.
-                let _=DefSubclassProc(hwnd,msg,w,l);
-                let info=&mut *(l as *mut MINMAXINFO);
-                info.ptMinTrackSize.x=1;info.ptMinTrackSize.y=1;
-                SURFACES.with_borrow_mut(|s|if let Some(b)=s.get_mut(&(hwnd as u64)).and_then(|v|v.bar.as_mut()){
-                    b.min_overrides=b.min_overrides.saturating_add(1);
-                });
-                return 0;
+            CI_BAR_STYLE if w==0&&l==0&&fixture_opt_in()&&SURFACES.with_borrow(|s|
+                s.get(&(hwnd as u64)).is_some_and(|v|v.role==Role::Bar))=>{
+                return ((GetWindowLongPtrW(hwnd,GWL_STYLE)as u32)&(WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME))as isize;
             }
             WM_NCCALCSIZE => return 0,
             WM_NCHITTEST => {
