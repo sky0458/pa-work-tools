@@ -18,6 +18,9 @@ struct ProjectionKey {
     epoch:u64, raw:bool, active:Option<Range<usize>>, image:Option<Range<usize>>,
 }
 
+#[derive(Clone, Copy)]
+enum Follow { None, Caret, Attachment { revision:u64 } }
+
 struct Insertion {
     guard: assets::Guard,
     revision: u64,
@@ -60,7 +63,7 @@ pub struct NoteView {
     shape_epoch: u64,
     painted: Rc<RefCell<Option<Painted>>>,
     scroll: Rc<Cell<Pixels>>,
-    follow: Rc<Cell<bool>>,
+    follow: Rc<Cell<Follow>>,
     focus: FocusHandle,
     drag: bool,
     hover: Option<ImageRef>,
@@ -92,7 +95,7 @@ impl NoteView {
             doc,persisted:text,projection,parsed,key,parsed_epoch:0,exact_parse:true,parsing:false,editing:false,
             typed_image:None,fixture:native::fixture_opt_in() && ws.as_u128()==0x9681a67e_5e0f_4036_b7e6_2f349cb87e17,
             find_new_image:false,shape_epoch:1,painted:Rc::new(RefCell::new(None)),
-            scroll:Rc::new(Cell::new(px(0.))),follow:Rc::new(Cell::new(false)),focus:cx.focus_handle(),
+            scroll:Rc::new(Cell::new(px(0.))),follow:Rc::new(Cell::new(Follow::None)),focus:cx.focus_handle(),
             drag:false,hover:None,preview:None,importing:None,capture:None,requested:BTreeSet::new(),generation:Arc::new(AtomicU64::new(1)),
             changed_since:None,edited:Instant::now(),delayed:false,saving:false,recoverable:false,
             problem:None,recovery}
@@ -329,7 +332,7 @@ impl NoteView {
     fn sync(&mut self,changed:bool,win:&mut Window,cx:&mut Context<Self>){
         let content_changed=self.key.epoch!=self.doc.content_epoch;
         self.reproject(cx);
-        self.follow.set(true);
+        self.follow.set(Follow::Caret);
         if changed {self.dirty(cx);}
         if content_changed{win.notify_text_input_changed(&self.focus);}
         win.notify_text_selection_changed(&self.focus);
@@ -337,7 +340,7 @@ impl NoteView {
     }
     fn selection(&mut self,win:&mut Window,cx:&mut Context<Self>){
         self.reproject(cx);
-        self.follow.set(true);
+        self.follow.set(Follow::Caret);
         win.notify_text_selection_changed(&self.focus);
         cx.notify();
     }
@@ -482,7 +485,7 @@ impl NoteView {
         match result {
             clipboard::Paste::Text(text) => {
                 if self.doc.replace(job.range, &text) {
-                    self.reproject(cx);self.dirty(cx);self.follow.set(true);
+                    self.reproject(cx);self.dirty(cx);self.follow.set(Follow::Caret);
                 } else if self.doc.text().len() + text.len() > workspace::MAX_TEXT {
                     self.problem=Some("便签已达正文容量。".into());
                 }
@@ -494,7 +497,8 @@ impl NoteView {
                     self.typed_image=None;
                     if self.doc.replace(job.range,&refs){
                         for image in images { self.io.put(self.ws,image.target,Some(image.thumb)); }
-                        self.reproject(cx);self.dirty(cx);self.follow.set(true);
+                        self.reproject(cx);self.dirty(cx);
+                        self.follow.set(Follow::Attachment{revision:self.doc.revision});
                         // The image already exists. Publish the Markdown with
                         // the existing atomic save/conflict/recovery path.
                         self.start_save(cx);
@@ -799,7 +803,7 @@ impl Render for NoteView{
             .on_scroll_wheel(cx.listener(|s,event:&ScrollWheelEvent,_,c|{
                 let delta=event.delta.pixel_delta(px(22.));
                 s.scroll.set((s.scroll.get()-delta.y).max(px(0.)));
-                s.follow.set(false);c.stop_propagation();c.notify();
+                s.follow.set(Follow::None);c.stop_propagation();c.notify();
             }))
             .on_drop(cx.listener(|s,files:&ExternalPaths,_,c|s.import(ImportInput::Files(files.0.iter().cloned().collect()),c)))
             .child(canvas(
@@ -812,12 +816,18 @@ impl Render for NoteView{
                         |target|note.io.get(note.ws,target).flatten().map(|i|i.width as f32/i.height.max(1) as f32),cached.as_ref().map(|x|x.layout.as_ref()),win)));
                     let max=(layout.height-bounds.size.height).max(px(0.));
                     let mut offset=scroll.get().clamp(px(0.),max);
-                    if follow.replace(false){
-                        if let Some((caret,height))=layout.pos(note.projection.view_at(note.doc.cursor())){
+                    let request=follow.replace(Follow::None);
+                    if !matches!(request,Follow::None){
+                        let end=note.projection.view_at(note.doc.cursor());
+                        let fresh_attachment=matches!(request,Follow::Attachment{revision} if note.doc.revision==revision);
+                        if fresh_attachment && !note.exact_parse{follow.set(request);}
+                        if let Some(next)=fresh_attachment.then(||layout.reveal_attachment(end,offset,bounds.size.height)).flatten(){
+                            offset=next;
+                        }else if let Some((caret,height))=layout.pos(end){
                             if caret.y<offset{offset=caret.y;}
                             if caret.y+height>offset+bounds.size.height{offset=caret.y+height-bounds.size.height;}
-                            offset=offset.clamp(px(0.),max);
                         }
+                        offset=offset.clamp(px(0.),max);
                     }
                     scroll.set(offset);
                     Painted{layout,area:bounds,scroll:offset}

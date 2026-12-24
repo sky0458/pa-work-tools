@@ -129,6 +129,15 @@ impl Layout {
         // At an image's left boundary, the preceding text row is a better caret stop.
         Some(row)
     }
+    /// The caret after an image sits near its top-right, so caret-only
+    /// scrolling can leave almost the entire new thumbnail below the clip.
+    /// Reveal the row itself, or pin its top if it is taller than the viewport.
+    pub fn reveal_attachment(&self,end:usize,scroll:Pixels,viewport:Pixels)->Option<Pixels>{
+        let row=self.at_view(end)?;
+        if row.range.end!=end || !matches!(&row.part,Part::Image{..}){return None;}
+        Some(reveal_row(row.top,row.height,scroll,viewport))
+    }
+
     pub fn pos(&self,index:usize)->Option<(Point<Pixels>,Pixels)>{
         let row=self.at_view(index)?;
         let local=index.clamp(row.range.start,row.range.end)-row.range.start;
@@ -230,6 +239,25 @@ impl Painted {
                 win.paint_quad(fill(Bounds::new(caret.origin,size(px(1.5),caret.size.height)),accent));
             }
         });
+    }
+}
+
+fn reveal_row(top:Pixels,height:Pixels,scroll:Pixels,viewport:Pixels)->Pixels{
+    let bottom=top+height.min(viewport);
+    if top<scroll{top}
+    else if bottom>scroll+viewport{bottom-viewport}
+    else{scroll}
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn attachment_at_end_reveals_pixels_rather_than_just_its_caret(){
+        assert_eq!(reveal_row(px(300.),px(170.),px(100.),px(225.)),px(245.));
+        assert_eq!(reveal_row(px(300.),px(360.),px(100.),px(225.)),px(300.));
+        assert_eq!(reveal_row(px(300.),px(170.),px(275.),px(225.)),px(275.));
+        assert_eq!(reveal_row(px(220.),px(180.),px(270.),px(225.)),px(220.));
     }
 }
 

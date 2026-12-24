@@ -1857,7 +1857,12 @@ make(3840,2160,[33,172,217,255],sys.argv[2])
         [PaColdPointer]::ProvideClipboard($pattern.Hwnd,'png',[IO.File]::ReadAllBytes($uhd),'')
         $timer=[Diagnostics.Stopwatch]::StartNew()
         Notes-PasteAtEnd $id $paper
-        Confirm-Condition { [PaColdPointer]::PaperColour($id,$paper,33,172,217) } '4K clipboard paste did not compose a real thumbnail'
+        try {
+            Confirm-Condition { [PaColdPointer]::PaperColour($id,$paper,33,172,217) } '4K clipboard paste did not compose a real thumbnail'
+        }catch{
+            Note "SCREEN 4K EVIDENCE: committed-refs=$(@(Notes-CaptureReferences $doc).Count), bits=$(Notes-State $id $paper), foreground=$([PaColdPointer]::GetForegroundWindow() -eq $paper), pinned=$([PaColdPointer]::Pinned($id,$paper))"
+            throw
+        }
         $bigPaint=$timer.Elapsed.TotalMilliseconds
         Confirm-Condition { @(Notes-CaptureReferences $doc).Count -eq 6 } '4K clipboard image did not persist its reference'
         Note ('SCREEN 4K: one warm clipboard/input workflow to sampled visible thumbnail {0:N1} ms, incl. pointer, key and observer; not physical screen-capture P95' -f $bigPaint)
@@ -1946,7 +1951,11 @@ function Test-NotesEditingAndBar([string]$Exe){
         [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
         Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $lists } 'Physical Enter on the empty ordered item did not exit the list'
         [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
-        $tasks=$lists+$nl
+        # CommonMark treats a blank line alone as a loose continuation
+        # of the first list. Type a real paragraph to start a second list.
+        [PaColdPointer]::NotesTyping($id,$paper,'Tasks')
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        $tasks=$lists+$nl+'Tasks'+$nl
         [PaColdPointer]::NotesTyping($id,$paper,'[] 1.')
         [PaColdPointer]::Key(0x20,$true);[PaColdPointer]::Key(0x20,$false)
         Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq ($tasks+'1. [ ] ') } 'Keyboard shorthand did not produce canonical numbered task source'
@@ -1958,7 +1967,8 @@ function Test-NotesEditingAndBar([string]$Exe){
         [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
         [PaColdPointer]::NotesTyping($id,$paper,'TaskTwo')
         $taskText=$tasks+'1. [ ] TaskOne'+$nl+'2. [ ] TaskTwo'
-        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $taskText -and ((Notes-State $id $paper) -band 0xc000) -eq 0x8000 } 'Numbered task failed to continue, or inactive checkbox did not render'
+        try { Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $taskText } 'Numbered task source failed to continue' }catch{ Note ('NOTES KEYS EVIDENCE: fixture source tail '+((([IO.File]::ReadAllText($doc) -split [char]10)|Select-Object -Last 5) -join '|'));throw }
+        Confirm-Condition { ((Notes-State $id $paper) -band 0xc000) -eq 0x8000 } 'Inactive checkbox did not render'
         [PaColdPointer]::NotesSpecial($id,$paper,'back-tab')
         Confirm-Condition { ((Notes-State $id $paper) -band 0x2000) -eq 0 -and [PaColdPointer]::GetForegroundWindow() -eq $paper -and [IO.File]::ReadAllText($doc) -ceq $taskText } 'Shift+Tab did not navigate focus without inserting or changing the note'
         [PaColdPointer]::NotesClick($id,$paper,28,61)
