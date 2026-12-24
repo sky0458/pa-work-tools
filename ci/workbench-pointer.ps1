@@ -319,6 +319,8 @@ public static class PaColdPointer {
           case "select-left": vk=0x25; modifier=0xa0; break;
           case "end": vk=0x23; modifier=0xa2; break;
           case "undo": vk=0x5a; modifier=0xa2; break;
+          case "redo": vk=0x59; modifier=0xa2; break;
+          case "delete-line": vk=0x44; modifier=0xa2; break;
           default: throw new InvalidOperationException("invalid isolated Notes key");
         }
         var key=new KeyInput{Type=1,VirtualKey=vk};
@@ -415,6 +417,27 @@ public static class PaColdPointer {
         return c!=UInt32.MaxValue && WindowFromPoint(p)==hwnd &&
             Math.Abs((int)(c&255)-red)<=7 && Math.Abs((int)((c>>8)&255)-green)<=7 &&
             Math.Abs((int)((c>>16)&255)-blue)<=7;
+    }
+    public static int CheckboxInk(uint pid,IntPtr hwnd,int x,int y,int width,int height) {
+        OwnerThread(pid,hwnd);
+        if(width<12||height<12||width>64||height>64)throw new InvalidOperationException("invalid owned checkbox geometry");
+        var dc=GetDC(IntPtr.Zero);
+        if(dc==IntPtr.Zero)return -1;
+        int value=0;
+        try {
+            // Only the inner checkbox, excluding border, on our own
+            // synthetic note. A real painted tick introduces dark pixels.
+            for(int v=height*3/10;v<height*8/10;v++)
+                for(int u=width*2/10;u<width*8/10;u++){
+                    var p=ClientPoint(pid,hwnd,x+u,y+v);
+                    if(WindowFromPoint(p)!=hwnd)return -1;
+                    uint c=GetPixel(dc,p.X,p.Y);
+                    if(c==UInt32.MaxValue)return -1;
+                    int sum=(int)(c&255)+(int)((c>>8)&255)+(int)((c>>16)&255);
+                    if(sum<400)value++;
+                }
+            return value;
+        } finally { ReleaseDC(IntPtr.Zero,dc); }
     }
     public static bool PaperColour(uint pid,IntPtr hwnd,byte r,byte g,byte b) {
         OwnerThread(pid,hwnd);
@@ -1963,7 +1986,7 @@ function Test-NotesEditingAndBar([string]$Exe){
         Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq ($tasks+'[] 1.') } 'One undo did not reverse just the shortcut'
         [PaColdPointer]::Key(0x20,$true);[PaColdPointer]::Key(0x20,$false)
         [PaColdPointer]::NotesTyping($id,$paper,'TaskOne')
-        Confirm-Condition { ((Notes-State $id $paper) -band 0xc000) -eq 0x4000 } 'Active numbered task did not retain literal source'
+        Confirm-Condition { ((Notes-State $id $paper) -band 0xc000) -eq 0x4000 } 'Active numbered task did not retain source-node editing with its checkbox control'
         [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
         [PaColdPointer]::NotesTyping($id,$paper,'TaskTwo')
         $taskText=$tasks+'1. [ ] TaskOne'+$nl+'2. [ ] TaskTwo'
@@ -2076,6 +2099,144 @@ function Test-NotesEditingAndBar([string]$Exe){
         foreach($key in @(0xa0,0xa2,0x0d,0x09,0x20,0x1b)){if([PaColdPointer]::KeyHeld($key)){
             if($key -ne 0x09){[PaColdPointer]::Key($key,$false)}
         }}
+        [PaColdPointer]::Move($cursor)
+        if(!$app.HasExited){$app.Kill();$null=$app.WaitForExit(3000)}
+        $app.Dispose()
+    }
+}
+
+function Notes-TaskBox([uint32]$Id,[IntPtr]$Paper,[uint64]$Index){
+    $bits=[PaColdPointer]::RequestWith($Id,$Paper,0x83d7,$Index,[IntPtr]::Zero).ToUInt64()
+    return [PSCustomObject]@{ X=[int]($bits -band 65535); Y=[int](($bits -shr 16) -band 65535);
+        Width=[int](($bits -shr 32) -band 65535); Height=[int](($bits -shr 48) -band 65535) }
+}
+
+function Test-NotesTaskActions([string]$Exe){
+    $fx=New-Fixture 'candidate-notes-task-actions' $false
+    $workspace=Join-Path $fx.folder 'workspace'
+    $drafts=Join-Path $workspace 'notes'
+    $null=New-Item -ItemType Directory -Path $drafts,(Join-Path $workspace 'assets'),(Join-Path $workspace '.recovery') -Force
+    $ws='9681a67e-5e0f-4036-b7e6-2f349cb87e17'
+    $note='80935a74-16a0-4e8d-9677-fe6611655cb9'
+    $marks=@{};$marks[$note]=@{title='Task witness';open=$true;pinned=$true}
+    @{version=1;id=$ws;name='Isolated tasks';groups=@{};notes=$marks} |
+        ConvertTo-Json -Depth 6 -Compress | Set-Content -LiteralPath (Join-Path $workspace 'workspace.json') -Encoding utf8NoBOM
+    $frames=@{};$frames[$ws]=@{}
+    $frames[$ws][$note]=@{monitor='fixture-primary-fallback';x=24;y=128;width=360;height=285}
+    $prefs=Join-Path $fx.profile 'notes-prefs.json'
+    @{version=1;enabled=$true;login=$false;hotkey='Shift+F1';opacity=100;auto_collapse_bar=$false;current=$ws;workspaces=@(@{id=$ws;path=$workspace});note_frames=$frames} |
+        ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath $prefs -Encoding utf8NoBOM
+    $doc=Join-Path $drafts "$note.md"
+    $nl=[string][char]10
+    $original='1. [ ] **TodoOne**'+$nl+'2. [x] TodoTwo'
+    $checked='1. [x] **TodoOne**'+$nl+'2. [x] TodoTwo'
+    [IO.File]::WriteAllText($doc,$original)
+    $psi=[Diagnostics.ProcessStartInfo]::new($Exe)
+    $psi.UseShellExecute=$false
+    $psi.WorkingDirectory=$fx.folder
+    $psi.Environment['LOCALAPPDATA']=$fx.local
+    $psi.Environment['APPDATA']=$fx.roam
+    $psi.Environment['PA_CI_STARTUP_TRACE']='1'
+    [void]$psi.Environment.Remove('PA_POINTER_ACTIONS_TOKEN')
+    $cursor=[PaColdPointer]::Cursor()
+    $app=[Diagnostics.Process]::Start($psi)
+    try {
+        $id=[uint32]$app.Id
+        $null=Wait-Owned $app 'PA Work Tools' $false $true
+        $null=Wait-Owned $app 'RolanTrayWindow' $true $false
+        Notes-Hotkey
+        $bar=Wait-Owned $app 'PA Work Tools · 便签工具栏' $false $true
+        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 1 } 'Task fixture did not show its original paper'
+        $paper=@([PaColdPointer]::Notes($id))[0]
+        [PaColdPointer]::NotesClick($id,$paper,250,165)
+        Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $paper -and ((Notes-State $id $paper) -band 0x102000) -eq 0x102000 } 'Default Ctrl+D or real editor focus is missing'
+        [PaColdPointer]::NotesSpecial($id,$paper,'end')
+        Confirm-Condition { $b=Notes-TaskBox $id $paper 0; $b.Width -ge [PaColdPointer]::GetDpiForWindow($paper)*15/96 -and $b.Height -ge [PaColdPointer]::GetDpiForWindow($paper)*15/96 } 'Rendered checkbox is missing or too small'
+        $box=Notes-TaskBox $id $paper 0
+        $ink0=[PaColdPointer]::CheckboxInk($id,$paper,$box.X,$box.Y,$box.Width,$box.Height)
+        if($ink0 -lt 0){throw 'Cannot observe the isolated unchecked box'}
+        $at=[PaColdPointer]::ClientPoint($id,$paper,($box.X+[int]($box.Width/2)),($box.Y+[int]($box.Height/2)))
+        [PaColdPointer]::ClickOwnedPoint($id,$paper,$at)
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $checked -and ((Notes-State $id $paper) -band 0xe0000) -eq 0xe0000 } 'Real checkbox click did not persist one checked marker and strike its body but not the marker'
+        Confirm-Condition {
+            $b=Notes-TaskBox $id $paper 0
+            [PaColdPointer]::CheckboxInk($id,$paper,$b.X,$b.Y,$b.Width,$b.Height) -gt $ink0
+        } 'The checked checkbox did not paint an actual interior tick'
+        $tick=Notes-TaskBox $id $paper 0
+        $ink1=[PaColdPointer]::CheckboxInk($id,$paper,$tick.X,$tick.Y,$tick.Width,$tick.Height)
+        if([PaColdPointer]::GetForegroundWindow() -ne $paper -or ((Notes-State $id $paper) -band 0x2000) -eq 0){throw 'Checkbox click took focus from the editor'}
+        # No caret reposition before Enter: the checkbox click must have
+        # preserved the caret in the checked second item.
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq ($checked+$nl+'3. [ ] ') } 'Checked task Enter did not preserve the prior caret and continue as unchecked'
+        [PaColdPointer]::NotesSpecial($id,$paper,'undo')
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $checked } 'Undo did not remove one complete task continuation'
+        [PaColdPointer]::NotesSpecial($id,$paper,'undo')
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $original -and ((Notes-State $id $paper) -band 0xe0000) -eq 0x80000 } 'One undo did not uncheck and remove the completion strike'
+        [PaColdPointer]::NotesSpecial($id,$paper,'redo')
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $checked -and ((Notes-State $id $paper) -band 0xe0000) -eq 0xe0000 } 'Redo did not restore completion'
+        # Same hit path in full source mode, but the literal token is shown.
+        Click-AccessibleControl $id $paper '查看原文'
+        Confirm-Condition { $b=Notes-TaskBox $id $paper 0; $b.Width -gt $box.Width } 'Source mode did not expose the literal task marker'
+        $literal=Notes-TaskBox $id $paper 0
+        [PaColdPointer]::ClickOwnedPoint($id,$paper,[PaColdPointer]::ClientPoint($id,$paper,($literal.X+[int]($literal.Width/2)),($literal.Y+[int]($literal.Height/2))))
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $original -and ((Notes-State $id $paper) -band 0xe0000) -eq 0x80000 } 'Literal source checkbox did not toggle its own Markdown marker'
+        Click-AccessibleControl $id $paper '查看原文'
+        [PaColdPointer]::NotesSpecial($id,$paper,'end')
+        [PaColdPointer]::NotesSpecial($id,$paper,'delete-line')
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq '1. [ ] **TodoOne**' } 'Physical Ctrl+D did not remove the entire last logical line and its preceding newline'
+        [PaColdPointer]::NotesSpecial($id,$paper,'undo')
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq $original } 'One undo did not restore the complete line deletion'
+        [PaColdPointer]::NotesSpecial($id,$paper,'back-tab')
+        Confirm-Condition { ((Notes-State $id $paper) -band 0x2000) -eq 0 } 'Actual Shift+Tab did not leave the editor'
+        [PaColdPointer]::NotesSpecial($id,$paper,'delete-line')
+        Start-Sleep -Milliseconds 500
+        if([IO.File]::ReadAllText($doc) -cne $original){throw 'Ctrl+D mutated a note outside the editor focus'}
+        Click-AccessibleControl $id $bar '便签设置'
+        $menu=Wait-Owned $app 'PA Work Tools · 便签菜单' $false $true
+        Click-AccessibleControl $id $menu 'Ctrl+D 删除整行：开'
+        Click-AccessibleControl $id $menu '保存设置'
+        Confirm-Condition { (Get-Content -LiteralPath $prefs -Raw|ConvertFrom-Json).delete_line_hotkey -eq $false } 'Ctrl+D opt-out did not persist'
+        [PaColdPointer]::Key(0x1b,$true);[PaColdPointer]::Key(0x1b,$false)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($menu) } 'Settings did not dismiss'
+        [PaColdPointer]::NotesClick($id,$paper,250,165)
+        Confirm-Condition { ((Notes-State $id $paper) -band 0x102000) -eq 0x2000 } 'Saved opt-out did not propagate to the existing paper'
+        [PaColdPointer]::NotesSpecial($id,$paper,'end')
+        [PaColdPointer]::NotesSpecial($id,$paper,'delete-line')
+        Start-Sleep -Milliseconds 500
+        if([IO.File]::ReadAllText($doc) -cne $original){throw 'Disabled Ctrl+D still deleted the current row'}
+        $app.Kill();$null=$app.WaitForExit(3000);$app.Dispose()
+        $app=[Diagnostics.Process]::Start($psi)
+        $id=[uint32]$app.Id
+        $null=Wait-Owned $app 'PA Work Tools' $false $true
+        $null=Wait-Owned $app 'RolanTrayWindow' $true $false
+        Notes-Hotkey
+        $bar=Wait-Owned $app 'PA Work Tools · 便签工具栏' $false $true
+        Confirm-Condition { @([PaColdPointer]::Notes($id)).Count -eq 1 } 'Task fixture did not reopen after process restart'
+        $paper=@([PaColdPointer]::Notes($id))[0]
+        [PaColdPointer]::NotesClick($id,$paper,250,165)
+        Confirm-Condition { ((Notes-State $id $paper) -band 0x102000) -eq 0x2000 } 'Ctrl+D was not disabled after restart'
+        [PaColdPointer]::NotesSpecial($id,$paper,'end')
+        [PaColdPointer]::NotesSpecial($id,$paper,'delete-line')
+        Start-Sleep -Milliseconds 500
+        if([IO.File]::ReadAllText($doc) -cne $original){throw 'Restart lost the persisted Ctrl+D opt-out'}
+        Click-AccessibleControl $id $bar '便签设置'
+        $menu=Wait-Owned $app 'PA Work Tools · 便签菜单' $false $true
+        Click-AccessibleControl $id $menu 'Ctrl+D 删除整行：关'
+        Click-AccessibleControl $id $menu '保存设置'
+        Confirm-Condition { (Get-Content -LiteralPath $prefs -Raw|ConvertFrom-Json).delete_line_hotkey -eq $true } 'Ctrl+D did not re-enable'
+        [PaColdPointer]::Key(0x1b,$true);[PaColdPointer]::Key(0x1b,$false)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($menu) } 'Settings did not dismiss after re-enable'
+        [PaColdPointer]::NotesClick($id,$paper,250,165)
+        Confirm-Condition { ((Notes-State $id $paper) -band 0x102000) -eq 0x102000 } 'Re-enabled preference did not reach the live editor'
+        [PaColdPointer]::NotesSpecial($id,$paper,'end')
+        [PaColdPointer]::NotesSpecial($id,$paper,'delete-line')
+        Confirm-Condition { [IO.File]::ReadAllText($doc) -ceq '1. [ ] **TodoOne**' } 'Re-enabled actual Ctrl+D did not delete the line'
+        Note "NOTES TASKS PASS: real $($box.Width)x$($box.Height) physical-pixel checkbox, DPI=$([PaColdPointer]::GetDpiForWindow($paper)), interior ink=$ink0->$ink1, marker/body render evidence, exact source toggling, retained caret, unchecked Enter, one-step undo/redo, Ctrl+D editor-only + persisted opt-out/restart/re-enable."
+        return $true
+    }finally{
+        if([PaColdPointer]::Held()){[PaColdPointer]::Button($false)}
+        foreach($key in @(0xa0,0xa2,0x0d,0x1b)){if([PaColdPointer]::KeyHeld($key)){[PaColdPointer]::Key($key,$false)}}
         [PaColdPointer]::Move($cursor)
         if(!$app.HasExited){$app.Kill();$null=$app.WaitForExit(3000)}
         $app.Dispose()
@@ -2247,12 +2408,14 @@ try {
     try { $capturePassed = Test-NotesCapture $candidate } catch { Note "SCREEN CAPTURE FAIL: $($_.Exception.Message)" }
     $editingBarPassed = $false
     try { $editingBarPassed = Test-NotesEditingAndBar $candidate } catch { Note "NOTES KEYS/BAR FAIL: $($_.Exception.Message)" }
+    $taskActionsPassed=$false
+    try { $taskActionsPassed=Test-NotesTaskActions $candidate } catch { Note "NOTES TASKS FAIL: $($_.Exception.Message)" }
     $inactive = $true
     foreach ($area in @('top-caption','page-header','body')) {
         $passed = Invoke-Case $candidate 'candidate' $area $true
         if (!$passed) { $inactive = $false }
     }
-    if (!$system -or !$page -or !$controls -or !$inactive -or !$keyboard -or !$notesPassed -or !$rolanPassed -or !$pumpPassed -or !$capturePassed -or !$editingBarPassed) {
+    if (!$system -or !$page -or !$controls -or !$inactive -or !$keyboard -or !$notesPassed -or !$rolanPassed -or !$pumpPassed -or !$capturePassed -or !$editingBarPassed -or !$taskActionsPassed) {
         throw 'Real-input Workbench/launcher qualification failed on verified interactive desktop; inspect workbench-input-* evidence.'
     }
     Note 'PASS: custom frame moved on both mouse routes and after tray reopen; tested initial inactive drag and inactive client activation separately.'

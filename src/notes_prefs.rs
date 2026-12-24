@@ -33,6 +33,7 @@ pub struct Prefs {
     pub hotkey: String,
     pub opacity: u8,
     pub auto_collapse_bar: bool,
+    pub delete_line_hotkey: bool,
     pub bar_manually_collapsed: bool,
     pub current: Option<Uuid>,
     pub workspaces: Vec<Location>,
@@ -44,7 +45,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             version: 1, enabled: false, login: false, hotkey: "Shift+F1".into(),
-            opacity: 90, auto_collapse_bar: true, bar_manually_collapsed: false, current: None, workspaces: vec![],
+            opacity: 90, auto_collapse_bar: true, delete_line_hotkey: true, bar_manually_collapsed: false, current: None, workspaces: vec![],
             note_frames: BTreeMap::new(), bar_frames: BTreeMap::new(),
         }
     }
@@ -117,6 +118,17 @@ mod tests {
         assert_eq!(Prefs::load(temp.path()).unwrap(), prefs);
         assert_eq!(crate::store::Settings::load(temp.path()).unwrap(), old);
         assert_eq!(std::fs::read(temp.path().join("settings.json")).unwrap(), legacy);
+    }
+
+    #[test]
+    fn logical_line_delete_defaults_on_and_opt_out_survives_save() {
+        let temp=tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("notes-prefs.json"),br#"{"version":1}"#).unwrap();
+        let mut prefs=Prefs::load(temp.path()).unwrap();
+        assert!(prefs.delete_line_hotkey);
+        prefs.delete_line_hotkey=false;
+        prefs.save(temp.path()).unwrap();
+        assert!(!Prefs::load(temp.path()).unwrap().delete_line_hotkey);
     }
 
     #[test]

@@ -48,7 +48,7 @@ pub enum Command {
     Open(Uuid,Uuid),
     Mutate(Uuid,Uuid,Mutation),
     Group(Uuid,Option<Uuid>,Option<String>),
-    Settings{enabled:bool,login:bool,hotkey:String,opacity:u8,auto_collapse_bar:bool,lease:u64,revision:u64},
+    Settings{enabled:bool,login:bool,hotkey:String,opacity:u8,auto_collapse_bar:bool,delete_line_hotkey:bool,lease:u64,revision:u64},
     Preview{lease:u64,revision:u64,value:u8}, CancelPreview(u64), Switch(Uuid),
     Pick(Picker), Picked(Picker,Option<PathBuf>), Reveal,
     NoteFrame(Uuid,Uuid,Frame), BarFrame(Frame),
@@ -528,6 +528,7 @@ impl Controller{
         let api=self.handle.clone();
         let io=self.io.clone();
         let alpha=self.shade();
+        let delete_line_hotkey=self.prefs.delete_line_hotkey;
         let opened=self.data.open(cx,native::Role::Note,328.,254.,move|win,cx|{
             win.set_window_title("PA Work Tools · 独立便签");
             cx.new(|cx:&mut gpui::Context<NoteView>|{
@@ -541,7 +542,7 @@ impl Controller{
                     if !win.is_window_active(){note.deactivated(cx);}
                 }).detach();
                 win.bounds_changed(cx);
-                let note=NoteView::new(ws,id,root,app_root,api,io,meta,if ready{raw}else{0},read_only,text,recovery,alpha,cx);
+                let note=NoteView::new(ws,id,root,app_root,api,io,meta,if ready{raw}else{0},read_only,text,recovery,alpha,delete_line_hotkey,cx);
                 note.bind_editor_focus(win,cx);
                 note
             })
@@ -560,7 +561,10 @@ impl Controller{
         }).collect();
         for (id,window) in &self.windows{
             let visible=entries.iter().any(|(i,_)|i==id) && self.prefs.enabled;
-            let _=window.update(cx,|note,_,c|{if !visible{note.hide(c);}});
+            let _=window.update(cx,|note,_,c|{
+                note.set_delete_line_hotkey(self.prefs.delete_line_hotkey,c);
+                if !visible{note.hide(c);}
+            });
         }
         if !self.prefs.enabled{return;}
         for (index,(id,meta)) in entries.into_iter().enumerate(){
@@ -746,14 +750,14 @@ impl Controller{
             Command::CancelPreview(lease)=>{
                 if self.preview.is_some_and(|p|p.lease==lease){self.preview=None;self.opacity(cx);}
             }
-            Command::Settings{enabled,login,hotkey,opacity,auto_collapse_bar,lease,revision}=>{
+            Command::Settings{enabled,login,hotkey,opacity,auto_collapse_bar,delete_line_hotkey,lease,revision}=>{
                 if revision!=self.pref_revision || self.preview.is_some_and(|p|p.lease>lease){
                     self.error=Some("另一处已更新便签设置；请使用当前值重新保存。".into());
                     return Ok(());
                 }
                 let mut next=self.prefs.clone();
                 next.enabled=enabled;next.login=login;next.hotkey=hotkey;next.opacity=opacity;
-                next.auto_collapse_bar=auto_collapse_bar;
+                next.auto_collapse_bar=auto_collapse_bar;next.delete_line_hotkey=delete_line_hotkey;
                 match self.save_prefs(next,true,cx).await{
                     Ok(())=>{
                         self.error=Some("便签设置已保存。".into());

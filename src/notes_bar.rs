@@ -206,6 +206,7 @@ pub struct Flyout {
     draft_enabled:bool,
     draft_login:bool,
     draft_auto_collapse:bool,
+    draft_delete_line:bool,
     draft_revision:u64,
     lease:u64,
 }
@@ -228,13 +229,14 @@ impl Flyout{
         let data=state.read(cx).clone();
         let index=Index::build(data.catalog.as_deref());
         let draft_auto_collapse=data.prefs.auto_collapse_bar;
+        let draft_delete_line=data.prefs.delete_line_hotkey;
         let mut this=Self{hwnd,serial:0,hub:hwnd==0,fixture:hwnd!=0 && native::fixture_opt_in(),handle,focus:cx.focus_handle(),search,
             field:cx.new(|c|Field::new("例：Shift+F1",String::new(),c)),
             edit:cx.new(|c|Field::new("名称",String::new(),c)),
             pane:if hwnd==0{Pane::Manage}else{Pane::View},filter:Filter::All,groups_at:0,rows_at:0,
             opened_group:false,in_rows:false,flip:false,group_scroll:Default::default(),row_scroll:Default::default(),
             selected:None,form:None,data,index,matches:Rc::new(Vec::new()),draft_opacity:90,draft_enabled:false,
-            draft_login:false,draft_auto_collapse,draft_revision:0,lease:0};
+            draft_login:false,draft_auto_collapse,draft_delete_line,draft_revision:0,lease:0};
         this.rebuild_rows(cx);
         this
     }
@@ -272,6 +274,7 @@ impl Flyout{
         self.draft_enabled=self.data.prefs.enabled;
         self.draft_login=self.data.prefs.login;
         self.draft_auto_collapse=self.data.prefs.auto_collapse_bar;
+        self.draft_delete_line=self.data.prefs.delete_line_hotkey;
         self.draft_revision=self.data.pref_revision;
         self.lease=self.handle.lease();
         self.field.update(cx,|f,c|{
@@ -304,7 +307,7 @@ impl Flyout{
     }
     pub fn dimensions(&self)->(i32,i32){
         match self.pane{
-            Pane::File=>(324,276),Pane::Settings=>(362,309),Pane::Manage=>(586,350),
+            Pane::File=>(324,276),Pane::Settings=>(362,342),Pane::Manage=>(586,350),
             Pane::View=>{
                 let rows=self.index.groups.len().max(if self.opened_group{self.matches.len()+1}else{0});
                 (if self.opened_group{480}else{199},(81+30*rows.min(8)as i32).max(146))
@@ -357,7 +360,7 @@ impl Flyout{
     fn save_settings(&mut self,cx:&mut Context<Self>){
         self.handle.send(Command::Settings {enabled:self.draft_enabled,login:self.draft_enabled && self.draft_login,
             hotkey:self.field.read(cx).text().trim().to_owned(),opacity:self.draft_opacity,
-            auto_collapse_bar:self.draft_auto_collapse,
+            auto_collapse_bar:self.draft_auto_collapse,delete_line_hotkey:self.draft_delete_line,
             lease:self.lease,revision:self.draft_revision});
     }
     fn key(&mut self,event:&KeyDownEvent,w:&mut Window,cx:&mut Context<Self>){
@@ -457,6 +460,8 @@ impl Flyout{
                 })))
             .child(button("notes-auto-fold",if self.draft_auto_collapse{"工具栏自动收起：开"}else{"工具栏自动收起：关"},
                 cx,|s,_,c|{s.draft_auto_collapse=!s.draft_auto_collapse;c.notify();}))
+            .child(button("notes-delete-line",if self.draft_delete_line{"Ctrl+D 删除整行：开"}else{"Ctrl+D 删除整行：关"},
+                cx,|s,_,c|{s.draft_delete_line=!s.draft_delete_line;c.notify();}))
             .child(button("notes-save-settings","保存设置",cx,|s,_,c|s.save_settings(c)))
     }
 

@@ -7,7 +7,7 @@ use std::{cell::{Cell, RefCell}, collections::BTreeSet, ops::Range, path::PathBu
     sync::{Arc, atomic::{AtomicU64, Ordering}}, time::{Duration, Instant}};
 use uuid::Uuid;
 
-use super::{assets::{self, Picture}, capture, clipboard, editing, document::{self, Document, ImageRef, Parsed, Projection},
+use super::{assets::{self, Picture}, capture, clipboard, editing, document::{self, Document, ImageRef, Parsed, Projection, TaskRef},
     layout::{Layout, Painted}, native, prefs::OPACITY_MIN, workspace::{self, ImageSize, Meta, Paper},
     Command, Handle, Io, Mutation};
 
@@ -44,6 +44,7 @@ pub struct NoteView {
     pub raw_hwnd: u64,
     pub read_only: bool,
     edits_held: bool,
+    delete_line_hotkey:bool,
     pub visible: bool,
     pub opacity: u8,
     high_contrast: bool,
@@ -66,6 +67,8 @@ pub struct NoteView {
     follow: Rc<Cell<Follow>>,
     focus: FocusHandle,
     drag: bool,
+    task_press:Option<TaskRef>,
+    task_hover:bool,
     hover: Option<ImageRef>,
     preview: Option<Picture>,
     importing: Option<assets::Guard>,
@@ -84,19 +87,19 @@ pub struct NoteView {
 impl NoteView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(ws: Uuid,id:Uuid,root:PathBuf,app_root:PathBuf,commands:Handle,io:Io,
-        meta:Meta,raw_hwnd:u64,read_only:bool,text:String,recovery:Option<String>,opacity:u8,cx:&mut Context<Self>)->Self{
+        meta:Meta,raw_hwnd:u64,read_only:bool,text:String,recovery:Option<String>,opacity:u8,delete_line_hotkey:bool,cx:&mut Context<Self>)->Self{
         let doc=Document::new(text.clone());
         let parsed=Parsed::parse(doc.text());
         let key=ProjectionKey{epoch:doc.content_epoch,raw:false,active:None,image:None};
         let projection=Rc::new(parsed.project(doc.text(),false,None,None));
         let recovery=recovery.filter(|draft|draft!=&text);
-        Self{ws,id,root,app_root,commands,io,meta,raw_hwnd,read_only,edits_held:false,visible:false,opacity,
+        Self{ws,id,root,app_root,commands,io,meta,raw_hwnd,read_only,edits_held:false,delete_line_hotkey,visible:false,opacity,
             high_contrast:native::high_contrast(),paper_alpha:native::transparency(),
             doc,persisted:text,projection,parsed,key,parsed_epoch:0,exact_parse:true,parsing:false,editing:false,
             typed_image:None,fixture:native::fixture_opt_in() && ws.as_u128()==0x9681a67e_5e0f_4036_b7e6_2f349cb87e17,
             find_new_image:false,shape_epoch:1,painted:Rc::new(RefCell::new(None)),
             scroll:Rc::new(Cell::new(px(0.))),follow:Rc::new(Cell::new(Follow::None)),focus:cx.focus_handle(),
-            drag:false,hover:None,preview:None,importing:None,capture:None,requested:BTreeSet::new(),generation:Arc::new(AtomicU64::new(1)),
+            drag:false,task_press:None,task_hover:false,hover:None,preview:None,importing:None,capture:None,requested:BTreeSet::new(),generation:Arc::new(AtomicU64::new(1)),
             changed_since:None,edited:Instant::now(),delayed:false,saving:false,recoverable:false,
             problem:None,recovery}
     }
@@ -113,6 +116,8 @@ impl NoteView {
     pub fn deactivated(&mut self,cx:&mut Context<Self>){
         self.editing=false;
         self.drag=false;
+        self.task_press=None;
+        self.task_hover=false;
         self.doc.literal=None;
         self.typed_image=None;
         self.flush(cx);
@@ -127,6 +132,7 @@ impl NoteView {
         if reshape{self.shape_epoch=self.shape_epoch.wrapping_add(1);}
         cx.notify();
     }
+    pub fn set_delete_line_hotkey(&mut self,enabled:bool,cx:&mut Context<Self>){if self.delete_line_hotkey!=enabled{self.delete_line_hotkey=enabled;cx.notify();}}
     pub fn set_opacity(&mut self,opacity:u8,cx:&mut Context<Self>){
         if self.opacity!=opacity{self.opacity=opacity;cx.notify();}
     }
@@ -143,6 +149,7 @@ impl NoteView {
         if self.visible{
             self.visible=false;
             self.drag=false;
+            self.task_press=None;self.task_hover=false;
             self.hover=None;
             self.preview=None;
             self.editing=false;self.doc.literal=None;self.typed_image=None;
@@ -159,7 +166,7 @@ impl NoteView {
     pub fn hold_edits(&mut self,held:bool,cx:&mut Context<Self>){
         if self.edits_held==held{return;}
         self.edits_held=held;
-        if held{self.cancel_import(true);}
+        if held{self.task_press=None;self.cancel_import(true);}
         if held && self.doc.composing(){self.doc.cancel_composition();self.reproject(cx);}
         cx.notify();
     }
@@ -361,8 +368,47 @@ impl NoteView {
         Some((take,image))
     }
 
+    fn checkbox_at(&self,p:Point<Pixels>)->Option<TaskRef>{
+        let frame=self.painted.borrow();
+        frame.as_ref().filter(|p|p.layout.revision==self.shape_epoch)?.checkbox_at(p)
+    }
+
+    fn pointer_up(&mut self,p:Point<Pixels>,win:&mut Window,cx:&mut Context<Self>){
+        if let Some(pressed)=self.task_press.take(){
+            cx.stop_propagation();
+            if !self.visible||!self.can_edit()||self.doc.composing()||self.preview.is_some(){return;}
+            if self.checkbox_at(p).as_ref()!=Some(&pressed){return;}
+            // A large document may be awaiting its next exact parse. Never
+            // treat a stale marker as a task after a code-block edit.
+            let actual=if self.exact_parse&&self.parsed_epoch==self.doc.content_epoch{
+                self.parsed.task_marker(&pressed.marker).cloned()
+            }else{
+                Parsed::parse(self.doc.text()).task_marker(&pressed.marker).cloned()
+            };
+            if actual.as_ref().is_some_and(|task|*task==pressed)&&self.doc.toggle_task(&pressed){
+                self.reproject(cx);self.dirty(cx);
+                self.follow.set(Follow::None);
+                win.notify_text_input_changed(&self.focus);
+                // No focus() and no forced caret/selection scroll.
+                cx.notify();
+            }
+        }else if std::mem::take(&mut self.drag){self.selection(win,cx);}
+    }
+    fn pointer_cancel(&mut self,win:&mut Window,cx:&mut Context<Self>){
+        self.task_press=None;
+        if std::mem::take(&mut self.drag){self.selection(win,cx);}
+    }
+
     fn pointer_down(&mut self,event:&MouseDownEvent,win:&mut Window,cx:&mut Context<Self>){
         if self.doc.composing(){return;}
+        self.task_press=None;
+        let mods=event.modifiers;
+        if self.visible&&self.can_edit()&&self.preview.is_none()&&!mods.shift&&!mods.control&&!mods.alt&&!mods.platform{
+            if let Some(task)=self.checkbox_at(event.position){
+                self.task_press=Some(task);self.drag=false;
+                cx.stop_propagation();return;
+            }
+        }
         let hit=self.at(event.position);
         self.focus(win,cx);
         self.editing=true;
@@ -389,6 +435,9 @@ impl NoteView {
     }
 
     fn pointer_move(&mut self,event:&MouseMoveEvent,win:&mut Window,cx:&mut Context<Self>){
+        let over=self.preview.is_none()&&self.can_edit()&&!self.drag&&self.checkbox_at(event.position).is_some();
+        if over!=self.task_hover{self.task_hover=over;cx.notify();}
+        if self.task_press.is_some(){return;}
         let found=self.at(event.position);
         if self.drag && event.pressed_button==Some(MouseButton::Left) && !self.doc.composing(){
             if let Some((index,_))=found{
@@ -631,6 +680,10 @@ impl NoteView {
         match (mods.control,key){
             (true,"n") if !self.edits_held=>self.commands.send(Command::New(Some(self.ws),self.meta.group)),
             (true,"a")=>self.doc.select(0..self.doc.text().len(),false),
+            (true,"d") if self.delete_line_hotkey&&self.visible&&self.can_edit()&&self.preview.is_none()&&
+                !mods.shift&&!mods.alt&&!mods.platform=>{
+                changed=self.doc.delete_logical_lines();
+            }
             (true,"c"|"x")=>{
                 if let Some(pic)=self.selected_image().filter(|_|key=="c"){
                     self.copy_bitmap(pic,cx);
@@ -759,6 +812,14 @@ impl Render for NoteView{
     fn render(&mut self,win:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let (paper,strip,ink,selection,placeholder)=self.theme();
         if self.fixture{
+            let active_task=self.key.active.as_ref().is_some_and(|r|self.doc.text().get(r.clone()).is_some_and(|s|s.contains("TaskOne")));
+            let task_visible=self.projection.text.contains("1. ☐ TaskOne");
+            let first=self.projection.tasks.first();
+            let complete=first.is_some_and(|item|item.task.checked);
+            let struck=first.is_some_and(|item|self.projection.pieces.iter().any(|piece|
+                piece.source.start>=item.task.body.start&&piece.source.end<=item.task.body.end&&piece.style&document::DONE!=0));
+            let marker_clear=first.is_some_and(|item|self.projection.pieces.iter().all(|piece|
+                piece.source.start>=item.task.marker.end||piece.source.end<=item.task.marker.start||piece.style&document::DONE==0));
             let observed=(self.opacity as u32)
                 | (u32::from(self.doc.text().contains("**BoldProbe**"))<<8)
                 | (u32::from(self.projection.text.contains("**BoldProbe**"))<<9)
@@ -766,9 +827,11 @@ impl Render for NoteView{
                 | (u32::from(self.importing.is_some())<<11)
                 | (u32::from(self.problem.is_some())<<12)
                 | (u32::from(self.focus.is_focused(win))<<13)
-                | (u32::from(self.projection.text.contains("1. [ ] TaskOne"))<<14)
-                | (u32::from(self.projection.text.contains("1. ☐ TaskOne"))<<15)
-                | (u32::from(self.projection.text.contains('\u{2003}'))<<16);
+                | (u32::from(active_task&&task_visible)<<14)
+                | (u32::from(!active_task&&task_visible)<<15)
+                | (u32::from(self.projection.text.contains('\u{2003}'))<<16)
+                | (u32::from(complete)<<17)|(u32::from(struck)<<18)|(u32::from(marker_clear)<<19)
+                | (u32::from(self.delete_line_hotkey)<<20);
             native::publish_fixture(self.raw_hwnd,observed);
         }
         use native::Control::*;
@@ -796,10 +859,11 @@ impl Render for NoteView{
         let follow=self.follow.clone();
         let mut body=div().id("notes-editor").tab_index(0).track_focus(&focus).relative().flex_1().min_h_0().w_full()
             .overflow_hidden().bg(paper).cursor(gpui::CursorStyle::IBeam)
+            .when(self.task_hover,|s|s.cursor_pointer())
             .on_mouse_down(MouseButton::Left,cx.listener(Self::pointer_down))
             .on_mouse_move(cx.listener(Self::pointer_move))
-             .on_mouse_up(MouseButton::Left,cx.listener(|s,_,w,c|{if std::mem::take(&mut s.drag){s.selection(w,c);}}))
-            .on_mouse_up_out(MouseButton::Left,cx.listener(|s,_,w,c|{if std::mem::take(&mut s.drag){s.selection(w,c);}}))
+             .on_mouse_up(MouseButton::Left,cx.listener(|s,event,w,c|s.pointer_up(event.position,w,c)))
+            .on_mouse_up_out(MouseButton::Left,cx.listener(|s,_,w,c|s.pointer_cancel(w,c)))
             .on_scroll_wheel(cx.listener(|s,event:&ScrollWheelEvent,_,c|{
                 let delta=event.delta.pixel_delta(px(22.));
                 s.scroll.set((s.scroll.get()-delta.y).max(px(0.)));
@@ -833,7 +897,7 @@ impl Render for NoteView{
                     Painted{layout,area:bounds,scroll:offset}
                 },
                 move |bounds,frame,win,app|{
-                    let (selected,marked,caret,targets,focus,io,workspace)={
+                    let (selected,marked,caret,targets,focus,io,workspace,fixture,raw)={
                         let note=painter.read(app);
                         let active=note.focus.is_focused(win);
                         let selected=if active||note.hover.is_some(){note.projection.view_range(note.doc.selection.clone())}else{0..0};
@@ -842,9 +906,10 @@ impl Render for NoteView{
                         let targets:Vec<_>=frame.visible_images()
                             .filter(|img|!note.requested.contains(&img.target)&&note.io.get(note.ws,&img.target).is_none())
                             .map(|img|img.target.clone()).take(4).collect();
-                        (selected,marked,caret,targets,note.focus.clone(),note.io.clone(),note.ws)
+                        (selected,marked,caret,targets,note.focus.clone(),note.io.clone(),note.ws,note.fixture,note.raw_hwnd)
                     };
                     frame.draw(selected,marked,caret,(selection,ink,placeholder),|asset|io.get(workspace,asset).flatten(),win,app);
+                    if fixture{native::publish_checkbox_fixture(raw,&frame.fixture_boxes());}
                     if !targets.is_empty(){
                         let weak=painter.downgrade();
                         app.defer(move|app|{let _=weak.update(app,|note,cx|for target in targets{note.request_image(target,cx);});});

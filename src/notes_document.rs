@@ -4,14 +4,31 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use unicode_segmentation::UnicodeSegmentation;
 use super::workspace::MAX_TEXT;
 
-pub const BOLD: u8 = 1;
-pub const ITALIC: u8 = 2;
-pub const CODE: u8 = 4;
-pub const LINK: u8 = 8;
-pub const QUOTE: u8 = 16;
-pub const TABLE: u8 = 32;
-pub const STRIKE: u8 = 64;
-pub const HEADING: u8 = 128;
+pub type Style = u16;
+pub const BOLD: Style = 1;
+pub const ITALIC: Style = 2;
+pub const CODE: Style = 4;
+pub const LINK: Style = 8;
+pub const QUOTE: Style = 16;
+pub const TABLE: Style = 32;
+pub const STRIKE: Style = 64;
+pub const HEADING: Style = 128;
+pub const DONE: Style = 256;
+pub const BOX: Style = 512;
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct TaskRef {
+    pub marker: Range<usize>,
+    pub body: Range<usize>,
+    pub checked: bool,
+}
+
+#[derive(Clone,Debug)]
+pub struct ProjectedTask {
+    pub task: TaskRef,
+    pub view: Range<usize>,
+    pub graphical: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageRef {
@@ -25,7 +42,7 @@ pub struct ImageRef {
 pub struct Piece {
     pub source: Range<usize>,
     pub view: Range<usize>,
-    pub style: u8,
+    pub style: Style,
     pub image: Option<ImageRef>,
     linear: bool,
 }
@@ -34,12 +51,14 @@ pub struct Piece {
 pub struct Projection {
     pub text: String,
     pub pieces: Vec<Piece>,
+    pub tasks: Vec<ProjectedTask>,
 }
 #[derive(Clone, Debug)]
 struct Substitution {
     source: Range<usize>,
     text: String,
     image: Option<ImageRef>,
+    task: bool,
 }
 
 fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool { a.start < b.end && b.start < a.end }
@@ -53,11 +72,11 @@ fn trim_markers(subs: &mut Vec<Substitution>, range: &Range<usize>, n: usize) {
 
 fn substitute(subs: &mut Vec<Substitution>, source: Range<usize>, text: &str) {
     if !source.is_empty() {
-        subs.push(Substitution { source, text: text.into(), image: None });
+        subs.push(Substitution { source, text: text.into(), image: None, task:false });
     }
 }
 
-fn tag_style(tag: &Tag<'_>) -> u8 {
+fn tag_style(tag: &Tag<'_>) -> Style {
     match tag {
         Tag::Heading { .. } => HEADING | BOLD,
         Tag::Emphasis => ITALIC,
@@ -72,7 +91,7 @@ fn tag_style(tag: &Tag<'_>) -> u8 {
     }
 }
 
-fn add_style(marks: &mut Vec<(usize, u8, bool)>, range: &Range<usize>, style: u8) {
+fn add_style(marks: &mut Vec<(usize, Style, bool)>, range: &Range<usize>, style: Style) {
     if style != 0 && !range.is_empty() {
         marks.push((range.start, style, true));
         marks.push((range.end, style, false));
@@ -82,12 +101,13 @@ fn add_style(marks: &mut Vec<(usize, u8, bool)>, range: &Range<usize>, style: u8
 #[derive(Clone, Default)]
 pub struct Parsed {
     subs: Vec<Substitution>,
-    styles: Vec<(usize, u8, bool)>,
-    spans: Vec<(Range<usize>,u8)>,
+    styles: Vec<(usize, Style, bool)>,
+    spans: Vec<(Range<usize>,Style)>,
     multiline: Vec<Range<usize>>,
     protected: Vec<Range<usize>>,
     quotes: Vec<Range<usize>>,
     items: Vec<(usize, Option<u64>)>,
+    tasks: Vec<TaskRef>,
 }
 
 #[derive(Clone, Debug)]
@@ -107,6 +127,18 @@ impl Delta {
     }
 }
 
+fn task_at(source:&str,start:usize,subs:&mut Vec<Substitution>,tasks:&mut Vec<TaskRef>){
+    let Some(marker)=source.get(start..start+3) else{return;};
+    let checked=match marker{"[ ]"=>false,"[x]"|"[X]"=>true,_=>return};
+    if tasks.last().is_some_and(|task|task.marker.start==start){return;}
+    let end=start+3;
+    let line=&source[end..source[end..].find('\n').map_or(source.len(),|n|end+n)];
+    let body_end=end+line.trim_end_matches('\r').len();
+    let body=(end+super::editing::spaces(line)).min(body_end)..body_end;
+    tasks.push(TaskRef{marker:start..end,body,checked});
+    subs.push(Substitution{source:start..end,text:if checked{"☑".into()}else{"☐".into()},image:None,task:true});
+}
+
 impl Parsed {
     pub fn parse(source: &str) -> Self {
         let mut subs = Vec::new();
@@ -115,6 +147,7 @@ impl Parsed {
         let mut multiline=Vec::new();
         let (mut protected,mut quotes,mut items)=(Vec::new(),Vec::new(),Vec::new());
         let mut list=Vec::<Option<u64>>::new();
+        let mut tasks=Vec::new();
         let mut image: Option<(ImageRef, usize)> = None;
         let parser_options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
         for (event, range) in Parser::new_ext(source, parser_options).into_offset_iter() {
@@ -125,7 +158,7 @@ impl Parsed {
                         *depth -= 1;
                         if *depth == 0 {
                             let (open, _) = image.take().expect("open image");
-                            subs.push(Substitution { source: open.source.clone(), text: "\u{fffc}".into(), image: Some(open) });
+                            subs.push(Substitution { source: open.source.clone(), text: "\u{fffc}".into(), image: Some(open),task:false });
                         }
                     }
                     Event::Text(text) | Event::Code(text) => {
@@ -180,6 +213,19 @@ impl Parsed {
                             if let Some((kind,len))=super::editing::marker(&raw_text[offset..]){
                                 let at=range.start+offset;
                                 items.push((at,ordinal));
+                                // Some CommonMark parsers do not emit a task
+                                // token until the item has content. Accept an
+                                // explicitly empty marker in a real list item,
+                                // but not an indented code block or prose.
+                                let rest=&raw_text[offset+len..];
+                                let padding=super::editing::spaces(rest);
+                                if (1..=4).contains(&padding)&&rest.as_bytes()[..padding].iter().all(|&b|b==b' '){
+                                    let first=rest[padding..].split('\n').next().unwrap_or("");
+                                    if ["[ ]","[x]","[X]"].into_iter().any(|m|first.strip_prefix(m)
+                                        .is_some_and(|body|body.trim_matches([' ','\t','\r']).is_empty())){
+                                        task_at(source,at+len+padding,&mut subs,&mut tasks);
+                                    }
+                                }
                                 match kind{
                                     super::editing::Marker::Bullet(_)=>substitute(&mut subs,at..at+len,"•"),
                                     super::editing::Marker::Ordered(sep) if ordinal.is_some()=>{
@@ -227,7 +273,7 @@ impl Parsed {
                                 if idx == 1 && line.chars().all(|c| matches!(c,'|' | '-' | ':' | ' ' | '\r' | '\n' | '\t')) {
                                     let n = line.trim_end_matches(['\r','\n']).len();
                                     if n > 0 {
-                                        subs.push(Substitution { source: offset..offset + n, text: "─".repeat(n.min(80)), image: None });
+                                        subs.push(Substitution { source: offset..offset + n, text: "─".repeat(n.min(80)), image: None,task:false });
                                     }
                                 } else {
                                     for (j, c) in line.char_indices() {
@@ -248,8 +294,8 @@ impl Parsed {
                     let n = raw_text.bytes().take_while(|&b| b == b'\x60').count();
                     if n > 0 { trim_markers(&mut subs, &range, n); }
                 }
-                Event::TaskListMarker(checked) =>
-                    substitute(&mut subs, range, if checked { "☑" } else { "☐" }),
+                Event::TaskListMarker(_) =>
+                    task_at(source,range.start,&mut subs,&mut tasks),
                 Event::Text(text) if text.as_ref() != raw_text && !raw_text.contains('\n') => {
                     // Escape/entity rewrites are indivisible projection pieces, not guesses at byte offsets.
                     substitute(&mut subs, range, text.as_ref());
@@ -269,9 +315,15 @@ impl Parsed {
         subs.sort_by_key(|item|(item.source.start,usize::MAX-item.source.end));
         multiline.sort_unstable_by_key(|r|(r.start,usize::MAX-r.end));
         items.sort_unstable_by_key(|(at,_)|*at);
-        let mut out=Self{subs,styles:Vec::new(),spans,multiline,protected,quotes,items};
+        tasks.sort_unstable_by_key(|task|task.marker.start);
+        let mut out=Self{subs,styles:Vec::new(),spans,multiline,protected,quotes,items,tasks};
         out.rebuild_styles();
         out
+    }
+
+    pub fn task_marker(&self,marker:&Range<usize>)->Option<&TaskRef>{
+        let i=self.tasks.binary_search_by_key(&marker.start,|task|task.marker.start).ok()?;
+        (self.tasks[i].marker==*marker).then(||&self.tasks[i])
     }
 
     pub fn ordinal_at(&self, at:usize)->Option<Option<u64>>{
@@ -307,8 +359,13 @@ impl Parsed {
     /// is in flight. Only untouched substitutions survive; never project
     /// provisional composition as markup. New syntax is published by version.
     pub fn remap(&mut self, delta:&Delta){
+        self.tasks.retain_mut(|task|{
+            let (Some(marker),Some(body))=(delta.move_range(&task.marker),delta.move_range(&task.body))else{return false;};
+            task.marker=marker;task.body=body;true
+        });
         self.subs.retain_mut(|item|{
             let Some(next)=delta.move_range(&item.source)else{return false;};
+            if item.task && self.tasks.binary_search_by_key(&next.start,|task|task.marker.start).is_err(){return false;}
             item.source=next.clone();
             if let Some(img)=item.image.as_mut(){img.source=next;}
             true
@@ -325,17 +382,21 @@ impl Parsed {
     fn rebuild_styles(&mut self){
         self.styles.clear();
         for (range,style) in &self.spans{add_style(&mut self.styles,range,*style);}
+        for task in &self.tasks{if task.checked{add_style(&mut self.styles,&task.body,DONE);}}
         self.styles.sort_unstable_by_key(|(at,_,starts)|(*at,*starts));
     }
 
     pub fn project(&self,source:&str,raw:bool,active:Option<&Range<usize>>,literal_image:Option<&Range<usize>>)->Projection{
         let mut out=Projection::default();
-        if raw{out.push(0..source.len(),source,0,None,true);return out;}
+        let literal_all=0..source.len();
+        let active=if raw{Some(&literal_all)}else{active};
         let mut input=0;
         let mut style_pos=0;
-        let mut mask=[0u32;8];
-        let end_item=Substitution{source:source.len()..source.len(),text:String::new(),image:None};
+        let mut mask=[0u32;10];
+        let end_item=Substitution{source:source.len()..source.len(),text:String::new(),image:None,task:false};
         for item in self.subs.iter().filter(|item|{
+            if raw{return false;}
+            if item.task{return true;}
             if let Some(image)=&item.image{
                 !literal_image.is_some_and(|range|overlaps(range,&image.source))
             }else{
@@ -352,12 +413,18 @@ impl Parsed {
                     if range.start<=input && input<range.end{literal=true;end=end.min(range.end);}
                     else if input<range.start{end=end.min(range.start);}
                 }
-                if let Some(text)=source.get(input..end){out.push(input..end,text,if literal{0}else{style},None,true);}
+                if let Some(text)=source.get(input..end){out.push(input..end,text,if literal{style&DONE}else{style},None,true);}
                 input=end;
             }
             let style=consume_style(&self.styles,&mut style_pos,&mut mask,input);
-            if !item.text.is_empty(){out.push(item.source.clone(),&item.text,style,item.image.clone(),false);}
+            if !item.text.is_empty(){
+                out.push(item.source.clone(),&item.text,if item.task{BOX}else{style},item.image.clone(),false);
+            }
             input=item.source.end;
+        }
+        for task in &self.tasks{
+            let view=out.view_range(task.marker.clone());
+            if !view.is_empty(){out.tasks.push(ProjectedTask{task:task.clone(),view,graphical:!raw});}
         }
         out
     }
@@ -368,7 +435,7 @@ impl Projection {
     pub fn from_source(source:&str,raw:bool,literal:Option<&Range<usize>>)->Self{
         Parsed::parse(source).project(source,raw,literal,literal)
     }
-    fn push(&mut self, source: Range<usize>, text: &str, style: u8, image: Option<ImageRef>, linear: bool) {
+    fn push(&mut self, source: Range<usize>, text: &str, style: Style, image: Option<ImageRef>, linear: bool) {
         if !linear || !text.as_bytes().contains(&b'\t') {
             return self.push_piece(source,text,style,image,linear);
         }
@@ -383,7 +450,7 @@ impl Projection {
         self.push_piece(source.start+from..source.end,&text[from..],style,None,true);
     }
 
-    fn push_piece(&mut self,source:Range<usize>,text:&str,style:u8,image:Option<ImageRef>,linear:bool){
+    fn push_piece(&mut self,source:Range<usize>,text:&str,style:Style,image:Option<ImageRef>,linear:bool){
         if text.is_empty() { return; }
         let start = self.text.len();
         self.text.push_str(text);
@@ -424,7 +491,7 @@ impl Projection {
     }
 }
 
-fn consume_style(events: &[(usize, u8, bool)], index: &mut usize, counts: &mut [u32; 8], offset: usize) -> u8 {
+fn consume_style(events: &[(usize, Style, bool)], index: &mut usize, counts: &mut [u32; 10], offset: usize) -> Style {
     while let Some(&(at, style, starts)) = events.get(*index).filter(|(at, _, _)| *at <= offset) {
         let _ = at;
         for (i, count) in counts.iter_mut().enumerate() {
@@ -445,6 +512,7 @@ struct Edit {
     before: Range<usize>,
     reversed: bool,
     after: Range<usize>,
+    after_reversed: bool,
 }
 
 struct Composition {
@@ -522,7 +590,7 @@ impl Document {
         if self.composing() { return self.finish_composition(Some(replacement)); }
         let Some(old) = self.text.get(range.clone()) else { return false; };
         let mut edit = Edit { start: range.start, old: old.to_owned(), new: replacement.to_owned(),
-            before: self.selection.clone(), reversed: self.reversed(), after: 0..0 };
+            before: self.selection.clone(), reversed: self.reversed(), after: 0..0,after_reversed:false };
         if edit.old == edit.new {
             let at = range.start + replacement.len();
             self.select(at..at, false);
@@ -534,6 +602,30 @@ impl Document {
         edit.after = self.selection.clone();
         self.remember(edit);
         true
+    }
+
+    /// Toggle only the checked byte. The previous caret and even a
+    /// reversed selection survive both the click and its undo/redo.
+    pub fn toggle_task(&mut self, task:&TaskRef)->bool{
+        if self.composing(){return false;}
+        let Some(marker)=self.text.get(task.marker.clone())else{return false;};
+        let old=match marker{"[ ]" if !task.checked=>" ","[x]" if task.checked=>"x","[X]" if task.checked=>"X",_=>return false};
+        let next=if task.checked{" "}else{"x"};
+        let start=task.marker.start+1;
+        let before=self.selection.clone();
+        let reversed=self.reversed();
+        let edit=Edit{start,old:old.to_owned(),new:next.to_owned(),before:before.clone(),reversed,
+            after:before.clone(),after_reversed:reversed};
+        if !self.insert(start..start+1,next){return false;}
+        self.select(before,reversed);
+        self.remember(edit);
+        true
+    }
+
+    pub fn delete_logical_lines(&mut self)->bool{
+        if self.composing(){return false;}
+        let range=logical_lines(&self.text,self.selection.clone());
+        range.is_some_and(|range|self.replace(range,""))
     }
 
     fn remember(&mut self, edit: Edit) {
@@ -572,7 +664,7 @@ impl Document {
         let now = if redo { &edit.old } else { &edit.new };
         let next = if redo { &edit.new } else { &edit.old };
         if !self.insert(edit.start..edit.start + now.len(), next) { return false; }
-        if redo { self.select(edit.after.clone(), false); self.undo.push(edit); }
+        if redo { self.select(edit.after.clone(), edit.after_reversed); self.undo.push(edit); }
         else { self.select(edit.before.clone(), edit.reversed); self.redo.push(edit); }
         self.revision = self.revision.wrapping_add(1);
         true
@@ -606,7 +698,7 @@ impl Document {
         self.select(at..at, false);
         if changed {
             self.remember(Edit { start: composing.range.start, old: composing.original, new: value,
-                before: composing.before, reversed: composing.reversed, after: self.selection.clone() });
+                before: composing.before, reversed: composing.reversed, after: self.selection.clone(),after_reversed:false });
         }
         changed
     }
@@ -623,6 +715,26 @@ impl Document {
         if let Some(phase) = &self.composition { text.replace_range(phase.range.clone(), &phase.original); }
         text
     }
+}
+
+/// Half-open selection: a next line at selection.end is not touched.
+/// A terminal logical row without its own EOL consumes its preceding EOL
+/// instead, including both bytes of CRLF. Visual wrapping is irrelevant.
+fn logical_lines(text:&str, selection:Range<usize>)->Option<Range<usize>>{
+    if text.is_empty()||text.get(selection.clone()).is_none(){return None;}
+    let bytes=text.as_bytes();
+    let mut start=bytes[..selection.start].iter().rposition(|&b|b==b'\n').map_or(0,|n|n+1);
+    let touched=if selection.is_empty(){selection.end}else{selection.end-1};
+    let end=if let Some(n)=bytes[touched..].iter().position(|&b|b==b'\n'){
+        touched+n+1
+    }else{
+        if start>0{
+            start-=1;
+            if start>0 && bytes[start-1]==b'\r'{start-=1;}
+        }
+        bytes.len()
+    };
+    (start<end).then_some(start..end)
 }
 
 pub fn char_boundary(text: &str, mut offset: usize) -> usize {
@@ -702,8 +814,115 @@ mod tests {
         assert!(rendered.text.contains("│ quote"));
         let at=source.find('二').unwrap();
         let unit=parsed.unit(source,at);
-        assert!(parsed.project(source,false,Some(&unit),None).text.contains("1. [x] 二"));
+        assert!(parsed.project(source,false,Some(&unit),None).text.contains("1. ☑ 二"));
         assert_eq!(parsed.project(source,true,None,None).text,source);
+    }
+
+    #[test]
+    fn task_controls_preserve_source_rich_body_and_nesting() {
+        let source="1. [ ] **One**\n   - [X] child\n2. [x] **Done** and [label](local)\n\nplain [ ] text\n\n~~~\n- [ ] code\n~~~\n\n    - [ ] indented";
+        let parsed=Parsed::parse(source);
+        assert_eq!(parsed.tasks.len(),3);
+        assert_eq!(parsed.tasks.iter().map(|t|&source[t.marker.clone()]).collect::<Vec<_>>(),vec!["[ ]","[X]","[x]"]);
+        let view=parsed.project(source,false,None,None);
+        assert_eq!(view.tasks.len(),3);
+        assert!(view.tasks.iter().all(|t|t.graphical && &view.text[t.view.clone()]==if t.task.checked{"☑"}else{"☐"}));
+        for t in &view.tasks {
+            assert!(view.pieces.iter().filter(|p|overlaps(&p.source,&t.task.marker)).all(|p|p.style&BOX!=0&&p.style&DONE==0));
+            assert!(view.pieces.iter().filter(|p|overlaps(&p.source,&t.task.body)).all(|p|(p.style&DONE!=0)==t.task.checked));
+        }
+        assert!(view.pieces.iter().any(|p|p.style&(DONE|BOLD)==(DONE|BOLD) && &view.text[p.view.clone()]=="Done"));
+        assert!(view.pieces.iter().any(|p|p.style&(DONE|LINK)==(DONE|LINK) && &view.text[p.view.clone()]=="label"));
+        let active=parsed.unit(source,source.find("**One**").unwrap()+3);
+        assert!(parsed.project(source,false,Some(&active),None).text.contains("☐ **One**"));
+        let raw=parsed.project(source,true,None,None);
+        assert_eq!(raw.text,source);
+        assert!(raw.tasks.iter().all(|t|!t.graphical&&raw.text[t.view.clone()]==source[t.task.marker.clone()]));
+        // An explicitly empty task still exposes a checkbox, not a raw
+        // accidental match inside indented code or prose.
+        let empty=Parsed::parse("- [ ] \n\n- plain [ ]\n\n    code [ ]");
+        assert_eq!(empty.tasks.len(),1);
+        assert!(Parsed::parse("~~~\n- [ ] \n~~~").tasks.is_empty());
+    }
+
+    #[test]
+    fn task_click_is_one_checked_byte_one_undo_and_keeps_selection(){
+        let source="1. [ ] **中**\n2. [X] second";
+        let mut doc=Document::new(source.into());
+        let range=source.find("second").unwrap()..source.len();
+        doc.select(range.clone(),true);
+        let marker=Parsed::parse(source).tasks[0].clone();
+        assert!(doc.toggle_task(&marker));
+        let checked=source.replacen("[ ]","[x]",1);
+        assert_eq!(doc.text(),checked);
+        assert_eq!(doc.selection,range);
+        assert!(doc.reversed());
+        assert!(!doc.toggle_task(&marker)); // stale state cannot undo a newer edit
+        assert!(doc.undo(false));
+        assert_eq!(doc.text(),source);
+        assert!(doc.reversed());
+        assert!(doc.undo(true));
+        assert_eq!(doc.text(),checked);
+        assert!(doc.reversed());
+        let done=Parsed::parse(doc.text()).tasks[0].clone();
+        assert!(doc.toggle_task(&done));
+        assert_eq!(doc.text(),source);
+        assert_eq!(doc.selection,range);
+        let upper=Parsed::parse(doc.text()).tasks[1].clone();
+        assert!(doc.toggle_task(&upper));
+        assert!(doc.undo(false));
+        assert_eq!(doc.text(),source); // uppercase marker preserved by undo
+        doc.mark(0..0,"ni",None);
+        assert!(!doc.toggle_task(&marker));
+        assert_eq!(doc.committed(),source);
+    }
+
+    #[test]
+    fn delete_logical_lines_handles_unicode_blank_rows_eof_crlf_and_undo(){
+        for (text,needle,expected) in [
+            ("a\r\n中😀\r\nz","😀","a\r\nz"),
+            ("a\r\n中😀","😀","a"),
+            ("a\n\nb","\nb","a\nb"),
+            ("a\r\nb\r\n","", "a\r\nb"),
+            ("one","one",""),
+            ("one\nnext","one","next"),
+            ("a\r\nb","\r\nb","b"),
+        ]{
+            let mut doc=Document::new(text.into());
+            let at=if needle.is_empty(){text.len()}else{text.find(needle).unwrap()};
+            doc.select(at..at,false);
+            assert!(doc.delete_logical_lines(),"{text:?}");
+            assert_eq!(doc.text(),expected,"{text:?} at {at}");
+            assert!(doc.undo(false));
+            assert_eq!(doc.text(),text);
+            assert_eq!(doc.selection,at..at);
+            assert!(doc.undo(true));
+            assert_eq!(doc.text(),expected);
+        }
+        let mut empty=Document::new(String::new());
+        assert!(!empty.delete_logical_lines());
+        let mut ime=Document::new("one\n二".into());
+        ime.mark(0..0,"ni",None);
+        assert!(!ime.delete_logical_lines());
+        assert_eq!(ime.committed(),"one\n二");
+    }
+
+    #[test]
+    fn delete_selection_respects_exclusive_next_row_and_reversed_undo(){
+        let source="head\r\n甲long line\r\nsecond\r\ntail";
+        let a=source.find("long").unwrap();
+        let b=source.find("tail").unwrap();
+        let mut doc=Document::new(source.into());
+        doc.select(a..b,true);
+        assert!(doc.delete_logical_lines());
+        assert_eq!(doc.text(),"head\r\ntail");
+        assert!(doc.undo(false));
+        assert_eq!(doc.text(),source);
+        assert_eq!(doc.selection,a..b);
+        assert!(doc.reversed());
+        doc.select(a..source.len(),false);
+        assert!(doc.delete_logical_lines());
+        assert_eq!(doc.text(),"head");
     }
 
     #[test]

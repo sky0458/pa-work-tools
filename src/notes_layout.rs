@@ -1,8 +1,8 @@
 //! The same wrapped lines drive painting, caret, mouse hits, and the TSF text extent.
 use gpui::{fill, point, px, size, App, Bounds, ContentMask, Corners, FontStyle, FontWeight, Hsla,
-    Pixels, Point, TextAlign, TextRun, Window, WrappedLine};
+    Pixels, Point, StrikethroughStyle, TextAlign, TextRun, Window, WrappedLine};
 use std::{collections::HashMap, ops::Range, rc::Rc};
-use super::{assets::Picture, document::{self, ImageRef, Projection}, workspace::{ImageSize, Meta}};
+use super::{assets::Picture, document::{self, ImageRef, Projection, TaskRef, Style}, workspace::{ImageSize, Meta}};
 
 const ROW: f32 = 21.;
 const INSET: f32 = 9.;
@@ -17,12 +17,18 @@ pub struct Layout {
     shapes: HashMap<LineKey,Rc<WrappedLine>>,
 }
 #[derive(Clone,PartialEq,Eq,Hash)]
-struct LineKey { text: String, styles: Vec<(usize,u8)> }
+struct LineKey { text: String, styles: Vec<(usize,Style)> }
 pub struct Row {
     pub range: Range<usize>,
     pub top: Pixels,
     pub height: Pixels,
     pub part: Part,
+    boxes:Vec<Checkbox>,
+}
+struct Checkbox{
+    task:TaskRef,
+    bounds:Bounds<Pixels>,
+    graphical:bool,
 }
 pub enum Part {
     Text { shaped: Option<Rc<WrappedLine>>, line_height: Pixels },
@@ -54,11 +60,14 @@ impl Layout {
             };
             let label = if image.alt.trim().is_empty() { "图片".to_owned() } else { image.alt.clone() };
             let label = format!("▧ {}", label.replace(['\n','\r']," "));
-            let run = TextRun { len:label.len(),font:win.text_style().font(),color:ink,background_color:None,underline:None,strikethrough:None };
+            let done=p.pieces.get(p.pieces.partition_point(|piece|piece.view.end<=range.start))
+                .is_some_and(|piece|piece.style&document::DONE!=0);
+            let run = TextRun { len:label.len(),font:win.text_style().font(),color:ink,background_color:None,underline:None,
+                strikethrough:done.then_some(StrikethroughStyle{thickness:px(1.),color:Some(ink)}) };
             let title = win.text_system().shape_text(label.into(),px(13.),&[run],Some(available),Some(1))
                 .ok().and_then(|lines|lines.into_iter().next());
             out.rows.push(Row {range:range.clone(),top:out.height,height,
-                part:Part::Image{image:image.clone(),title,mode,aspect}});
+                part:Part::Image{image:image.clone(),title,mode,aspect},boxes:Vec::new()});
             out.height += height;
             cursor = range.end;
         }
@@ -110,8 +119,12 @@ impl Layout {
                         if kind & document::BOLD != 0 {font.weight=FontWeight::BOLD;}
                         if kind & document::ITALIC != 0 {font.style=FontStyle::Italic;}
                         if kind & (document::TABLE|document::CODE) != 0 {font.family="Consolas".into();}
-                        let color=if kind & document::LINK != 0 && !self.high{gpui::rgb(0x185c92).into()}else{self.ink};
-                        runs.push(TextRun {len,font,color,background_color:None,underline:None,strikethrough:None});
+                        let color=if kind&document::BOX!=0{gpui::rgba(0x00000000).into()}
+                            else if kind & document::LINK != 0 && !self.high{gpui::rgb(0x185c92).into()}else{self.ink};
+                        let strike=if kind&(document::STRIKE|document::DONE)!=0 && kind&document::BOX==0{
+                            Some(StrikethroughStyle{thickness:px(1.),color:Some(self.ink)})
+                        }else{None};
+                        runs.push(TextRun {len,font,color,background_color:None,underline:None,strikethrough:strike});
                     }
                     win.text_system().shape_text(key.text.clone().into(),px(font_size),&runs,Some(width),None)
                         .ok().and_then(|lines|lines.into_iter().next().map(Rc::new))
@@ -119,7 +132,24 @@ impl Layout {
         };
         if let Some(line)=&shaped{self.shapes.insert(key,line.clone());}
         let height=shaped.as_ref().map_or(line_height,|line|line.size(line_height).height);
-        self.rows.push(Row{range,top:self.height,height,part:Part::Text{shaped,line_height}});
+        let mut boxes=Vec::new();
+        if let Some(line)=shaped.as_ref(){
+            let first=p.tasks.partition_point(|task|task.view.end<=range.start);
+            for task in p.tasks[first..].iter().take_while(|task|task.view.start<range.end){
+                if task.view.start<range.start||task.view.end>range.end{continue;}
+                let Some(a)=line.position_for_index(task.view.start-range.start,line_height)else{continue;};
+                let Some(b)=line.position_for_index(task.view.end-range.start,line_height)else{continue;};
+                let width=if a.y==b.y{(b.x-a.x).abs().max(px(1.))}else{px(14.)};
+                // Reserve the marker's actual measured advance; paint a
+                // larger outline centered in that advance and its natural
+                // neighboring whitespace. No simulated character padding.
+                let (w,h)=if task.graphical{(px(17.),px(17.))}
+                    else{(width,line_height-px(2.))};
+                let rect=Bounds::new(point(px(INSET)+a.x+(width-w)/2.,self.height+a.y+(line_height-h)/2.),size(w,h));
+                boxes.push(Checkbox{task:task.task.clone(),bounds:rect,graphical:task.graphical});
+            }
+        }
+        self.rows.push(Row{range,top:self.height,height,part:Part::Text{shaped,line_height},boxes});
         self.height+=height;
     }
 
@@ -152,6 +182,26 @@ impl Layout {
 }
 
 impl Painted {
+    fn screen_box(&self,bounds:Bounds<Pixels>)->Bounds<Pixels>{
+        Bounds::new(point(self.area.left()+bounds.left(),self.area.top()+bounds.top()-self.scroll),bounds.size)
+    }
+    pub fn checkbox_at(&self,p:Point<Pixels>)->Option<TaskRef>{
+        if p.x<self.area.left()||p.x>=self.area.right()||p.y<self.area.top()||p.y>=self.area.bottom(){return None;}
+        let y=p.y-self.area.top()+self.scroll;
+        let row=self.layout.rows.get(self.layout.rows.partition_point(|r|r.top+r.height<=y))?;
+        row.boxes.iter().find(|check|{
+            let b=self.screen_box(check.bounds);
+            p.x>=b.left()&&p.x<b.right()&&p.y>=b.top()&&p.y<b.bottom()
+        }).map(|check|check.task.clone())
+    }
+    pub fn fixture_boxes(&self)->Vec<Bounds<Pixels>>{
+        let i=self.layout.rows.partition_point(|r|r.top+r.height<=self.scroll);
+        self.layout.rows[i..].iter().take_while(|r|r.top<self.scroll+self.area.size.height)
+            .flat_map(|r|r.boxes.iter()).map(|check|self.screen_box(check.bounds))
+            .filter(|r|r.left()>=self.area.left()&&r.right()<=self.area.right()&&r.top()>=self.area.top()&&r.bottom()<=self.area.bottom())
+            .take(4).collect()
+    }
+
     pub fn hit(&self,p:Point<Pixels>)->Option<(usize,Option<ImageRef>)>{
         let x=p.x-self.area.origin.x-px(INSET);
         let y=p.y-self.area.origin.y+self.scroll;
@@ -213,6 +263,9 @@ impl Painted {
                             span(win,shaped.as_deref(),a..b,point(x,y),max_w,*line_height,selection,false);
                         }
                         if let Some(line)=shaped{let _=line.paint(point(x,y),*line_height,TextAlign::Left,None,win,cx);}
+                        for check in &row.boxes{
+                            if check.graphical{paint_checkbox(win,self.screen_box(check.bounds),check.task.checked,accent);}
+                        }
                         if let Some(marked)=marked.as_ref().filter(|mark|mark.start<row.range.end && row.range.start<mark.end){
                             let a=marked.start.max(row.range.start)-row.range.start;
                             let b=marked.end.min(row.range.end)-row.range.start;
@@ -240,6 +293,22 @@ impl Painted {
             }
         });
     }
+}
+
+fn paint_checkbox(win:&mut Window,b:Bounds<Pixels>,checked:bool,ink:Hsla){
+    let l=b.left();let t=b.top();
+    let mut stroke=gpui::PathBuilder::stroke(px(1.35));
+    stroke.move_to(point(l+px(1.),t+px(1.)));
+    stroke.line_to(point(b.right()-px(1.),t+px(1.)));
+    stroke.line_to(point(b.right()-px(1.),b.bottom()-px(1.)));
+    stroke.line_to(point(l+px(1.),b.bottom()-px(1.)));
+    stroke.line_to(point(l+px(1.),t+px(1.)));
+    if checked{
+        stroke.move_to(point(l+px(3.6),t+px(8.)));
+        stroke.line_to(point(l+px(7.0),t+px(11.4)));
+        stroke.line_to(point(l+px(13.5),t+px(4.5)));
+    }
+    if let Ok(path)=stroke.build(){win.paint_path(path,ink);}
 }
 
 fn reveal_row(top:Pixels,height:Pixels,scroll:Pixels,viewport:Pixels)->Pixels{

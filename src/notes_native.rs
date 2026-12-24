@@ -56,6 +56,7 @@ struct Surface {
     changed: Rc<dyn Fn(Frame)>,
     moving: Rc<dyn Fn()>,
     observed:u32,
+    checkboxes:[u64;4],
     bar:Option<BarContact>,
 }
 thread_local! {
@@ -103,7 +104,7 @@ pub fn install(raw: u64, role: Role, moved: impl Fn(Frame) + 'static, moving:imp
         let cleaned = style & !((WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_POPUP | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU) as isize);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SURFACES.with_borrow_mut(|surfaces| {
-            surfaces.insert(raw, Surface { role, painted: None, changed: Rc::new(moved),moving:Rc::new(moving),observed:0,bar:None });
+            surfaces.insert(raw, Surface { role, painted: None, changed: Rc::new(moved),moving:Rc::new(moving),observed:0,checkboxes:[0;4],bar:None });
         });
         if SetWindowSubclass(hwnd, Some(proc), SUBCLASS, 0) == 0 {
             SURFACES.with_borrow_mut(|surfaces| { surfaces.remove(&raw); });
@@ -307,11 +308,27 @@ pub fn place_menu(monitors:&MonitorSet,anchor:Rect,width:i32,height:i32)->Option
 // synthetic fixture. Never returns Markdown, filenames, cursor or note titles.
 const CI_OBSERVATION:u32=WM_APP+0x3d3;
 const CI_BAR_CONTACT:u32=WM_APP+0x3d6;
+const CI_CHECKBOX:u32=WM_APP+0x3d7;
 pub fn fixture_opt_in()->bool{
     crate::startup_trace::ci_enabled() && std::env::var("GITHUB_REPOSITORY").as_deref()==Ok("sky0458/pa-work-tools")
 }
 pub fn publish_fixture(hwnd:u64,value:u32){
     SURFACES.with_borrow_mut(|s|{if let Some(window)=s.get_mut(&hwnd){window.observed=value;}});
+}
+
+pub fn publish_checkbox_fixture(hwnd:u64,boxes:&[Bounds<Pixels>]){
+    let dpi=unsafe{GetDpiForWindow(hwnd as HWND)};
+    if dpi==0{return;}
+    SURFACES.with_borrow_mut(|s|if let Some(window)=s.get_mut(&hwnd){
+        window.checkboxes=[0;4];
+        for (slot,bounds) in window.checkboxes.iter_mut().zip(boxes){
+            let r=pixels(*bounds,dpi);
+            if let (Ok(x),Ok(y),Ok(w),Ok(h))=(u16::try_from(r.left),u16::try_from(r.top),
+                u16::try_from(r.width()),u16::try_from(r.height())){
+                *slot=u64::from(x)|(u64::from(y)<<16)|(u64::from(w)<<32)|(u64::from(h)<<48);
+            }
+        }
+    });
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usize, _: usize) -> isize {
@@ -325,6 +342,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usi
                     u32::from(b.zone)|(u32::from(b.inside)<<2)|(u32::from(b.moving)<<3)|
                     (u32::from(b.leaves)<<8)|(u32::from(b.rearms)<<16)));
                 return (bits|(u32::from(cursor_in(hwnd as u64))<<4)|(u32::from(GetCapture()==hwnd)<<5))as isize;
+            }
+            CI_CHECKBOX if w<4&&l==0&&fixture_opt_in()=>{
+                return SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).map_or(0,|view|view.checkboxes[w]))as isize;
             }
             CI_OBSERVATION if w==0 && l==0 && fixture_opt_in()=>{
                 return SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).map_or(0,|surface|surface.observed))as isize;
