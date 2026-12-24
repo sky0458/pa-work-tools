@@ -6,7 +6,7 @@ use rolan_ui::field::Field;
 use std::{collections::BTreeMap, ops::Range, rc::Rc,path::PathBuf,time::Duration};
 use uuid::Uuid;
 use rolan_core::geometry::Rect;
-use super::{editor::{button,caption,icon_button}, native::{self,Control}, prefs::Prefs,
+use super::{editor::{button,caption,chrome_edge,icon_button}, native::{self,Control}, prefs::Prefs,
     workspace::{Catalog,Meta,Paper}, Command, Handle, Mutation, Picker};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -17,6 +17,12 @@ enum Filter { All, Ungrouped, Group(Uuid), Trash }
 
 #[derive(Clone, Copy)]
 enum Form { AddGroup, RenameGroup(Uuid), NoteTitle(Uuid) }
+
+#[derive(Clone,Copy)]
+enum FileAction{Pick(Picker),Reveal,Switch(Uuid)}
+#[derive(Clone)]
+struct FileRow{id:gpui::SharedString,label:gpui::SharedString,action:FileAction,enabled:bool}
+
 
 #[derive(Default, Clone, PartialEq, Eq)]
 pub struct Data {
@@ -63,7 +69,7 @@ impl Bar {
         observe(&data,cx);
         let folded=data.read(cx).prefs.bar_manually_collapsed;
         let mode=if folded{BarMode::Manual}else{BarMode::Expanded};
-        if folded{native::bar_folded(hwnd,true);native::set_bounds(hwnd,native::bar_tab(hwnd,expanded));}
+        if folded{native::bar_folded(hwnd,true);native::set_bounds(hwnd,native::bar_tab(hwnd,expanded));native::bar_geometry(hwnd);}
         Self{hwnd,mode,expanded,epoch:0,idle:None,handle,data,focus:cx.focus_handle(),
             high:native::high_contrast(),translucent:native::transparency(),fixture:native::fixture_opt_in()}
     }
@@ -86,6 +92,7 @@ impl Bar {
         self.mode=next;
         native::bar_folded(self.hwnd,next.folded());
         self.set_frame(self.expanded,w,c);
+        native::bar_geometry(self.hwnd);
     }
     pub fn contact(&mut self,enabled:bool,c:&mut Context<Self>){
         self.stop_leave();
@@ -118,20 +125,24 @@ impl Render for Bar{
         let title=d.catalog.as_ref().map(|c|c.name.clone()).unwrap_or_else(||
             if d.loading{"正在打开工作区…".into()}else{"便签".into()});
         if self.fixture{native::publish_fixture(self.hwnd,d.effective_opacity as u32|((self.mode as u32)<<8));}
-        let alpha=if self.translucent{d.effective_opacity.clamp(60,100)as f32/100.}else{1.};
-        let background=rgb(if self.high{0xffffff}else{0xe4ebf7}).opacity(alpha);
+        let palette=super::theme::Palette::chrome(self.high);
+        let background=super::theme::Palette::surface(palette.header,d.effective_opacity,self.translucent);
         if self.mode.folded(){
+            // The tiny native client region itself is the hover target.
+            // No labelled visual button, second window or polling timer.
             return div().id("notes-bar-tab").size_full().tab_group().track_focus(&self.focus)
-                .bg(background).text_color(rgb(0x18263a)).flex().items_center().justify_center()
+                .focusable().tab_stop(true).role(gpui::Role::Button).aria_label("便签工具栏热区（移入展开）")
+                .bg(background).text_color(rgb(palette.ink)).flex().items_center().justify_center()
+                .focus_visible(move|s|s.border_1().border_color(rgb(palette.focus)))
                 .on_key_down(cx.listener(|s,event:&KeyDownEvent,w,c|match event.keystroke.key.as_str(){
                     "enter"|"space"=>{s.handle.send(Command::BarFold(false));c.stop_propagation();}
                     "tab"=>{if event.keystroke.modifiers.shift{w.focus_prev(c);}else{w.focus_next(c);}c.stop_propagation();}
                     _=>{}
                 }))
-                .child(button("notes-expand-bar","展开便签工具栏",cx,|s,_,_|s.handle.send(Command::BarFold(false))));
+                .child(div().w(px(36.)).h(px(2.)).rounded(px(1.)).bg(rgb(palette.edge)));
         }
         div().id("pa-notes-bar").relative().tab_group().track_focus(&self.focus).size_full().flex().items_center().px_2().gap_2()
-            .bg(background).text_color(rgb(0x18263a))
+            .bg(background).text_color(rgb(palette.ink))
             .on_key_down(cx.listener(|s,event:&KeyDownEvent,w,c|match event.keystroke.key.as_str(){
                 "escape"=>{s.handle.send(Command::BarFold(true));c.stop_propagation();}
                 "tab"=>{if event.keystroke.modifiers.shift{w.focus_prev(c);}else{w.focus_next(c);}c.stop_propagation();}
@@ -139,12 +150,13 @@ impl Render for Bar{
                 _=>{}
             }))
             .child(caption())
-            .child(icon_button("notes-file","文件",Control::File,None,cx,|s,_,_|s.open(Pane::File,Control::File)))
-            .child(icon_button("notes-view","查看便签",Control::View,None,cx,|s,_,_|s.open(Pane::View,Control::View)))
-            .child(icon_button("notes-new","新建便签",Control::New,None,cx,|s,_,_|s.handle.send(Command::New(None,None))))
-            .child(icon_button("notes-settings","便签设置",Control::Settings,None,cx,|s,_,_|s.open(Pane::Settings,Control::Settings)))
+            .child(icon_button("notes-file","文件",Control::File,None,cx,palette,|s,_,_|s.open(Pane::File,Control::File)))
+            .child(icon_button("notes-view","查看便签",Control::View,None,cx,palette,|s,_,_|s.open(Pane::View,Control::View)))
+            .child(icon_button("notes-new","新建便签",Control::New,None,cx,palette,|s,_,_|s.handle.send(Command::New(None,None))))
+            .child(icon_button("notes-settings","便签设置",Control::Settings,None,cx,palette,|s,_,_|s.open(Pane::Settings,Control::Settings)))
             .child(div().flex_1().min_w_0().overflow_hidden().truncate().text_sm().child(title))
-            .child(icon_button("notes-hide","收起便签工具栏",Control::Hide,None,cx,|s,_,_|s.handle.send(Command::BarFold(true))))
+            .child(icon_button("notes-hide","收起便签工具栏",Control::Hide,None,cx,palette,|s,_,_|s.handle.send(Command::BarFold(true))))
+            .child(chrome_edge(palette))
     }
 }
 
@@ -195,6 +207,8 @@ pub struct Flyout {
     opened_group:bool,
     in_rows:bool,
     flip:bool,
+    file_at:usize,
+    file_scroll:UniformListScrollHandle,
     group_scroll:UniformListScrollHandle,
     row_scroll:UniformListScrollHandle,
     selected:Option<Uuid>,
@@ -235,7 +249,7 @@ impl Flyout{
             field:cx.new(|c|Field::new("例：Shift+F1",String::new(),c)),
             edit:cx.new(|c|Field::new("名称",String::new(),c)),
             pane:if hwnd==0{Pane::Manage}else{Pane::View},filter:Filter::All,groups_at:0,rows_at:0,
-            opened_group:false,in_rows:false,flip:false,group_scroll:Default::default(),row_scroll:Default::default(),
+            opened_group:false,in_rows:false,flip:false,file_at:0,file_scroll:Default::default(),group_scroll:Default::default(),row_scroll:Default::default(),
             selected:None,form:None,data,index,matches:Rc::new(Vec::new()),draft_opacity:90,draft_enabled:false,
             draft_login:false,draft_auto_collapse,draft_delete_line,fixture_save_clicks:0,draft_revision:0,lease:0};
         this.rebuild_rows(cx);
@@ -299,6 +313,7 @@ impl Flyout{
     fn set_pane(&mut self,pane:Pane,w:&mut Window,cx:&mut Context<Self>){
         if self.pane==Pane::Settings && self.lease!=0{self.handle.send(Command::CancelPreview(self.lease));self.lease=0;}
         self.pane=pane;self.form=None;self.selected=None;
+        self.file_at=0;self.file_scroll.scroll_to_item(0,gpui::ScrollStrategy::Top);
         self.filter=Filter::All;self.groups_at=0;self.rows_at=0;self.opened_group=false;self.in_rows=false;
         self.search.update(cx,|f,c|{f.input=rolan_core::textinput::SearchInput::new(String::new());c.notify();});
         self.rebuild_rows(cx);
@@ -308,7 +323,7 @@ impl Flyout{
     }
     pub fn dimensions(&self)->(i32,i32){
         match self.pane{
-            Pane::File=>(324,276),Pane::Settings=>(362,342),Pane::Manage=>(586,350),
+            Pane::File=>(260, (4+self.data.prefs.workspaces.len().min(5))as i32*30+38),Pane::Settings=>(362,342),Pane::Manage=>(586,350),
             Pane::View=>{
                 let rows=self.index.groups.len().max(if self.opened_group{self.matches.len()+1}else{0});
                 (if self.opened_group{480}else{199},(81+30*rows.min(8)as i32).max(146))
@@ -384,6 +399,22 @@ impl Flyout{
             "escape"=>self.close_menu(true),
             "enter" if self.form.is_some()=>self.commit_name(cx),
             "enter" if self.pane==Pane::Settings && self.field.read(cx).focused(w)=>self.save_settings(cx),
+            "up"|"down"|"enter" if self.pane==Pane::File=>{
+                let rows=self.file_rows();
+                if key=="enter"{
+                    if let Some(row)=rows.get(self.file_at).filter(|r|r.enabled){self.file_action(row.action);}
+                }else if !rows.is_empty(){
+                    let count=rows.len();
+                    let at=self.file_at.min(count-1);
+                    for step in 1..=count{
+                        let i=if key=="up"{(at+count-step%count)%count}else{(at+step)%count};
+                        if rows[i].enabled{
+                            self.file_at=i;self.file_scroll.scroll_to_item(i,gpui::ScrollStrategy::Center);
+                            cx.notify();break;
+                        }
+                    }
+                }
+            }
             "up"|"down"|"enter"|"left"|"right" if self.pane==Pane::View &&
                 (self.focus.is_focused(w)||self.search.read(cx).focused(w))=>{
                 if self.opened_group && self.in_rows{
@@ -416,23 +447,61 @@ impl Flyout{
         cx.stop_propagation();
     }
 
-    fn file(&self,cx:&Context<Self>)->gpui::Div{
-        let mut list=div().id("notes-workspaces").flex().flex_col().gap_1().flex_1().min_h_0().overflow_y_scroll();
+    fn file_rows(&self)->Vec<FileRow>{
+        let ready=!self.data.picker_pending;
+        let has=self.data.catalog.is_some();
+        let mut rows=[
+            ("notes-ws-create","新建工作区",FileAction::Pick(Picker::Create),ready),
+            ("notes-ws-open","打开／重新定位",FileAction::Pick(Picker::Open),ready),
+            ("notes-ws-explorer","打开目录",FileAction::Reveal,has),
+            ("notes-ws-backup","备份工作区",FileAction::Pick(Picker::Backup),has&&ready),
+        ].into_iter().map(|(id,label,action,enabled)|FileRow{id:id.into(),label:label.into(),action,enabled})
+            .collect::<Vec<_>>();
         for loc in &self.data.prefs.workspaces{
-            let id=loc.id;
-            let label=if Some(id)==self.data.prefs.current{
-                self.data.catalog.as_ref().map(|c|c.name.clone()).unwrap_or_else(||folder_label(&loc.path))
-            }else{folder_label(&loc.path)};
-            list=list.child(div().id(gpui::SharedString::from(format!("notes-location-{id}"))).child(
-                button("notes-change-ws",label,cx,move|s,_,_|s.handle.send(Command::Switch(id)))));
+            let current=Some(loc.id)==self.data.prefs.current;
+            let label=if current{self.data.catalog.as_ref().map(|c|c.name.clone()).unwrap_or_else(||folder_label(&loc.path))}
+                else{folder_label(&loc.path)};
+            rows.push(FileRow{id:format!("notes-location-{}",loc.id).into(),
+                label:format!("{}{}",if current{"✓  "}else{"    "},label).into(),
+                action:FileAction::Switch(loc.id),enabled:ready});
         }
-        div().flex_1().min_h_0().flex().flex_col().gap_2()
-            .child(div().flex().gap_1()
-                .child(button("notes-ws-create","新建工作区",cx,|s,_,_|s.handle.send(Command::Pick(Picker::Create))))
-                .child(button("notes-ws-open","打开／重新定位",cx,|s,_,_|s.handle.send(Command::Pick(Picker::Open))))
-                .child(button("notes-ws-explorer","打开目录",cx,|s,_,_|s.handle.send(Command::Reveal)))
-                .child(button("notes-ws-backup","备份工作区",cx,|s,_,_|s.handle.send(Command::Pick(Picker::Backup)))))
-            .child(if self.data.picker_pending{"正在选择文件夹…"}else{"工作区"})
+        rows
+    }
+    fn file_action(&self,action:FileAction){
+        // Recheck the current controller snapshot; an old mouse/keyboard
+        // event may arrive after the picker has already been opened.
+        match action{
+            FileAction::Pick(p) if !self.data.picker_pending&&(!matches!(p,Picker::Backup)||self.data.catalog.is_some())=>
+                self.handle.send(Command::Pick(p)),
+            FileAction::Reveal if self.data.catalog.is_some()=>self.handle.send(Command::Reveal),
+            FileAction::Switch(id) if !self.data.picker_pending&&self.data.prefs.workspaces.iter().any(|w|w.id==id)=>
+                self.handle.send(Command::Switch(id)),
+            _=>{}
+        }
+    }
+    fn file(&self,cx:&Context<Self>)->gpui::Div{
+        let rows=Rc::new(self.file_rows());
+        let count=rows.len();
+        let palette=super::theme::Palette::chrome(native::high_contrast());
+        let list=uniform_list("notes-file-actions",count,cx.processor(move|this,range:Range<usize>,_,c|{
+            range.map(|i|{
+                let row=&rows[i];let action=row.action;let enabled=row.enabled;
+                div().id(row.id.clone()).role(gpui::Role::Button).aria_label(row.label.clone())
+                    .h(px(30.)).w_full().flex().items_center().px_2().overflow_hidden()
+                    .when(i==4,|el|el.border_t_1().border_color(rgb(palette.edge)))
+                    .when(i==this.file_at&&enabled,|el|el.bg(rgb(palette.selected)))
+                    .when(!enabled,|el|el.opacity(0.55))
+                    .when(enabled,|el|el.focusable().tab_stop(true).cursor_pointer()
+                        .focus_visible(move|s|s.border_1().border_color(rgb(palette.focus)))
+                        .on_hover(c.listener(move|s,on:&bool,_,c|{if *on&&s.file_at!=i{s.file_at=i;c.notify();}}))
+                        .on_click(c.listener(move|s,_,_,c|{
+                            c.stop_propagation();s.file_at=i;s.file_action(action);
+                        })))
+                    .child(div().min_w_0().truncate().child(row.label.clone()))
+            }).collect::<Vec<_>>()
+        })).track_scroll(&self.file_scroll).flex_1().min_h_0();
+        div().flex_1().min_h_0().flex().flex_col().gap_1()
+            .when(self.data.picker_pending,|el|el.child("正在选择文件夹…"))
             .child(list)
     }
 
@@ -483,7 +552,7 @@ impl Flyout{
                 let count=this.index.rows.get(filter).map_or(0,Vec::len);
                 let label=format!("{name}  {count}  ›");
                 div().id(("notes-menu-group",i)).h(px(30.)).w_full().flex().items_center().overflow_hidden()
-                    .when(i==this.groups_at,|el|el.bg(rgb(0xe2ebf8)))
+                    .when(i==this.groups_at,|el|el.bg(rgb(super::theme::Palette::chrome(native::high_contrast()).selected)))
                     .on_hover(c.listener(move|s,on:&bool,_,c|{if *on{s.select_group(i,false,c);}}))
                     .child(button("open-group",label,c,move|s,_,c|s.select_group(i,true,c)))
             }).collect::<Vec<_>>()
@@ -500,7 +569,7 @@ impl Flyout{
                 let id=ids[i];
                 let note=snapshot.as_ref()?.notes.get(&id)?;
                 Some(div().id(("notes-open-row",i)).h(px(30.)).w_full().flex().items_center().overflow_hidden()
-                    .when(i==this.rows_at && this.in_rows,|el|el.bg(rgb(0xe2ebf8)))
+                    .when(i==this.rows_at && this.in_rows,|el|el.bg(rgb(super::theme::Palette::chrome(native::high_contrast()).selected)))
                     .child(button("show-note",Self::title(note),c,move|s,w,c|s.open_row(id,w,c))))
             }).collect::<Vec<_>>()
         })).track_scroll(&self.row_scroll).flex_1().min_h_0();
@@ -560,7 +629,7 @@ impl Flyout{
 
     fn note_ops(&self,id:Uuid,cx:&Context<Self>)->gpui::Div{
         let note=self.data.catalog.as_ref().and_then(|w|w.notes.get(&id));
-        let mut area=div().flex().flex_col().gap_1().p_1().bg(rgb(0xe7edf6));
+        let mut area=div().flex().flex_col().gap_1().p_1().bg(rgb(super::theme::Palette::chrome(native::high_contrast()).header));
         area=area.child(div().flex().items_center().gap_1()
             .child(button("notes-note-title","改便签名",cx,move|s,w,c|{
                 let value=s.data.catalog.as_ref().and_then(|w|w.notes.get(&id)).map(|n|n.title.clone()).unwrap_or_default();
@@ -612,11 +681,14 @@ impl Render for Flyout{
                 page|(u32::from(self.draft_opacity)<<8)|(u32::from(self.data.prefs.opacity)<<16)|
                     (u32::from(self.fixture_save_clicks)<<24)|(result<<28)|
                     (u32::from(self.data.prefs.delete_line_hotkey)<<30)|(u32::from(self.data.prefs.auto_collapse_bar)<<31)
+            }else if self.pane==Pane::File{
+                page|((self.file_at as u32)<<8)|(u32::from(self.data.picker_pending)<<16)
             }else{page | (u32::from(self.opened_group)<<4) | ((self.matches.len() as u32)<<8)};
             native::publish_fixture(self.hwnd,snapshot);
         }
+        let palette=super::theme::Palette::chrome(native::high_contrast());
         let mut root=div().id(if self.hub{"notes-workbench-hub"}else{"notes-owned-menu"}).tab_group().track_focus(&self.focus)
-            .size_full().flex().flex_col().min_h_0().gap_2().p_2().bg(rgb(0xf3f6fc)).text_color(rgb(0x18263a))
+            .size_full().flex().flex_col().min_h_0().gap_2().p_2().bg(rgb(palette.paper)).text_color(rgb(palette.ink))
             .text_sm().on_key_down(cx.listener(Self::key));
         if self.hub{
             let status=format!("{} · {} · 快捷键 {}",

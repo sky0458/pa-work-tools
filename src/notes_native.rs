@@ -46,6 +46,8 @@ struct BarContact {
     inside: bool,
     moving: bool,
     folded: bool,
+    reveal_armed:bool,
+    reveal_pending:bool,
     leaves:u8,
     rearms:u8,
 }
@@ -57,6 +59,7 @@ struct Surface {
     moving: Rc<dyn Fn()>,
     observed:u32,
     checkboxes:[u64;4],
+    task_columns:[u64;4],
     bar:Option<BarContact>,
 }
 thread_local! {
@@ -104,7 +107,7 @@ pub fn install(raw: u64, role: Role, moved: impl Fn(Frame) + 'static, moving:imp
         let cleaned = style & !((WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_POPUP | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU) as isize);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SURFACES.with_borrow_mut(|surfaces| {
-            surfaces.insert(raw, Surface { role, painted: None, changed: Rc::new(moved),moving:Rc::new(moving),observed:0,checkboxes:[0;4],bar:None });
+            surfaces.insert(raw, Surface { role, painted: None, changed: Rc::new(moved),moving:Rc::new(moving),observed:0,checkboxes:[0;4],task_columns:[0;4],bar:None });
         });
         if SetWindowSubclass(hwnd, Some(proc), SUBCLASS, 0) == 0 {
             SURFACES.with_borrow_mut(|surfaces| { surfaces.remove(&raw); });
@@ -121,15 +124,30 @@ pub fn install(raw: u64, role: Role, moved: impl Fn(Frame) + 'static, moving:imp
 
 pub fn watch_bar(raw:u64,change:impl Fn()+'static){
     SURFACES.with_borrow_mut(|s|if let Some(surface)=s.get_mut(&raw).filter(|s|s.role==Role::Bar){
-        surface.bar=Some(BarContact{change:Rc::new(change),zone:0,inside:false,moving:false,folded:false,leaves:0,rearms:0});
+        surface.bar=Some(BarContact{change:Rc::new(change),zone:0,inside:false,moving:false,folded:false,reveal_armed:false,reveal_pending:false,leaves:0,rearms:0});
     });
 }
 
 pub fn bar_folded(raw:u64,folded:bool){
     SURFACES.with_borrow_mut(|s|if let Some(surface)=s.get_mut(&raw){
-        if let Some(bar)=surface.bar.as_mut(){bar.folded=folded;}
+        if let Some(bar)=surface.bar.as_mut(){bar.folded=folded;bar.inside=false;bar.zone=0;bar.reveal_armed=false;bar.reveal_pending=false;}
         surface.painted=None;
     });
+}
+
+/// Geometry changes re-arm tracking, not a synthetic user entry.
+pub fn bar_geometry(raw:u64){
+    unsafe{PostMessageW(raw as HWND,BAR_REARM,2,0);}
+}
+
+pub fn take_bar_reveal(raw:u64)->bool{
+    let mut pointer=POINT::default();
+    let owns=visible(raw)&&unsafe{GetPhysicalCursorPos(&mut pointer)!=0&&
+        WindowFromPoint(pointer)==raw as HWND&&GetCapture().is_null()};
+    SURFACES.with_borrow_mut(|s|s.get_mut(&raw).and_then(|v|v.bar.as_mut()).is_some_and(|b|{
+        let pending=std::mem::take(&mut b.reveal_pending);
+        owns&&b.folded&&b.inside&&!b.moving&&pending
+    }))
 }
 
 fn cursor_in(raw:u64)->bool{
@@ -147,8 +165,8 @@ pub fn bar_busy(raw:u64)->bool{
 
 pub fn bar_tab(raw:u64,expanded:Rect)->Rect{
     let dpi=unsafe{GetDpiForWindow(raw as HWND)}.max(96);
-    let width=((132*dpi).div_ceil(96)as i32).min(expanded.width());
-    let height=((30*dpi).div_ceil(96)as i32).min(expanded.height());
+    let width=((104*dpi).div_ceil(96)as i32).min(expanded.width());
+    let height=((11*dpi).div_ceil(96)as i32).min(expanded.height());
     Rect::from_size(expanded.left+(expanded.width()-width)/2,expanded.top,width,height)
 }
 
@@ -189,7 +207,12 @@ fn bar_message(hwnd:HWND,msg:u32,w:WPARAM){
             WM_MOUSEMOVE|WM_NCMOUSEMOVE=>{
                 let zone=if msg==WM_MOUSEMOVE{1}else{2};
                 if b.zone!=zone{b.zone=zone;track=zone;}
-                if !b.inside{b.inside=true;signal=true;}
+                if !b.inside{
+                    b.inside=true;signal=true;
+                    if b.folded&&b.reveal_armed{
+                        b.reveal_armed=false;b.reveal_pending=true;
+                    }
+                }
             }
             WM_MOUSELEAVE|WM_NCMOUSELEAVE=>{
                 let zone=if msg==WM_MOUSELEAVE{1}else{2};
@@ -197,6 +220,7 @@ fn bar_message(hwnd:HWND,msg:u32,w:WPARAM){
                 // Client/caption crossing is still inside the same Bar.
                 if b.inside&&!in_rect{
                     b.inside=false;b.leaves=b.leaves.wrapping_add(1);signal=true;
+                    if b.folded{b.reveal_pending=false;b.reveal_armed=true;}
                 }
             }
             WM_ENTERSIZEMOVE=>{b.moving=true;signal=true;}
@@ -205,7 +229,7 @@ fn bar_message(hwnd:HWND,msg:u32,w:WPARAM){
             }
             WM_CAPTURECHANGED=>{b.zone=0;rearm=Some(1);}
             WM_SHOWWINDOW=>{
-                b.zone=0;b.inside=false;
+                b.zone=0;b.inside=false;b.reveal_armed=false;b.reveal_pending=false;
                 if w==0{b.moving=false;}else{rearm=Some(0);}
             }
             BAR_REARM=>{
@@ -213,8 +237,14 @@ fn bar_message(hwnd:HWND,msg:u32,w:WPARAM){
                 b.zone=zone_now;
                 b.inside=zone_now!=0;
                 track=zone_now;
+                if b.folded{
+                    // Show/resize/release may put the grip under a pointer.
+                    // Only a fresh entry is allowed to reveal it.
+                    b.reveal_armed=zone_now==0;
+                    b.reveal_pending=false;
+                }
                 // A normal Show doesn't count as the user leaving the Bar.
-                signal=w!=0||b.inside;
+                signal=if b.folded{w==1}else{w!=0||b.inside};
             }
             _=>{}
         }
@@ -309,6 +339,7 @@ pub fn place_menu(monitors:&MonitorSet,anchor:Rect,width:i32,height:i32)->Option
 const CI_OBSERVATION:u32=WM_APP+0x3d3;
 const CI_BAR_CONTACT:u32=WM_APP+0x3d6;
 const CI_CHECKBOX:u32=WM_APP+0x3d7;
+const CI_TASK_COLUMN:u32=WM_APP+0x3d8;
 pub fn fixture_opt_in()->bool{
     crate::startup_trace::ci_enabled() && std::env::var("GITHUB_REPOSITORY").as_deref()==Ok("sky0458/pa-work-tools")
 }
@@ -316,16 +347,22 @@ pub fn publish_fixture(hwnd:u64,value:u32){
     SURFACES.with_borrow_mut(|s|{if let Some(window)=s.get_mut(&hwnd){window.observed=value;}});
 }
 
-pub fn publish_checkbox_fixture(hwnd:u64,boxes:&[Bounds<Pixels>]){
+pub fn publish_checkbox_fixture(hwnd:u64,boxes:&[(Bounds<Pixels>,Option<(gpui::Point<Pixels>,Pixels)>)]){
     let dpi=unsafe{GetDpiForWindow(hwnd as HWND)};
     if dpi==0{return;}
     SURFACES.with_borrow_mut(|s|if let Some(window)=s.get_mut(&hwnd){
-        window.checkboxes=[0;4];
-        for (slot,bounds) in window.checkboxes.iter_mut().zip(boxes){
+        window.checkboxes=[0;4];window.task_columns=[0;4];
+        for (i,(bounds,body)) in boxes.iter().enumerate().take(4){
             let r=pixels(*bounds,dpi);
             if let (Ok(x),Ok(y),Ok(w),Ok(h))=(u16::try_from(r.left),u16::try_from(r.top),
                 u16::try_from(r.width()),u16::try_from(r.height())){
-                *slot=u64::from(x)|(u64::from(y)<<16)|(u64::from(w)<<32)|(u64::from(h)<<48);
+                window.checkboxes[i]=u64::from(x)|(u64::from(y)<<16)|(u64::from(w)<<32)|(u64::from(h)<<48);
+            }
+            if let Some((p,h))=body{
+                let scaled=|x:Pixels|(f32::from(x)*dpi as f32/96.).round()as i32;
+                if let (Ok(x),Ok(y),Ok(height))=(u16::try_from(scaled(p.x)),u16::try_from(scaled(p.y)),u16::try_from(scaled(*h))){
+                    window.task_columns[i]=u64::from(x)|(u64::from(y)<<16)|(u64::from(height)<<32);
+                }
             }
         }
     });
@@ -336,15 +373,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usi
         if matches!(msg,WM_MOUSEMOVE|WM_NCMOUSEMOVE|WM_MOUSELEAVE|WM_NCMOUSELEAVE|
             WM_ENTERSIZEMOVE|WM_EXITSIZEMOVE|WM_SHOWWINDOW|WM_CAPTURECHANGED){bar_message(hwnd,msg,w);}
         match msg {
-            BAR_REARM if l==0&&w<=1=>{bar_message(hwnd,msg,w);return 0;}
+            BAR_REARM if l==0&&w<=2=>{bar_message(hwnd,msg,w);return 0;}
             CI_BAR_CONTACT if w==0&&l==0&&fixture_opt_in()=>{
                 let bits=SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).and_then(|v|v.bar.as_ref()).map_or(0,|b|
                     u32::from(b.zone)|(u32::from(b.inside)<<2)|(u32::from(b.moving)<<3)|
-                    (u32::from(b.leaves)<<8)|(u32::from(b.rearms)<<16)));
+                    (u32::from(b.reveal_armed)<<6)|(u32::from(b.reveal_pending)<<7)|(u32::from(b.leaves)<<8)|(u32::from(b.rearms)<<16)));
                 return (bits|(u32::from(cursor_in(hwnd as u64))<<4)|(u32::from(GetCapture()==hwnd)<<5))as isize;
             }
             CI_CHECKBOX if w<4&&l==0&&fixture_opt_in()=>{
                 return SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).map_or(0,|view|view.checkboxes[w]))as isize;
+            }
+            CI_TASK_COLUMN if w<4&&l==0&&fixture_opt_in()=>{
+                return SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).map_or(0,|view|view.task_columns[w]))as isize;
             }
             CI_OBSERVATION if w==0 && l==0 && fixture_opt_in()=>{
                 return SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).map_or(0,|surface|surface.observed))as isize;

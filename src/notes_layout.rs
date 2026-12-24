@@ -97,6 +97,7 @@ impl Layout {
     fn one_text(&mut self,p:&Projection,range:Range<usize>,width:Pixels,
         reuse:Option<&HashMap<LineKey,Rc<WrappedLine>>>,win:&Window){
         let mut styles=Vec::new();
+        let mut text=p.text[range.clone()].replace('\r'," ");
         let mut heading=false;
         let i=p.pieces.partition_point(|piece|piece.view.end<=range.start);
         for piece in p.pieces[i..].iter().take_while(|piece|piece.view.start<range.end) {
@@ -104,12 +105,18 @@ impl Layout {
             let hi=piece.view.end.min(range.end);
             if lo>=hi { continue; }
             let kind=piece.style;
+            // Both task states use exactly the same invisible glyph for
+            // shaping. They retain their three-byte source/view mapping;
+            // only the vector tick below changes. Never compensate by x.
+            if kind&document::BOX!=0 && &text[lo-range.start..hi-range.start]=="☑"{
+                text.replace_range(lo-range.start..hi-range.start,"☐");
+            }
             heading|=kind & document::HEADING != 0;
             styles.push((hi-lo,kind));
         }
         let font_size=if heading {17.} else {14.};
         let line_height=px(if heading {26.} else {ROW});
-        let key=LineKey {text:p.text[range.clone()].replace('\r'," "),styles};
+        let key=LineKey {text,styles};
         let shaped=if key.text.is_empty(){None}else{
             self.shapes.get(&key).or_else(||reuse.and_then(|cache|cache.get(&key))).cloned()
                 .or_else(||{
@@ -118,7 +125,7 @@ impl Layout {
                         let mut font=win.text_style().font();
                         if kind & document::BOLD != 0 {font.weight=FontWeight::BOLD;}
                         if kind & document::ITALIC != 0 {font.style=FontStyle::Italic;}
-                        if kind & (document::TABLE|document::CODE) != 0 {font.family="Consolas".into();}
+                        if kind & (document::TABLE|document::CODE|document::TASK_PREFIX) != 0 {font.family="Consolas".into();}
                         let color=if kind&document::BOX!=0{gpui::rgba(0x00000000).into()}
                             else if kind & document::LINK != 0 && !self.high{gpui::rgb(0x185c92).into()}else{self.ink};
                         let strike=if kind&(document::STRIKE|document::DONE)!=0 && kind&document::BOX==0{
@@ -194,12 +201,16 @@ impl Painted {
             p.x>=b.left()&&p.x<b.right()&&p.y>=b.top()&&p.y<b.bottom()
         }).map(|check|check.task.clone())
     }
-    pub fn fixture_boxes(&self)->Vec<Bounds<Pixels>>{
+    pub fn fixture_geometry(&self,projection:&Projection)->Vec<(Bounds<Pixels>,Option<(Point<Pixels>,Pixels)>)>{
         let i=self.layout.rows.partition_point(|r|r.top+r.height<=self.scroll);
         self.layout.rows[i..].iter().take_while(|r|r.top<self.scroll+self.area.size.height)
-            .flat_map(|r|r.boxes.iter()).map(|check|self.screen_box(check.bounds))
-            .filter(|r|r.left()>=self.area.left()&&r.right()<=self.area.right()&&r.top()>=self.area.top()&&r.bottom()<=self.area.bottom())
-            .take(4).collect()
+            .flat_map(|r|r.boxes.iter()).filter_map(|check|{
+                let r=self.screen_box(check.bounds);
+                if r.left()<self.area.left()||r.right()>self.area.right()||r.top()<self.area.top()||r.bottom()>self.area.bottom(){return None;}
+                let body=self.layout.pos(projection.view_at(check.task.body.start)).map(|(p,h)|
+                    (point(self.area.left()+p.x,self.area.top()+p.y-self.scroll),h));
+                Some((r,body))
+            }).take(4).collect()
     }
 
     pub fn hit(&self,p:Point<Pixels>)->Option<(usize,Option<ImageRef>)>{

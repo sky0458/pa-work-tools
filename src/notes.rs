@@ -19,6 +19,8 @@ mod layout;
 mod native;
 #[path = "notes_prefs.rs"]
 pub(crate) mod prefs;
+#[path = "notes_theme.rs"]
+mod theme;
 #[path = "notes_workspace.rs"]
 mod workspace;
 
@@ -721,8 +723,23 @@ impl Controller{
             }
             Command::BarContact=>{
                 if let Some(bar)=self.bar{
-                    let auto=self.eager()&&self.prefs.auto_collapse_bar&&self.anchor.is_none();
-                    let _=bar.update(cx,|root,_,c|root.contact(auto,c));
+                    let eligible=self.eager()&&self.anchor.is_none();
+                    let auto=eligible&&self.prefs.auto_collapse_bar;
+                    let manual=bar.update(cx,|root,w,c|{
+                        if eligible&&root.mode().folded()&&native::take_bar_reveal(root.hwnd){
+                            let manual=root.mode()==BarMode::Manual;
+                            // Same HWND; SetWindowPos NOACTIVATE/NOZORDER,
+                            // never activate, show notes or open Workbench.
+                            root.change_mode(BarMode::Expanded,w,c);
+                            manual
+                        }else{root.contact(auto,c);false}
+                    })?;
+                    // Only the first reveal of a persisted manual collapse
+                    // writes its updated preference. Automatic hover never does.
+                    if manual&&self.prefs.bar_manually_collapsed{
+                        let mut next=self.prefs.clone();next.bar_manually_collapsed=false;
+                        self.save_prefs(next,false,cx).await?;
+                    }
                 }
             }
             Command::BarIdle(epoch)=>{

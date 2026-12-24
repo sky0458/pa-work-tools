@@ -15,6 +15,7 @@ pub const STRIKE: Style = 64;
 pub const HEADING: Style = 128;
 pub const DONE: Style = 256;
 pub const BOX: Style = 512;
+pub const TASK_PREFIX: Style = 1024;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct TaskRef {
@@ -59,6 +60,7 @@ struct Substitution {
     text: String,
     image: Option<ImageRef>,
     task: bool,
+    prefix_task: Option<Range<usize>>,
 }
 
 fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool { a.start < b.end && b.start < a.end }
@@ -72,7 +74,7 @@ fn trim_markers(subs: &mut Vec<Substitution>, range: &Range<usize>, n: usize) {
 
 fn substitute(subs: &mut Vec<Substitution>, source: Range<usize>, text: &str) {
     if !source.is_empty() {
-        subs.push(Substitution { source, text: text.into(), image: None, task:false });
+        subs.push(Substitution { source, text: text.into(), image: None, task:false,prefix_task:None });
     }
 }
 
@@ -136,7 +138,7 @@ fn task_at(source:&str,start:usize,subs:&mut Vec<Substitution>,tasks:&mut Vec<Ta
     let body_end=end+line.trim_end_matches('\r').len();
     let body=(end+super::editing::spaces(line)).min(body_end)..body_end;
     tasks.push(TaskRef{marker:start..end,body,checked});
-    subs.push(Substitution{source:start..end,text:if checked{"☑".into()}else{"☐".into()},image:None,task:true});
+    subs.push(Substitution{source:start..end,text:if checked{"☑".into()}else{"☐".into()},image:None,task:true,prefix_task:None});
 }
 
 impl Parsed {
@@ -146,7 +148,8 @@ impl Parsed {
         let mut images = BTreeMap::<String, usize>::new();
         let mut multiline=Vec::new();
         let (mut protected,mut quotes,mut items)=(Vec::new(),Vec::new(),Vec::new());
-        let mut list=Vec::<Option<u64>>::new();
+        let mut list=Vec::<(Option<u64>,usize)>::new();
+        let mut prefixes=Vec::<(Range<usize>,usize,Option<u64>,char)>::new();
         let mut tasks=Vec::new();
         let mut image: Option<(ImageRef, usize)> = None;
         let parser_options = Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH;
@@ -158,7 +161,7 @@ impl Parsed {
                         *depth -= 1;
                         if *depth == 0 {
                             let (open, _) = image.take().expect("open image");
-                            subs.push(Substitution { source: open.source.clone(), text: "\u{fffc}".into(), image: Some(open),task:false });
+                            subs.push(Substitution { source: open.source.clone(), text: "\u{fffc}".into(), image: Some(open),task:false,prefix_task:None });
                         }
                     }
                     Event::Text(text) | Event::Code(text) => {
@@ -202,17 +205,21 @@ impl Parsed {
                             quotes.push(range.clone());
                             if raw_text.starts_with('>'){substitute(&mut subs,range.start..range.start+1,"│");}
                         }
-                        Tag::List(first) => list.push(first),
+                        Tag::List(first) => list.push((first,range.start)),
                         Tag::Item => {
                             let ordinal=list.last_mut().and_then(|counter|{
-                                let n=(*counter)?;
-                                *counter=Some(n.saturating_add(1));
+                                let n=counter.0?;
+                                counter.0=Some(n.saturating_add(1));
                                 Some(n)
                             });
                             let offset=super::editing::spaces(raw_text);
                             if let Some((kind,len))=super::editing::marker(&raw_text[offset..]){
                                 let at=range.start+offset;
                                 items.push((at,ordinal));
+                                if let Some((_,group))=list.last(){
+                                    let separator=match kind{super::editing::Marker::Bullet(_)=>'•',super::editing::Marker::Ordered(sep)=>sep};
+                                    prefixes.push((at..at+len,*group,ordinal,separator));
+                                }
                                 // Some CommonMark parsers do not emit a task
                                 // token until the item has content. Accept an
                                 // explicitly empty marker in a real list item,
@@ -273,7 +280,7 @@ impl Parsed {
                                 if idx == 1 && line.chars().all(|c| matches!(c,'|' | '-' | ':' | ' ' | '\r' | '\n' | '\t')) {
                                     let n = line.trim_end_matches(['\r','\n']).len();
                                     if n > 0 {
-                                        subs.push(Substitution { source: offset..offset + n, text: "─".repeat(n.min(80)), image: None,task:false });
+                                        subs.push(Substitution { source: offset..offset + n, text: "─".repeat(n.min(80)), image: None,task:false,prefix_task:None });
                                     }
                                 } else {
                                     for (j, c) in line.char_indices() {
@@ -303,6 +310,29 @@ impl Parsed {
                 _ => {}
             }
         }
+        // Task-list prefixes are part of the rendered checkbox column, not
+        // an independently changing "active line" decoration. The parser
+        // established every list item; associate a task with only its own
+        // preceding marker. Preserve original bytes and explicit raw mode.
+        prefixes.sort_unstable_by_key(|(r,_,_,_)|r.start);
+        let mut columns=BTreeMap::<usize,usize>::new();
+        let mut leaders=Vec::new();
+        for task in &tasks{
+            let i=prefixes.partition_point(|(r,_,_,_)|r.start<task.marker.start);
+            let Some((prefix,group,ordinal,separator))=i.checked_sub(1).and_then(|i|prefixes.get(i))else{continue;};
+            if prefix.end>task.marker.start || !source[prefix.end..task.marker.start].bytes().all(|b|matches!(b,b' '|b'\t')){continue;}
+            let label=ordinal.map_or_else(||separator.to_string(),|n|format!("{n}{separator}"));
+            let width=columns.entry(*group).or_default();*width=(*width).max(label.chars().count());
+            leaders.push((prefix.clone(),*group,label,task.marker.clone()));
+        }
+        let mut replacements=BTreeMap::new();
+        for (prefix,group,label,marker) in leaders{
+            let pad=columns[&group].saturating_sub(label.chars().count());
+            let text=format!("{}{}"," ".repeat(pad),label);
+            replacements.insert(prefix.start,Substitution{source:prefix,text,image:None,task:false,prefix_task:Some(marker)});
+        }
+        subs.retain(|s|!replacements.get(&s.source.start).is_some_and(|r|r.source==s.source));
+        subs.extend(replacements.into_values());
         // Resolve overlapping Markdown rewrites once per parse. An image
         // always wins over markup internal to its own label or wrapper.
         let mut image_ranges:Vec<_>=subs.iter().filter_map(|s|s.image.as_ref().map(|i|i.source.clone())).collect();
@@ -366,6 +396,11 @@ impl Parsed {
         self.subs.retain_mut(|item|{
             let Some(next)=delta.move_range(&item.source)else{return false;};
             if item.task && self.tasks.binary_search_by_key(&next.start,|task|task.marker.start).is_err(){return false;}
+            if let Some(marker)=item.prefix_task.as_mut(){
+                let Some(mapped)=delta.move_range(marker)else{return false;};
+                if self.tasks.binary_search_by_key(&mapped.start,|t|t.marker.start).is_err(){return false;}
+                *marker=mapped;
+            }
             item.source=next.clone();
             if let Some(img)=item.image.as_mut(){img.source=next;}
             true
@@ -393,10 +428,10 @@ impl Parsed {
         let mut input=0;
         let mut style_pos=0;
         let mut mask=[0u32;10];
-        let end_item=Substitution{source:source.len()..source.len(),text:String::new(),image:None,task:false};
+        let end_item=Substitution{source:source.len()..source.len(),text:String::new(),image:None,task:false,prefix_task:None};
         for item in self.subs.iter().filter(|item|{
             if raw{return false;}
-            if item.task{return true;}
+            if item.task||item.prefix_task.is_some(){return true;}
             if let Some(image)=&item.image{
                 !literal_image.is_some_and(|range|overlaps(range,&image.source))
             }else{
@@ -418,7 +453,8 @@ impl Parsed {
             }
             let style=consume_style(&self.styles,&mut style_pos,&mut mask,input);
             if !item.text.is_empty(){
-                out.push(item.source.clone(),&item.text,if item.task{BOX}else{style},item.image.clone(),false);
+                let linear=item.prefix_task.is_some()&&source.get(item.source.clone())==Some(item.text.as_str());
+                out.push(item.source.clone(),&item.text,if item.task{BOX}else if item.prefix_task.is_some(){TASK_PREFIX}else{style},item.image.clone(),linear);
             }
             input=item.source.end;
         }
@@ -814,8 +850,33 @@ mod tests {
         assert!(rendered.text.contains("│ quote"));
         let at=source.find('二').unwrap();
         let unit=parsed.unit(source,at);
-        assert!(parsed.project(source,false,Some(&unit),None).text.contains("1. ☑ 二"));
+        assert!(parsed.project(source,false,Some(&unit),None).text.contains("2. ☑ 二"));
         assert_eq!(parsed.project(source,true,None,None).text,source);
+    }
+
+    #[test]
+    fn task_prefix_column_is_stable_in_active_and_inactive_rows(){
+        let source="9. [ ] **One**\n10. [x] Two\n   - [X] nested\n   - [ ] same";
+        let parsed=Parsed::parse(source);
+        let preview=parsed.project(source,false,None,None);
+        assert!(preview.text.starts_with(" 9. ☐ One\n10. ☑ Two"));
+        let active=parsed.unit(source,source.find("One").unwrap());
+        let edited=parsed.project(source,false,Some(&active),None);
+        assert!(edited.text.starts_with(" 9. ☐ **One**\n10. ☑ Two"));
+        let raw=parsed.project(source,true,None,None);
+        assert_eq!(raw.text,source);
+        for task in &preview.tasks{
+            let before=preview.pieces.iter().filter(|p|p.source.end<=task.task.marker.start&&p.style&TASK_PREFIX!=0).last().unwrap();
+            assert_eq!(before.style&DONE,0);
+        }
+        let order=preview.pieces.iter().filter(|p|p.style&TASK_PREFIX!=0)
+            .map(|p|&preview.text[p.view.clone()]).collect::<Vec<_>>();
+        assert_eq!(&order[..2],&[" 9.","10."]);
+        let bullet="- [ ] same\n- [x] same";
+        let p=Parsed::parse(bullet);
+        let initial=p.project(bullet,false,None,None);
+        let active=p.unit(bullet,1);
+        assert_eq!(p.project(bullet,false,Some(&active),None).text,initial.text);
     }
 
     #[test]

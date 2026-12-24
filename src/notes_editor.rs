@@ -8,7 +8,7 @@ use std::{cell::{Cell, RefCell}, collections::BTreeSet, ops::Range, path::PathBu
 use uuid::Uuid;
 
 use super::{assets::{self, Picture}, capture, clipboard, editing, document::{self, Document, ImageRef, Parsed, Projection, TaskRef},
-    layout::{Layout, Painted}, native, prefs::OPACITY_MIN, workspace::{self, ImageSize, Meta, Paper},
+    layout::{Layout, Painted}, native, workspace::{self, ImageSize, Meta},
     Command, Handle, Io, Mutation};
 
 const INLINE_PARSE_LIMIT:usize=24*1024;
@@ -733,26 +733,19 @@ impl NoteView {
     }
 
     fn theme(&self)->(Hsla,Hsla,Hsla,Hsla,Hsla) {
-        if self.high_contrast{
-            return (rgb(0xffffff).into(),rgb(0xffffff).into(),rgb(0x000000).into(),rgb(0x9ed3ff).into(),rgb(0xe6e6e6).into());
-        }
-        let (paper,strip)=match self.meta.paper{
-            Paper::Yellow=>(0xfff6cf,0xf2dea0),Paper::Blue=>(0xeaf4ff,0xc8deef),Paper::Green=>(0xf0f8d7,0xd9e9b9),
-            Paper::Rose=>(0xffedf0,0xf0cdd5),Paper::Plain=>(0xf8f7f4,0xe2ddd2),
-        };
-        let alpha=if self.paper_alpha{f32::from(self.opacity.clamp(OPACITY_MIN,100))/100.}else{1.};
-        // Both painted base surfaces share the alpha. Replace rather than
-        // blend the title over the paper, so it does not get a second layer.
-        (rgb(paper).opacity(alpha).into(),rgb(strip).opacity(alpha).into(),rgb(0x282519).into(),
-            rgb(0xabc9ee).into(),rgb(0xeee6cc).into())
+        let p=super::theme::Palette::new(self.meta.paper,self.high_contrast);
+        let surface=|color|super::theme::Palette::surface(color,self.opacity,self.paper_alpha);
+        (surface(p.paper),surface(p.header),rgb(p.ink).into(),
+            rgb(p.selection).into(),rgb(p.placeholder).into())
     }
 }
 
 pub fn button<T:'static>(id:&'static str,label:impl Into<gpui::SharedString>,cx:&Context<T>,
     click:impl Fn(&mut T,&mut Window,&mut Context<T>)+'static)->gpui::Stateful<gpui::Div>{
     {let label=label.into();
+    let palette=super::theme::Palette::chrome(native::high_contrast());
     div().id(id).focusable().tab_stop(true).role(gpui::Role::Button).aria_label(label.clone()).px_2().py_1().rounded(px(4.)).cursor_pointer()
-        .hover(|s|s.bg(rgb(0xb4c6e0))).focus_visible(|s|s.border_1().border_color(rgb(0x3671b2)))
+        .text_color(rgb(palette.ink)).hover(move|s|s.bg(rgb(palette.hover))).focus_visible(move|s|s.border_1().border_color(rgb(palette.focus)))
         .tab_index(0).child(label).on_click(cx.listener(move|this,_,w,c|{c.stop_propagation();click(this,w,c);}))}
 }
 
@@ -763,6 +756,10 @@ impl Render for Hint{
     }
 }
 
+pub fn chrome_edge(palette:super::theme::Palette)->impl IntoElement{
+    div().absolute().bottom_0().left_0().right_0().h(px(1.)).bg(rgb(palette.edge))
+}
+
 pub fn caption()->impl IntoElement{
     canvas(|_,_,_|(),|bounds,_,win,_|native::paint_caption(win,bounds)).absolute().inset_0().size_full()
 }
@@ -770,12 +767,12 @@ pub fn caption()->impl IntoElement{
 // Product line icons. Drawn as paths so Windows 1809 does not depend on
 // color emoji, a new font or any runtime asset fetch.
 pub fn icon_button<T:'static>(id:&'static str,name:&'static str,icon:native::Control,toggle:Option<bool>,
-    cx:&Context<T>,click:impl Fn(&mut T,&mut Window,&mut Context<T>)+'static)->gpui::Stateful<gpui::Div>{
-    let color=0x22324b;
+    cx:&Context<T>,palette:super::theme::Palette,click:impl Fn(&mut T,&mut Window,&mut Context<T>)+'static)->gpui::Stateful<gpui::Div>{
+    let color=palette.ink;
     let mut el=div().id(id).focusable().tab_stop(true).role(if toggle.is_some(){gpui::Role::Switch}else{gpui::Role::Button})
         .aria_label(name).relative().flex_none().size(px(29.)).rounded(px(4.)).flex().items_center().justify_center()
-        .hover(|s|s.bg(rgb(0xb4c6e0))).focus_visible(|s|s.border_2().border_color(rgb(0x315fa6)))
-        .when(toggle==Some(true),|s|s.bg(rgb(0xc0d6fb))).cursor_pointer()
+        .hover(move|s|s.bg(rgb(palette.hover))).focus_visible(move|s|s.border_2().border_color(rgb(palette.focus)))
+        .when(toggle==Some(true),|s|s.bg(rgb(palette.selected))).cursor_pointer()
         .child(canvas(|_,_,_|(),move|bounds,_,win,_|native::paint_control(win,bounds,icon)).absolute().inset_0().size_full())
         .child(canvas(|_,_,_|(),move|bounds,_,win,_|{
             use native::Control::*;
@@ -811,6 +808,7 @@ pub fn icon_button<T:'static>(id:&'static str,name:&'static str,icon:native::Con
 impl Render for NoteView{
     fn render(&mut self,win:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let (paper,strip,ink,selection,placeholder)=self.theme();
+        let palette=super::theme::Palette::new(self.meta.paper,self.high_contrast);
         if self.fixture{
             let active_task=self.key.active.as_ref().is_some_and(|r|self.doc.text().get(r.clone()).is_some_and(|s|s.contains("TaskOne")));
             let task_visible=self.projection.text.contains("1. ☐ TaskOne");
@@ -840,18 +838,19 @@ impl Render for NoteView{
         let mut title=div().relative().flex_1().min_w_0().h_full().flex().items_center().overflow_hidden()
             .child(self.meta.name().to_owned());
         if self.read_only{title=title.child(" · 只读");}else if self.edits_held{title=title.child(" · 正在保存");}
-        let close=icon_button("note-close","关闭便签",Close,None,cx,|s,_,_|s.mutate(Mutation::Close));
-        let pin=icon_button("note-pin","置顶便签",Pin,Some(self.meta.pinned),cx,|s,_,_|s.mutate(Mutation::Pin(!s.meta.pinned)));
-        let source=icon_button("note-source","查看原文",Source,Some(self.doc.raw),cx,|s,w,c|{
+        let close=icon_button("note-close","关闭便签",Close,None,cx,palette,|s,_,_|s.mutate(Mutation::Close));
+        let pin=icon_button("note-pin","置顶便签",Pin,Some(self.meta.pinned),cx,palette,|s,_,_|s.mutate(Mutation::Pin(!s.meta.pinned)));
+        let source=icon_button("note-source","查看原文",Source,Some(self.doc.raw),cx,palette,|s,w,c|{
             if !s.doc.composing(){s.doc.raw=!s.doc.raw;s.doc.literal=None;s.typed_image=None;s.focus(w,c);s.sync(false,w,c);}
         });
-        let shot=icon_button("note-capture","框选截图",Capture,None,cx,|s,_,c|s.screenshot(c));
-        let image=icon_button("note-insert-image","插入图片",Image,None,cx,|s,_,c|s.import(ImportInput::Picker,c));
-        let new=icon_button("note-new","新建同组便签",LocalNew,None,cx,|s,_,_|{
+        let shot=icon_button("note-capture","框选截图",Capture,None,cx,palette,|s,_,c|s.screenshot(c));
+        let image=icon_button("note-insert-image","插入图片",Image,None,cx,palette,|s,_,c|s.import(ImportInput::Picker,c));
+        let new=icon_button("note-new","新建同组便签",LocalNew,None,cx,palette,|s,_,_|{
             s.commands.send(Command::New(Some(s.ws),s.meta.group));
         });
         let header=div().relative().flex().items_center().h(px(36.)).px_2().gap_1().flex_none().text_sm().bg(strip).text_color(ink)
-            .child(caption()).child(new).child(title).child(shot).child(image).child(source).child(pin).child(close);
+            .child(caption()).child(new).child(title).child(shot).child(image).child(source).child(pin).child(close)
+            .child(chrome_edge(palette));
         let focus=self.focus.clone();
         let model=cx.entity();
         let painter=model.clone();
@@ -911,7 +910,7 @@ impl Render for NoteView{
                         (selected,marked,caret,targets,note.focus.clone(),note.io.clone(),note.ws,note.fixture,note.raw_hwnd)
                     };
                     frame.draw(selected,marked,caret,(selection,ink,placeholder),|asset|io.get(workspace,asset).flatten(),win,app);
-                    if fixture{native::publish_checkbox_fixture(raw,&frame.fixture_boxes());}
+                    if fixture{native::publish_checkbox_fixture(raw,&frame.fixture_geometry(&painter.read(app).projection));}
                     if !targets.is_empty(){
                         let weak=painter.downgrade();
                         app.defer(move|app|{let _=weak.update(app,|note,cx|for target in targets{note.request_image(target,cx);});});

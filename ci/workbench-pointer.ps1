@@ -308,6 +308,14 @@ public static class PaColdPointer {
             if(SendKeyboard(2,pair,40)!=2)throw new InvalidOperationException("fixture character was not sent");
         }
     }
+    public static void NotesMenuKey(uint pid,IntPtr hwnd,int vk) {
+        OwnerThread(pid,hwnd);
+        if(GetForegroundWindow()!=hwnd || Held() || (vk!=0x26&&vk!=0x28&&vk!=0x0d&&vk!=0x1b))
+            throw new InvalidOperationException("menu key must target its foreground synthetic HWND");
+        if(SendKeyboard(2,new[]{new KeyInput{Type=1,VirtualKey=(ushort)vk},
+            new KeyInput{Type=1,VirtualKey=(ushort)vk,Flags=2}},40)!=2)
+            throw new InvalidOperationException("actual menu key was not enqueued");
+    }
     public static void NotesSpecial(uint pid,IntPtr hwnd,string action) {
         OwnerThread(pid,hwnd);
         if(GetForegroundWindow()!=hwnd || Held() || KeyHeld(0x10) || KeyHeld(0x11) || KeyHeld(0x12))
@@ -2001,6 +2009,71 @@ make(3840,2160,[33,172,217,255],sys.argv[2])
     }
 }
 
+function Reveal-NotesBarByHover([uint32]$Id,[IntPtr]$Bar){
+    $grip=[PaColdPointer]::Frame($Bar)
+    $dpi=[PaColdPointer]::GetDpiForWindow($Bar)
+    if($grip.Height -gt [Math]::Ceiling(13*$dpi/96) -or $grip.Width -gt [Math]::Ceiling(110*$dpi/96)){
+        throw "Folded Bar is not the thin hover grip: $grip"
+    }
+    if($null -ne (Find-AccessibleControl $Bar '展开便签工具栏')){throw 'Obsolete labelled expansion button still exists'}
+    Confirm-Condition { ([PaColdPointer]::Request($Id,$Bar,0x83d6,[IntPtr]::Zero).ToUInt64() -band 0x40) -ne 0 } 'New grip was not armed for a fresh entry'
+    $before=[PaColdPointer]::GetForegroundWindow()
+    $point=[PaColdPointer]::ClientPoint($Id,$Bar,[int]($grip.Width/2),[int]($grip.Height/2))
+    if([PaColdPointer]::WindowFromPoint($point) -ne $Bar -or [PaColdPointer]::Held()){throw 'Grip is not an owned native input target'}
+    $clock=[Diagnostics.Stopwatch]::StartNew()
+    [PaColdPointer]::Move($point)
+    Confirm-Condition { ((Notes-State $Id $Bar) -shr 8) -eq 0 -and [PaColdPointer]::IsWindowVisible($Bar) } 'Hover alone did not expand the same toolbar HWND'
+    if([PaColdPointer]::GetForegroundWindow() -ne $before){throw 'Hover expansion stole foreground focus'}
+    Note ('NOTES BAR HOVER: {0}x{1} px grip; hover-only expansion {2:N1} ms, foreground unchanged' -f $grip.Width,$grip.Height,$clock.Elapsed.TotalMilliseconds)
+}
+
+function Test-NotesFileMenu([Diagnostics.Process]$App,[IntPtr]$Bar){
+    $id=[uint32]$App.Id
+    Click-AccessibleControl $id $Bar '文件'
+    $menu=Wait-Owned $App 'PA Work Tools · 便签菜单' $false $true
+    $labels=@('新建工作区','打开／重新定位','打开目录','备份工作区')
+    Confirm-Condition {
+        @($labels|Where-Object {$null -ne (Find-AccessibleControl $menu $_)}).Count -eq 4
+    } 'A vertical file action is missing'
+    $rect=[PaColdPointer]::Frame($menu)
+    $bounds=@($labels|ForEach-Object {(Find-AccessibleControl $menu $_).Current.BoundingRectangle})
+    for($i=0;$i -lt 4;$i++){
+        $b=$bounds[$i]
+        if($b.IsEmpty -or $b.Left -lt $rect.Left -or $b.Right -gt $rect.Right -or
+            $b.Top -lt $rect.Top -or $b.Bottom -gt $rect.Bottom -or
+            ($i -gt 0 -and ($b.Top -lt $bounds[$i-1].Bottom-1 -or [Math]::Abs($b.Left-$bounds[0].Left)>1))){
+            throw "File actions are clipped or not a single vertical column at row $i"
+        }
+    }
+    $second=$bounds[1]
+    $point=[PaColdPointer+Point]::new([int]($second.Left+$second.Width/2),[int]($second.Top+$second.Height/2))
+    [PaColdPointer]::Move($point)
+    Confirm-Condition { (((Notes-State $id $menu) -shr 8) -band 255) -eq 1 } 'File row did not highlight on real hover'
+    Start-Sleep -Milliseconds 1000
+    if(![PaColdPointer]::IsWindowVisible($menu) -or ((Notes-State $id $Bar) -shr 8) -ne 0){
+        throw 'Moving into the owned file menu allowed toolbar auto-collapse'
+    }
+    [PaColdPointer]::NotesMenuKey($id,$menu,0x26)
+    Confirm-Condition { (((Notes-State $id $menu) -shr 8) -band 255) -eq 0 } 'File Up did not select the preceding row'
+    [PaColdPointer]::NotesMenuKey($id,$menu,0x28)
+    Confirm-Condition { (((Notes-State $id $menu) -shr 8) -band 255) -eq 1 } 'File Down did not select the next row'
+    # The selected row opens the ordinary folder picker. Cancel the owned
+    # #32770 dialog without touching any disk choice or creating a workspace.
+    [PaColdPointer]::NotesMenuKey($id,$menu,0x0d)
+    $picker=Wait-Owned $App '#32770' $true $true
+    Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $picker } 'Keyboard Enter did not open the native owned folder picker'
+    [PaColdPointer]::NotesMenuKey($id,$picker,0x1b)
+    Confirm-Condition { ![PaColdPointer]::IsWindowVisible($picker) } 'Folder picker did not cancel'
+    # Re-open with a real toolbar click and exercise Esc on the menu itself.
+    if(((Notes-State $id $Bar) -shr 8) -ne 0){Reveal-NotesBarByHover $id $Bar}
+    Click-AccessibleControl $id $Bar '文件'
+    $menu=Wait-Owned $App 'PA Work Tools · 便签菜单' $false $true
+    Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $menu } 'Reopened file menu did not own navigation'
+    [PaColdPointer]::NotesMenuKey($id,$menu,0x1b)
+    Confirm-Condition { ![PaColdPointer]::IsWindowVisible($menu) } 'File Escape did not dismiss the normal menu'
+    Note 'NOTES FILE MENU PASS: four complete vertical actual UIA bounds, hover highlight, Up/Down/Enter opened native folder picker, cancel, Escape, no background auto-fold inside menu.'
+}
+
 function Test-NotesEditingAndBar([string]$Exe){
     $fx=New-Fixture 'candidate-notes-keyboard-bar' $false
     $workspace=Join-Path $fx.folder 'workspace'
@@ -2117,18 +2190,11 @@ function Test-NotesEditingAndBar([string]$Exe){
             ((Notes-State $id $bar) -shr 8) -eq 1 -and [PaColdPointer]::IsWindowVisible($bar) -and
             [PaColdPointer]::IsWindowVisible($paper) -and [PaColdPointer]::IsWindowVisible($ordinary)
         } 'Global shortcut did not revive the exact windows and preserved small toolbar'
-        Click-AccessibleControl $id $bar '展开便签工具栏'
+        Reveal-NotesBarByHover $id $bar
         Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 0 -and [PaColdPointer]::Frame($bar).ToString() -ceq $originalFrame.ToString() } 'Explicit expansion moved or failed to grow the original bar'
+        Confirm-Condition { !([PaColdPointer]::ReadNotesFixture($prefs) | ConvertFrom-Json).bar_manually_collapsed } 'First real hover did not consume the manual collapse preference'
 
-        Click-AccessibleControl $id $bar '文件'
-        $menu=Wait-Owned $app 'PA Work Tools · 便签菜单' $false $true
-        [PaColdPointer]::Move([PaColdPointer]::ClientPoint($id,$menu,54,58))
-        Start-Sleep -Milliseconds 1000
-        if(![PaColdPointer]::IsWindowVisible($menu) -or ((Notes-State $id $bar) -shr 8) -ne 0){
-            throw 'Moving into the owned menu allowed toolbar auto-collapse'
-        }
-        [PaColdPointer]::Key(0x1b,$true);[PaColdPointer]::Key(0x1b,$false)
-        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($menu) } 'Could not leave the menu normally'
+        Test-NotesFileMenu $app $bar
         # Cross from a native blank caption to a client control; neither
         # USER32 tracking zone is a true leave from the whole toolbar.
         $middle=[PaColdPointer+Point]::new($originalFrame.Left+($originalFrame.Width/2),$originalFrame.Top+21)
@@ -2139,7 +2205,7 @@ function Test-NotesEditingAndBar([string]$Exe){
         [PaColdPointer]::NotesClick($id,$paper,27,60)
         Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 2 } 'Ordinary mouse leave without a drag did not fold the toolbar'
         if([PaColdPointer]::GetForegroundWindow() -ne $paper){throw 'Ordinary auto-fold took the paper focus'}
-        Click-AccessibleControl $id $bar '展开便签工具栏'
+        Reveal-NotesBarByHover $id $bar
         [PaColdPointer]::Move($middle)
         Confirm-Condition { [PaColdPointer]::WindowFromPoint([PaColdPointer]::Cursor()) -eq $bar -and [PaColdPointer]::Hint($id,$bar,$middle) -eq 2 } 'Re-expanded Bar did not own its native caption point'
         $signalsBefore=[PaColdPointer]::Request($id,$bar,0x83d6,[IntPtr]::Zero).ToUInt64()
@@ -2172,7 +2238,7 @@ function Test-NotesEditingAndBar([string]$Exe){
         Confirm-Condition { ![PaColdPointer]::IsWindowVisible($bar) -and @([PaColdPointer]::Notes($id)).Count -eq 0 } 'Global hide lost the automatic collapsed Bar case'
         Notes-Hotkey
         Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 2 -and [PaColdPointer]::IsWindowVisible($paper) -and [PaColdPointer]::Pinned($id,$paper) } 'Global reveal lost the automatic collapsed state or pin'
-        Click-AccessibleControl $id $bar '展开便签工具栏'
+        Reveal-NotesBarByHover $id $bar
         Click-AccessibleControl $id $bar '便签设置'
         $menu=Wait-Owned $app 'PA Work Tools · 便签菜单' $false $true
         Click-AccessibleControl $id $menu '工具栏自动收起：开'
@@ -2183,6 +2249,23 @@ function Test-NotesEditingAndBar([string]$Exe){
         [PaColdPointer]::NotesClick($id,$paper,28,61)
         Start-Sleep -Milliseconds 1000
         if(((Notes-State $id $bar) -shr 8) -ne 0){throw 'Disabled auto-collapse continued to close the toolbar'}
+        # A manual keyboard fold under a stationary cursor must not
+        # immediately re-expand. Leave and fresh hover still work with auto-off.
+        Click-AccessibleControl $id $bar '便签设置'
+        $menu=Wait-Owned $app 'PA Work Tools · 便签菜单' $false $true
+        [PaColdPointer]::NotesMenuKey($id,$menu,0x1b)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($menu) -and [PaColdPointer]::GetForegroundWindow() -eq $bar } 'Menu Escape did not restore toolbar focus'
+        $wide=[PaColdPointer]::Frame($bar)
+        [PaColdPointer]::Move([PaColdPointer]::ClientPoint($id,$bar,[int]($wide.Width/2),5))
+        [PaColdPointer]::NotesMenuKey($id,$bar,0x1b)
+        Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 1 } 'Keyboard manual fold under pointer failed'
+        Start-Sleep -Milliseconds 950
+        if(((Notes-State $id $bar) -shr 8) -ne 1){throw 'Stationary cursor reopened the just-collapsed grip'}
+        [PaColdPointer]::NotesClick($id,$paper,28,61)
+        Reveal-NotesBarByHover $id $bar
+        [PaColdPointer]::NotesClick($id,$paper,28,61)
+        Start-Sleep -Milliseconds 950
+        if(((Notes-State $id $bar) -shr 8) -ne 0){throw 'Manual hover reveal with auto-fold disabled did not remain expanded'}
         Note 'NOTES BAR PASS: same HWND manual fold, actual menu/hover/native-move protection, real mouse leave with no focus take, persisted opt-out and global restore of manual/auto + both original papers.'
         return $true
     }finally{
@@ -2200,6 +2283,25 @@ function Notes-TaskBox([uint32]$Id,[IntPtr]$Paper,[uint64]$Index){
     $bits=[PaColdPointer]::RequestWith($Id,$Paper,0x83d7,$Index,[IntPtr]::Zero).ToUInt64()
     return [PSCustomObject]@{ X=[int]($bits -band 65535); Y=[int](($bits -shr 16) -band 65535);
         Width=[int](($bits -shr 32) -band 65535); Height=[int](($bits -shr 48) -band 65535) }
+}
+
+function Notes-TaskColumn([uint32]$Id,[IntPtr]$Paper,[uint64]$Index){
+    $bits=[PaColdPointer]::RequestWith($Id,$Paper,0x83d8,$Index,[IntPtr]::Zero).ToUInt64()
+    return [PSCustomObject]@{ X=[int]($bits -band 65535); Y=[int](($bits -shr 16) -band 65535);
+        Height=[int](($bits -shr 32) -band 65535) }
+}
+function Assert-NotesTaskColumns([uint32]$Id,[IntPtr]$Paper,[int]$First=0,[int]$Second=1){
+    Confirm-Condition {
+        $a=Notes-TaskBox $Id $Paper $First;$b=Notes-TaskBox $Id $Paper $Second
+        $c=Notes-TaskColumn $Id $Paper $First;$d=Notes-TaskColumn $Id $Paper $Second
+        $a.Width -gt 0 -and $b.Width -gt 0 -and $c.Height -gt 0 -and $d.Height -gt 0 -and
+        [Math]::Abs($a.X-$b.X) -le 1 -and [Math]::Abs($a.Width-$b.Width) -le 1 -and
+        [Math]::Abs($a.Height-$b.Height) -le 1 -and [Math]::Abs($c.X-$d.X) -le 1 -and
+        [Math]::Abs($c.Height-$d.Height) -le 1
+    } 'Same-level task checkbox edges, body origin or line heights drifted with task state or active row'
+    $a=Notes-TaskBox $Id $Paper $First;$b=Notes-TaskBox $Id $Paper $Second
+    $c=Notes-TaskColumn $Id $Paper $First;$d=Notes-TaskColumn $Id $Paper $Second
+    Note "NOTES TASK COLUMNS: boxes X=$($a.X)/$($b.X) widths=$($a.Width)/$($b.Width), body X=$($c.X)/$($d.X), height=$($c.Height)/$($d.Height)"
 }
 
 function Test-NotesTaskActions([string]$Exe){
@@ -2220,8 +2322,8 @@ function Test-NotesTaskActions([string]$Exe){
         ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath $prefs -Encoding utf8NoBOM
     $doc=Join-Path $drafts "$note.md"
     $nl=[string][char]10
-    $original='1. [ ] **TodoOne**'+$nl+'2. [x] TodoTwo'
-    $checked='1. [x] **TodoOne**'+$nl+'2. [x] TodoTwo'
+    $original='9. [ ] **TodoOne**'+$nl+'10. [x] TodoTwo'
+    $checked='9. [x] **TodoOne**'+$nl+'10. [x] TodoTwo'
     [IO.File]::WriteAllText($doc,$original)
     $psi=[Diagnostics.ProcessStartInfo]::new($Exe)
     $psi.UseShellExecute=$false
@@ -2244,7 +2346,11 @@ function Test-NotesTaskActions([string]$Exe){
         Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $paper -and ((Notes-State $id $paper) -band 0x102000) -eq 0x102000 } 'Default Ctrl+D or real editor focus is missing'
         [PaColdPointer]::NotesSpecial($id,$paper,'end')
         Confirm-Condition { $b=Notes-TaskBox $id $paper 0; $b.Width -ge [PaColdPointer]::GetDpiForWindow($paper)*15/96 -and $b.Height -ge [PaColdPointer]::GetDpiForWindow($paper)*15/96 } 'Rendered checkbox is missing or too small'
+        Assert-NotesTaskColumns $id $paper
         $box=Notes-TaskBox $id $paper 0
+        # Shared default header paint, 100% opacity, in the actual two HWNDs.
+        Confirm-Condition { [PaColdPointer]::OwnedPixel($id,$bar,300,3,242,222,160) -and
+            [PaColdPointer]::OwnedPixel($id,$paper,115,3,242,222,160) } 'Default bar and note header did not paint their shared palette'
         $ink0=[PaColdPointer]::CheckboxInk($id,$paper,$box.X,$box.Y,$box.Width,$box.Height)
         if($ink0 -lt 0){throw 'Cannot observe the isolated unchecked box'}
         $at=[PaColdPointer]::ClientPoint($id,$paper,($box.X+[int]($box.Width/2)),($box.Y+[int]($box.Height/2)))
@@ -2254,19 +2360,21 @@ function Test-NotesTaskActions([string]$Exe){
             $b=Notes-TaskBox $id $paper 0
             [PaColdPointer]::CheckboxInk($id,$paper,$b.X,$b.Y,$b.Width,$b.Height) -gt $ink0
         } 'The checked checkbox did not paint an actual interior tick'
+        Assert-NotesTaskColumns $id $paper
         $tick=Notes-TaskBox $id $paper 0
         $ink1=[PaColdPointer]::CheckboxInk($id,$paper,$tick.X,$tick.Y,$tick.Width,$tick.Height)
         if([PaColdPointer]::GetForegroundWindow() -ne $paper -or ((Notes-State $id $paper) -band 0x2000) -eq 0){throw 'Checkbox click took focus from the editor'}
         # No caret reposition before Enter: the checkbox click must have
         # preserved the caret in the checked second item.
         [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
-        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq ($checked+$nl+'3. [ ] ') } 'Checked task Enter did not preserve the prior caret and continue as unchecked'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq ($checked+$nl+'11. [ ] ') } 'Checked task Enter did not preserve the prior caret and continue as unchecked'
         [PaColdPointer]::NotesSpecial($id,$paper,'undo')
         Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $checked } 'Undo did not remove one complete task continuation'
         [PaColdPointer]::NotesSpecial($id,$paper,'undo')
         Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $original -and ((Notes-State $id $paper) -band 0xe0000) -eq 0x80000 } 'One undo did not uncheck and remove the completion strike'
         [PaColdPointer]::NotesSpecial($id,$paper,'redo')
         Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $checked -and ((Notes-State $id $paper) -band 0xe0000) -eq 0xe0000 } 'Redo did not restore completion'
+        Assert-NotesTaskColumns $id $paper
         # Same hit path in full source mode, but the literal token is shown.
         Click-AccessibleControl $id $paper '查看原文'
         Confirm-Condition { $b=Notes-TaskBox $id $paper 0; $b.Width -gt 0 -and ((Notes-State $id $paper) -band 0x200000) -eq 0x200000 } 'Source mode did not expose the literal task marker'
@@ -2276,7 +2384,7 @@ function Test-NotesTaskActions([string]$Exe){
         Click-AccessibleControl $id $paper '查看原文'
         [PaColdPointer]::NotesSpecial($id,$paper,'end')
         [PaColdPointer]::NotesSpecial($id,$paper,'delete-line')
-        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq '1. [ ] **TodoOne**' } 'Physical Ctrl+D did not remove the entire last logical line and its preceding newline'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq '9. [ ] **TodoOne**' } 'Physical Ctrl+D did not remove the entire last logical line and its preceding newline'
         [PaColdPointer]::NotesSpecial($id,$paper,'undo')
         Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $original } 'One undo did not restore the complete line deletion'
         [PaColdPointer]::NotesSpecial($id,$paper,'back-tab')
@@ -2323,7 +2431,21 @@ function Test-NotesTaskActions([string]$Exe){
         Confirm-Condition { ((Notes-State $id $paper) -band 0x102000) -eq 0x102000 } 'Re-enabled preference did not reach the live editor'
         [PaColdPointer]::NotesSpecial($id,$paper,'end')
         [PaColdPointer]::NotesSpecial($id,$paper,'delete-line')
-        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq '1. [ ] **TodoOne**' } 'Re-enabled actual Ctrl+D did not delete the line'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq '9. [ ] **TodoOne**' } 'Re-enabled actual Ctrl+D did not delete the line'
+        [PaColdPointer]::NotesSpecial($id,$paper,'end')
+        [PaColdPointer]::NotesSpecial($id,$paper,'literal-enter')
+        [PaColdPointer]::NotesSpecial($id,$paper,'literal-enter')
+        [PaColdPointer]::NotesTyping($id,$paper,'- [ ] Same')
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        [PaColdPointer]::NotesTyping($id,$paper,'Same')
+        $bullets='9. [ ] **TodoOne**'+$nl+$nl+'- [ ] Same'+$nl+'- [ ] Same'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $bullets } 'Real unnumbered task continuation failed'
+        Assert-NotesTaskColumns $id $paper 1 2
+        $bullet=Notes-TaskBox $id $paper 1
+        [PaColdPointer]::ClickOwnedPoint($id,$paper,[PaColdPointer]::ClientPoint($id,$paper,($bullet.X+[int]($bullet.Width/2)),($bullet.Y+[int]($bullet.Height/2))))
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq ($bullets.Replace('- [ ] Same'+$nl+'- [ ] Same','- [x] Same'+$nl+'- [ ] Same')) } 'Actual unnumbered task toggle changed the wrong row'
+        Assert-NotesTaskColumns $id $paper 1 2
+        Note 'NOTES THEME PASS: default paper header and Bar actual shared colour at full opacity; same layout tokens for hover and folded grip.'
         Note "NOTES TASKS PASS: real $($box.Width)x$($box.Height) physical-pixel checkbox, DPI=$([PaColdPointer]::GetDpiForWindow($paper)), interior ink=$ink0->$ink1, marker/body render evidence, exact source toggling, retained caret, unchecked Enter, one-step undo/redo, Ctrl+D editor-only + persisted opt-out/restart/re-enable."
         return $true
     }finally{
