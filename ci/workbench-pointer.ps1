@@ -1625,8 +1625,19 @@ build(96,64,[211,67,131],sys.argv[2])
         Click-AccessibleControl $id $popup '降低背景不透明度'
         Confirm-Condition { (Notes-State $id $bar) -eq 85 -and ((Notes-State $id $fixedH) -band 255) -eq 85 -and
             ((Notes-State $id $ordinary) -band 255) -eq 85 } 'Bar and both note windows did not paint the same live opacity'
+        $saveBefore=Notes-State $id $popup
+        $saveRect=(Find-AccessibleControl $popup '保存设置').Current.BoundingRectangle
         Click-AccessibleControl $id $popup '保存设置'
-        Confirm-Condition { (Get-Content -LiteralPath $prefs -Raw | ConvertFrom-Json).opacity -eq 85 } 'Global opacity did not persist in the one preferences file'
+        try {
+            Confirm-Condition { (Get-Content -LiteralPath $prefs -Raw | ConvertFrom-Json).opacity -eq 85 } 'Global opacity did not persist in the one preferences file'
+        }catch{
+            $saveAfter=Notes-State $id $popup
+            $afterControl=Find-AccessibleControl $popup '保存设置'
+            $afterRect=if($afterControl){$afterControl.Current.BoundingRectangle.ToString()}else{'none'}
+            $stored=(Get-Content -LiteralPath $prefs -Raw | ConvertFrom-Json).opacity
+            Note "NOTES SETTINGS EVIDENCE: before=$saveBefore after=$saveAfter click-count=$(($saveAfter -shr 24) -band 15) draft=$(($saveAfter -shr 8) -band 255) saved=$(($saveAfter -shr 16) -band 255) result=$(($saveAfter -shr 28) -band 3) disk=$stored before-rect=$saveRect after-rect=$afterRect foreground=$([PaColdPointer]::GetForegroundWindow() -eq $popup) visible=$([PaColdPointer]::IsWindowVisible($popup)) frame=$([PaColdPointer]::Frame($popup))"
+            throw
+        }
         [PaColdPointer]::Key(0x1b,$true);[PaColdPointer]::Key(0x1b,$false)
         Confirm-Condition { ![PaColdPointer]::IsWindowVisible($popup) } 'Settings could not dismiss'
         if ([IO.File]::ReadAllText($md) -cne $before) { throw 'Display preferences rewrote Markdown' }

@@ -207,6 +207,7 @@ pub struct Flyout {
     draft_login:bool,
     draft_auto_collapse:bool,
     draft_delete_line:bool,
+    fixture_save_clicks:u8,
     draft_revision:u64,
     lease:u64,
 }
@@ -236,7 +237,7 @@ impl Flyout{
             pane:if hwnd==0{Pane::Manage}else{Pane::View},filter:Filter::All,groups_at:0,rows_at:0,
             opened_group:false,in_rows:false,flip:false,group_scroll:Default::default(),row_scroll:Default::default(),
             selected:None,form:None,data,index,matches:Rc::new(Vec::new()),draft_opacity:90,draft_enabled:false,
-            draft_login:false,draft_auto_collapse,draft_delete_line,draft_revision:0,lease:0};
+            draft_login:false,draft_auto_collapse,draft_delete_line,fixture_save_clicks:0,draft_revision:0,lease:0};
         this.rebuild_rows(cx);
         this
     }
@@ -301,7 +302,7 @@ impl Flyout{
         self.filter=Filter::All;self.groups_at=0;self.rows_at=0;self.opened_group=false;self.in_rows=false;
         self.search.update(cx,|f,c|{f.input=rolan_core::textinput::SearchInput::new(String::new());c.notify();});
         self.rebuild_rows(cx);
-        if pane==Pane::Settings{self.load_draft(cx);}
+        if pane==Pane::Settings{self.fixture_save_clicks=0;self.load_draft(cx);}
         w.focus(&self.focus,cx);
         cx.notify();
     }
@@ -358,6 +359,7 @@ impl Flyout{
         self.form=None;cx.notify();
     }
     fn save_settings(&mut self,cx:&mut Context<Self>){
+        if self.fixture{self.fixture_save_clicks=self.fixture_save_clicks.saturating_add(1).min(15);cx.notify();}
         self.handle.send(Command::Settings {enabled:self.draft_enabled,login:self.draft_enabled && self.draft_login,
             hotkey:self.field.read(cx).text().trim().to_owned(),opacity:self.draft_opacity,
             auto_collapse_bar:self.draft_auto_collapse,delete_line_hotkey:self.draft_delete_line,
@@ -598,7 +600,18 @@ impl Render for Flyout{
     fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         if self.fixture{
             let page=match self.pane{Pane::File=>1,Pane::View=>2,Pane::Settings=>3,Pane::Manage=>4};
-            let snapshot=page | (u32::from(self.opened_group)<<4) | ((self.matches.len() as u32)<<8);
+            let snapshot=if self.pane==Pane::Settings{
+                // Synthetic CI only: capture the user-entry click and the
+                // corresponding controller result independently of UIA.
+                let result=match self.data.feedback.as_deref(){
+                    Some("便签设置已保存。")=>1,
+                    Some("另一处已更新便签设置；请使用当前值重新保存。")=>2,
+                    Some("无法保存（快捷键冲突、格式不受支持或配置不可写）；旧值保留。")=>3,
+                    _=>0,
+                };
+                page|(u32::from(self.draft_opacity)<<8)|(u32::from(self.data.prefs.opacity)<<16)|
+                    (u32::from(self.fixture_save_clicks)<<24)|(result<<28)
+            }else{page | (u32::from(self.opened_group)<<4) | ((self.matches.len() as u32)<<8)};
             native::publish_fixture(self.hwnd,snapshot);
         }
         let mut root=div().id(if self.hub{"notes-workbench-hub"}else{"notes-owned-menu"}).tab_group().track_focus(&self.focus)
