@@ -167,6 +167,13 @@ fn finish(token: Token, decision: Decision, return_focus: bool) {
         DestroyWindow(hwnd);
     }
     let restore_foreground = (had_focus && return_focus).then(|| unsafe { GetForegroundWindow() } as usize);
+    // Flush the drawing batch and the compositor on the native overlay's
+    // owner thread, after its HWND has been destroyed. A worker-side flush
+    // alone cannot establish the overlay owner's hide/destroy boundary.
+    // Only accepted captures pay this one present boundary; cancellation
+    // remains immediate and the worker rechecks the capture guard/desktop.
+    let decision=if matches!(&decision,Decision::Selected(_)) &&
+        unsafe { GdiFlush()==0 || DwmFlush()<0 } { Decision::Invalid } else {decision};
     let _ = state.sender.try_send(Outcome { decision, restore_foreground });
 }
 

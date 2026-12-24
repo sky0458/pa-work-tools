@@ -1854,7 +1854,12 @@ make(3840,2160,[33,172,217,255],sys.argv[2])
         $testId=[uint32][Diagnostics.Process]::GetCurrentProcess().Id
         $left=[PaColdPointer]::ClientPoint($testId,$pattern.Hwnd,12,12)
         $right=[PaColdPointer]::ClientPoint($testId,$pattern.Hwnd,148,84)
-        Confirm-Condition { [PaColdPointer]::OwnedPixel($testId,$pattern.Hwnd,30,20,72,119,201) } 'Owned synthetic screen pattern was not drawn'
+        Confirm-Condition {
+            [PaColdPointer]::OwnedPixel($testId,$pattern.Hwnd,24,24,72,119,201) -and
+            [PaColdPointer]::OwnedPixel($testId,$pattern.Hwnd,136,24,206,90,38) -and
+            [PaColdPointer]::OwnedPixel($testId,$pattern.Hwnd,24,72,112,213,59) -and
+            [PaColdPointer]::OwnedPixel($testId,$pattern.Hwnd,136,72,155,78,181)
+        } 'All four owned synthetic screen samples must be visibly drawn before capture'
         $overlay=New-NotesSelection $app $paper $left
         $from=[PaColdPointer]::Cursor()
         [PaColdPointer]::Move($right)
@@ -1873,7 +1878,20 @@ make(3840,2160,[33,172,217,255],sys.argv[2])
         $clip=@(Notes-CaptureReferences $doc)[0]
         $w=$to.X-$from.X;$h=$to.Y-$from.Y
         & python (Join-Path $PSScriptRoot 'screenshot-pixels.py') (Join-Path $assets $clip) $w $h 12 12 72 119 201 255 ($w-12) 12 206 90 38 255 12 ($h-12) 112 213 59 255 ($w-12) ($h-12) 155 78 181 255
-        if ($LASTEXITCODE -ne 0) { throw 'Stored rectangle pixels do not match the owned desktop source' }
+        if ($LASTEXITCODE -ne 0) {
+            $corners=@(
+                [PaColdPointer]::OwnedPixel($testId,$pattern.Hwnd,24,24,72,119,201),
+                [PaColdPointer]::OwnedPixel($testId,$pattern.Hwnd,136,24,206,90,38),
+                [PaColdPointer]::OwnedPixel($testId,$pattern.Hwnd,24,72,112,213,59),
+                [PaColdPointer]::OwnedPixel($testId,$pattern.Hwnd,136,72,155,78,181))
+            Note "SCREEN SOURCE EVIDENCE: all four source corners were owned/painted before selection; after capture=$($corners -join ',') selected-size=${w}x${h} lower-right release=$($to.X),$($to.Y)"
+            # This exact bounded image is from the verified synthetic
+            # pattern fixture, never a real user's desktop.
+            $witnessDir=Join-Path (Get-Location) 'isolated-views'
+            $null=New-Item -Path $witnessDir -ItemType Directory -Force
+            Copy-Item -LiteralPath (Join-Path $assets $clip) -Destination (Join-Path $witnessDir 'notes-synthetic-capture-failure.png')
+            throw 'Stored rectangle pixels do not match the owned desktop source'
+        }
         if (![PaColdPointer]::Pinned($id,$paper) -or [PaColdPointer]::Frame($paper).ToString() -ne $frame) { throw 'Screenshot changed paper position, size, or topmost' }
         Note ('SCREEN REGION: normal EXE, owned real mouse selection {0}x{1}; 4 stored source quadrants & opaque screen alpha verified; framed paper unchanged; mouse-up to native restoration {2:N1} ms and sampled composition {3:N1} ms' -f $w,$h,$restoreTime,$smallPaint)
 
