@@ -2022,6 +2022,13 @@ function Test-NotesEditingAndBar([string]$Exe){
         Confirm-Condition { [PaColdPointer]::WindowFromPoint([PaColdPointer]::Cursor()) -eq $bar -and [PaColdPointer]::Hint($id,$bar,$middle) -eq 2 } 'Original blank caption was no longer draggable'
         Start-Sleep -Milliseconds 1000
         if(((Notes-State $id $bar) -shr 8) -ne 0){throw 'Toolbar collapsed while hovered'}
+        [PaColdPointer]::NotesClick($id,$paper,27,60)
+        Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 2 } 'Ordinary mouse leave without a drag did not fold the toolbar'
+        if([PaColdPointer]::GetForegroundWindow() -ne $paper){throw 'Ordinary auto-fold took the paper focus'}
+        Click-AccessibleControl $id $bar '展开便签工具栏'
+        [PaColdPointer]::Move($middle)
+        Confirm-Condition { [PaColdPointer]::WindowFromPoint([PaColdPointer]::Cursor()) -eq $bar -and [PaColdPointer]::Hint($id,$bar,$middle) -eq 2 } 'Re-expanded Bar did not own its native caption point'
+        $signalsBefore=[PaColdPointer]::Request($id,$bar,0x83d6,[IntPtr]::Zero).ToUInt64()
         [PaColdPointer]::Button($true)
         $thread=[PaColdPointer]::OwnerThread($id,$bar)
         Confirm-Condition { (([PaColdPointer]::Queue($thread)).Flags -band 2) -ne 0 } 'Mouse did not enter the real USER32 toolbar move loop'
@@ -2030,8 +2037,19 @@ function Test-NotesEditingAndBar([string]$Exe){
         if(((Notes-State $id $bar) -shr 8) -ne 0){throw 'Toolbar collapsed during its native move loop'}
         [PaColdPointer]::Button($false)
         Confirm-Condition { (([PaColdPointer]::Queue($thread)).Flags -band 2) -eq 0 } 'Toolbar move loop did not unwind'
+        $watch=[Diagnostics.Stopwatch]::StartNew()
         [PaColdPointer]::NotesClick($id,$paper,27,60)
-        Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 2 -and [PaColdPointer]::GetForegroundWindow() -eq $paper } 'True mouse leave did not automatically fold, or it stole focus'
+        try{
+            Confirm-Condition { ((Notes-State $id $bar) -shr 8) -eq 2 } 'Mouse leave after ending the actual move loop did not fold the toolbar'
+            if([PaColdPointer]::GetForegroundWindow() -ne $paper){throw 'Automatic fold took focus from the paper'}
+        }catch{
+            $signal=[PaColdPointer]::Request($id,$bar,0x83d6,[IntPtr]::Zero).ToUInt64()
+            Note "NOTES BAR NATIVE: mode=$((Notes-State $id $bar) -shr 8), native-before=$signalsBefore after=$signal, foreground-paper=$([PaColdPointer]::GetForegroundWindow() -eq $paper)"
+            throw
+        }
+        $signal=[PaColdPointer]::Request($id,$bar,0x83d6,[IntPtr]::Zero).ToUInt64()
+        if((($signal -shr 16) -band 255) -eq (($signalsBefore -shr 16) -band 255)){throw 'Native capture exit did not re-arm pointer tracking'}
+        Note ('NOTES BAR LEAVE: real move-loop exit/rearm and mouse departure to auto fold {0:N1} ms incl. synthetic click/observer; paper stayed foreground' -f $watch.Elapsed.TotalMilliseconds)
         if(![PaColdPointer]::Pinned($id,$paper) -or ![PaColdPointer]::IsWindowVisible($ordinary) -or
            [PaColdPointer]::Frame($paper).ToString() -ne $paperFrame -or [IO.File]::ReadAllText($doc) -cne $final){
             throw 'Folding the bar unexpectedly changed a paper or its Markdown'

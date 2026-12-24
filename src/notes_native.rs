@@ -15,6 +15,7 @@ use windows_sys::Win32::{
 use super::prefs::Frame;
 
 const SUBCLASS: usize = 0x5041_4e54;
+const BAR_REARM:u32=WM_APP+0x3da;
 pub const BAR_HEIGHT: i32 = 44;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Role { Bar, Note, Menu }
@@ -45,6 +46,8 @@ struct BarContact {
     inside: bool,
     moving: bool,
     folded: bool,
+    leaves:u8,
+    rearms:u8,
 }
 
 struct Surface {
@@ -117,7 +120,7 @@ pub fn install(raw: u64, role: Role, moved: impl Fn(Frame) + 'static, moving:imp
 
 pub fn watch_bar(raw:u64,change:impl Fn()+'static){
     SURFACES.with_borrow_mut(|s|if let Some(surface)=s.get_mut(&raw).filter(|s|s.role==Role::Bar){
-        surface.bar=Some(BarContact{change:Rc::new(change),zone:0,inside:false,moving:false,folded:false});
+        surface.bar=Some(BarContact{change:Rc::new(change),zone:0,inside:false,moving:false,folded:false,leaves:0,rearms:0});
     });
 }
 
@@ -148,11 +151,37 @@ pub fn bar_tab(raw:u64,expanded:Rect)->Rect{
     Rect::from_size(expanded.left+(expanded.width()-width)/2,expanded.top,width,height)
 }
 
+fn current_bar_zone(hwnd:HWND)->u8{
+    let raw=hwnd as u64;
+    if !visible(raw){return 0;}
+    let mut point=POINT::default();
+    let mut client=RECT::default();
+    if unsafe{GetPhysicalCursorPos(&mut point)==0||ScreenToClient(hwnd,&mut point)==0||GetClientRect(hwnd,&mut client)==0}{
+        return 0;
+    }
+    if !((0..client.right).contains(&point.x)&&(0..client.bottom).contains(&point.y)){return 0;}
+    let dpi=unsafe{GetDpiForWindow(hwnd)};
+    SURFACES.with_borrow(|s|{
+        let caption=s.get(&raw).is_some_and(|view|{
+            !view.bar.as_ref().is_some_and(|bar|bar.folded)&&view.painted.is_some_and(|paint|{
+                paint.dpi==dpi&&paint.width==client.right&&paint.height==client.bottom&&paint.drag(Role::Bar,point.x,point.y)
+            })
+        });
+        if caption{2}else{1}
+    })
+}
+
 fn bar_message(hwnd:HWND,msg:u32,w:WPARAM){
     let raw=hwnd as u64;
+    // Do not sample the pointer on ordinary mouse movement. Receive only
+    // changes from the OS and re-arm once when that OS changes capture.
+    let known=SURFACES.with_borrow(|s|s.get(&raw).is_some_and(|view|view.bar.is_some()));
+    if !known{return;}
     let mut track=0;
     let mut signal=false;
-    let in_rect=matches!(msg,WM_MOUSELEAVE|WM_NCMOUSELEAVE|WM_EXITSIZEMOVE|WM_CAPTURECHANGED)&&cursor_in(raw);
+    let mut rearm=None;
+    let in_rect=matches!(msg,WM_MOUSELEAVE|WM_NCMOUSELEAVE)&&cursor_in(raw);
+    let zone_now=if msg==BAR_REARM{current_bar_zone(hwnd)}else{0};
     let callback=SURFACES.with_borrow_mut(|s|{
         let b=s.get_mut(&raw)?.bar.as_mut()?;
         match msg{
@@ -164,18 +193,38 @@ fn bar_message(hwnd:HWND,msg:u32,w:WPARAM){
             WM_MOUSELEAVE|WM_NCMOUSELEAVE=>{
                 let zone=if msg==WM_MOUSELEAVE{1}else{2};
                 if b.zone==zone{b.zone=0;}
-                // A transition between HTCAPTION and a client button is
-                // not departure from the Bar itself.
-                if b.inside&&!in_rect{b.inside=false;signal=true;}
+                // Client/caption crossing is still inside the same Bar.
+                if b.inside&&!in_rect{
+                    b.inside=false;b.leaves=b.leaves.wrapping_add(1);signal=true;
+                }
             }
             WM_ENTERSIZEMOVE=>{b.moving=true;signal=true;}
-            WM_EXITSIZEMOVE=>{b.moving=false;b.inside=in_rect;signal=true;}
-            WM_CAPTURECHANGED if !in_rect=>{b.inside=false;signal=true;}
-            WM_SHOWWINDOW if w==0=>{b.zone=0;b.inside=false;b.moving=false;}
+            WM_EXITSIZEMOVE=>{
+                b.moving=false;b.zone=0;rearm=Some(1);
+            }
+            WM_CAPTURECHANGED=>{b.zone=0;rearm=Some(1);}
+            WM_SHOWWINDOW=>{
+                b.zone=0;b.inside=false;
+                if w==0{b.moving=false;}else{rearm=Some(0);}
+            }
+            BAR_REARM=>{
+                b.rearms=b.rearms.wrapping_add(1);
+                b.zone=zone_now;
+                b.inside=zone_now!=0;
+                track=zone_now;
+                // A normal Show doesn't count as the user leaving the Bar.
+                signal=w!=0||b.inside;
+            }
             _=>{}
         }
         signal.then(||b.change.clone())
     });
+    if let Some(cause)=rearm{
+        // The native move loop and GPUI can both relinquish tracking as
+        // capture ends. Re-arm after their stack returns, not during it.
+        // This is one posted message, not a timer or repeated pointer query.
+        unsafe{PostMessageW(hwnd,BAR_REARM,cause,0);}
+    }
     if track!=0{
         let mut request=TRACKMOUSEEVENT{cbSize:std::mem::size_of::<TRACKMOUSEEVENT>()as u32,
             dwFlags:TME_LEAVE|if track==2{TME_NONCLIENT}else{0},hwndTrack:hwnd,dwHoverTime:0};
@@ -257,6 +306,7 @@ pub fn place_menu(monitors:&MonitorSet,anchor:Rect,width:i32,height:i32)->Option
 // Qualification reads a few booleans and the paint alpha of an explicitly
 // synthetic fixture. Never returns Markdown, filenames, cursor or note titles.
 const CI_OBSERVATION:u32=WM_APP+0x3d3;
+const CI_BAR_CONTACT:u32=WM_APP+0x3d6;
 pub fn fixture_opt_in()->bool{
     crate::startup_trace::ci_enabled() && std::env::var("GITHUB_REPOSITORY").as_deref()==Ok("sky0458/pa-work-tools")
 }
@@ -269,6 +319,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usi
         if matches!(msg,WM_MOUSEMOVE|WM_NCMOUSEMOVE|WM_MOUSELEAVE|WM_NCMOUSELEAVE|
             WM_ENTERSIZEMOVE|WM_EXITSIZEMOVE|WM_SHOWWINDOW|WM_CAPTURECHANGED){bar_message(hwnd,msg,w);}
         match msg {
+            BAR_REARM if l==0&&w<=1=>{bar_message(hwnd,msg,w);return 0;}
+            CI_BAR_CONTACT if w==0&&l==0&&fixture_opt_in()=>{
+                let bits=SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).and_then(|v|v.bar.as_ref()).map_or(0,|b|
+                    u32::from(b.zone)|(u32::from(b.inside)<<2)|(u32::from(b.moving)<<3)|
+                    (u32::from(b.leaves)<<8)|(u32::from(b.rearms)<<16)));
+                return (bits|(u32::from(cursor_in(hwnd as u64))<<4)|(u32::from(GetCapture()==hwnd)<<5))as isize;
+            }
             CI_OBSERVATION if w==0 && l==0 && fixture_opt_in()=>{
                 return SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).map_or(0,|surface|surface.observed))as isize;
             }
