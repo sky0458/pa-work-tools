@@ -227,13 +227,14 @@ impl Flyout{
         }).detach();
         let data=state.read(cx).clone();
         let index=Index::build(data.catalog.as_deref());
+        let draft_auto_collapse=data.prefs.auto_collapse_bar;
         let mut this=Self{hwnd,serial:0,hub:hwnd==0,fixture:hwnd!=0 && native::fixture_opt_in(),handle,focus:cx.focus_handle(),search,
             field:cx.new(|c|Field::new("例：Shift+F1",String::new(),c)),
             edit:cx.new(|c|Field::new("名称",String::new(),c)),
             pane:if hwnd==0{Pane::Manage}else{Pane::View},filter:Filter::All,groups_at:0,rows_at:0,
             opened_group:false,in_rows:false,flip:false,group_scroll:Default::default(),row_scroll:Default::default(),
             selected:None,form:None,data,index,matches:Rc::new(Vec::new()),draft_opacity:90,draft_enabled:false,
-            draft_login:false,draft_revision:0,lease:0};
+            draft_login:false,draft_auto_collapse,draft_revision:0,lease:0};
         this.rebuild_rows(cx);
         this
     }

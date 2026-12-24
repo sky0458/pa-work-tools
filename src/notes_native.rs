@@ -6,10 +6,10 @@ use rolan_core::geometry::{MonitorInfo, MonitorSet, Rect};
 use rolan_platform::{ShowMode, WindowControl};
 use rolan_platform_windows::{monitors, window_control::{foreground_launcher, WindowsWindowControl}};
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT, RECT},
+    Foundation::{HWND, POINT, RECT, WPARAM},
     Graphics::{Dwm::DwmIsCompositionEnabled, Gdi::{ClientToScreen,ScreenToClient}},
     System::Threading::GetCurrentThreadId,
-    UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::{GetCapture,TrackMouseEvent,TRACKMOUSEEVENT,TME_LEAVE,TME_NONCLIENT}, Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass}, WindowsAndMessaging::*},
+    UI::{Controls::WM_MOUSELEAVE,HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::{GetCapture,TrackMouseEvent,TRACKMOUSEEVENT,TME_LEAVE,TME_NONCLIENT}, Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass}, WindowsAndMessaging::*},
 };
 
 use super::prefs::Frame;
