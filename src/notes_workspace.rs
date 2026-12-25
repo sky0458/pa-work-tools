@@ -266,10 +266,10 @@ impl Workspace {
             let backup = self.root.join(".recovery");
             ordinary_dir(&backup)?;
             ensure_safe_target(&backup.join(INDEX))?;
-            crate::store::atomic(&backup.join(INDEX), &old)?;
-            crate::store::atomic(&path, &bytes)?;
+            atomic_local(&backup.join(INDEX), &old)?;
+            atomic_local(&path, &bytes)?;
         } else {
-            crate::store::atomic_new(&path, &bytes)?;
+            atomic_new_local(&path, &bytes)?;
         }
         self.written_index = Some(bytes);
         Ok(())
@@ -281,7 +281,7 @@ impl Workspace {
         ensure!(self.catalog.notes.values().filter(|m| m.open).count() < MAX_VISIBLE, "先关闭一张已打开便签");
         let id = Uuid::new_v4();
         let path = note_path(&self.root, id)?;
-        crate::store::atomic_new(&path, b"")?;
+        atomic_new_local(&path, b"")?;
         self.catalog.notes.insert(id, Meta { group, open: true, ..Meta::default() });
         if let Err(err) = self.save_index() {
             self.catalog.notes.remove(&id);
@@ -342,12 +342,12 @@ impl Workspace {
             ensure!(optional(&index,4*1024*1024)?==self.written_index,"暂存期间索引已变化");
             ensure!(optional(&backup,4*1024*1024)?==old_backup,"暂存期间恢复索引已变化");
             ensure_safe_target(&backup)?;
-            if old_backup.is_some(){crate::store::atomic(&backup,&new_index)?;}
-            else{crate::store::atomic_new(&backup,&new_index)?;}
+            if old_backup.is_some(){atomic_local(&backup,&new_index)?;}
+            else{atomic_new_local(&backup,&new_index)?;}
             backup_changed=true;
             ensure!(optional(&index,4*1024*1024)?==self.written_index,"提交前索引已变化");
             ensure_safe_target(&index)?;
-            crate::store::atomic(&index,&new_index)?;
+            atomic_local(&index,&new_index)?;
             Ok(())
         })();
         if let Err(error)=result{
@@ -357,7 +357,7 @@ impl Workspace {
             if backup_changed{
                 backup_restored=optional(&backup,4*1024*1024).is_ok_and(|bytes|bytes.as_deref()==Some(new_index.as_slice()))&&
                     match old_backup.as_ref(){
-                        Some(bytes)=>crate::store::atomic(&backup,bytes).is_ok(),
+                        Some(bytes)=>atomic_local(&backup,bytes).is_ok(),
                         None=>fs::remove_file(&backup).is_ok(),
                     };
             }
@@ -377,12 +377,12 @@ impl Workspace {
     pub fn backup_to(&self, destination: &Path) -> Result<PathBuf> {
         local_root(destination)?;
         for part in ["notes", "assets", ".recovery"] { ordinary_dir(&self.root.join(part))?; }
-        let base = tempfile::Builder::new().prefix("pa-notes-").tempdir_in(destination)?;
+        let base = tempfile::Builder::new().prefix("pa-notes-").tempdir_in(local_fs_path(destination)?)?;
         let result = destination.join(format!("PA-Notes-{}", Uuid::new_v4()));
         let root = base.path();
         let index = self.root.join(INDEX);
         if let Some(raw) = optional(&index, 4 * 1024 * 1024)? {
-            crate::store::atomic_new(&root.join(INDEX), &raw)?;
+            atomic_new_local(&root.join(INDEX), &raw)?;
         }
         let mut count = 0usize;
         let mut total = 0u64;
@@ -463,9 +463,10 @@ impl PurgeStage{
 fn move_unoccupied(from:&Path,to:&Path)->Result<()>{
     #[cfg(windows)]
     {
+        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::MoveFileW;
-        let from=local_move_path(from)?;
-        let to=local_move_path(to)?;
+        let from:Vec<u16>=local_fs_path(from)?.as_os_str().encode_wide().chain([0]).collect();
+        let to:Vec<u16>=local_fs_path(to)?.as_os_str().encode_wide().chain([0]).collect();
         // MoveFileW never replaces an occupied destination. Both paths
         // belong to the same local parent/volume, also on rollback.
         // The extended-length path avoids MAX_PATH even when the application
@@ -481,11 +482,12 @@ fn move_unoccupied(from:&Path,to:&Path)->Result<()>{
     Ok(())
 }
 
-/// Match Rust's local absolute filesystem path handling when calling
-/// USER32/Win32 APIs directly. In particular the application recovery name
-/// contains TWO UUIDs, and adding a staging directory can exceed MAX_PATH.
+/// Share the same extended local path for native non-clobbering moves
+/// and tempfile persistence (which also calls Win32 directly). Rust std's
+/// filesystem operations already handle long paths; these two paths must
+/// not lose that protection. Application recovery names contain TWO UUIDs.
 #[cfg(windows)]
-fn local_move_path(path:&Path)->Result<Vec<u16>>{
+fn local_fs_path(path:&Path)->Result<PathBuf>{
     use std::{ffi::OsString,os::windows::ffi::OsStrExt,path::Prefix};
     let absolute=std::path::absolute(path)?;
     let Some(Component::Prefix(prefix))=absolute.components().next()else{bail!("暂存路径不是本机磁盘");};
@@ -505,7 +507,16 @@ fn local_move_path(path:&Path)->Result<Vec<u16>>{
         }
         _=>bail!("暂存路径不是本机磁盘"),
     };
-    Ok(wide.encode_wide().chain([0]).collect())
+    Ok(PathBuf::from(wide))
+}
+#[cfg(not(windows))]
+fn local_fs_path(path:&Path)->Result<PathBuf>{Ok(path.to_owned())}
+
+fn atomic_local(path:&Path,bytes:&[u8])->Result<()>{
+    crate::store::atomic(&local_fs_path(path)?,bytes)
+}
+fn atomic_new_local(path:&Path,bytes:&[u8])->Result<()>{
+    crate::store::atomic_new(&local_fs_path(path)?,bytes)
 }
 
 fn ensure_safe_target(path: &Path) -> Result<()> {
@@ -539,9 +550,9 @@ pub fn save_note(root: &Path, id: Uuid, expected: &str, next: &str) -> Result<()
     ordinary_dir(&recovery)?;
     let prior = recovery.join(format!("{id}.previous.md"));
     ensure_safe_target(&prior)?;
-    crate::store::atomic(&prior, &current)?;
+    atomic_local(&prior, &current)?;
     ensure!(bounded_file(&path, MAX_TEXT)? == current, "写入前便签变化；原稿仍保留");
-    crate::store::atomic(&path, next.as_bytes())
+    atomic_local(&path, next.as_bytes())
 }
 
 pub fn save_recovery(app_root: &Path, ws: Uuid, id: Uuid, next: &str) -> Result<()> {
@@ -551,7 +562,7 @@ pub fn save_recovery(app_root: &Path, ws: Uuid, id: Uuid, next: &str) -> Result<
     local_root(&base)?;
     let path = base.join(format!("{ws}-{id}.md"));
     ensure_safe_target(&path)?;
-    crate::store::atomic(&path, next.as_bytes())
+    atomic_local(&path, next.as_bytes())
 }
 
 pub fn pending_recovery(app_root: &Path, ws: Uuid, id: Uuid) -> Result<Option<String>> {
@@ -622,12 +633,12 @@ pub fn insert_asset(root: &Path, bytes: &[u8], extension: &str, authorized: impl
     };
     ensure!(authorized(), "附件导入已取消");
     if !reuse()? {
-        let mut file = tempfile::NamedTempFile::new_in(&assets)?;
+        let mut file = tempfile::NamedTempFile::new_in(local_fs_path(&assets)?)?;
         use std::io::Write;
         file.write_all(bytes)?;
         file.as_file().sync_all()?;
         ensure!(authorized(), "附件导入已取消");
-        if file.persist_noclobber(&path).is_err() {
+        if file.persist_noclobber(local_fs_path(&path)?).is_err() {
             ensure!(reuse()?, "不能保存工作区图片");
         }
     }
@@ -736,14 +747,22 @@ mod tests {
         let app=base.join("application");fs::create_dir(&app).unwrap();
         let mut w=Workspace::create(root.clone()).unwrap();
         let a=w.new_note(None).unwrap();let b=w.new_note(None).unwrap();
+        let image=insert_asset(&root,b"synthetic-long-path-image","png",||true).unwrap();
+        assert_eq!(insert_asset(&root,b"synthetic-long-path-image","png",||true).unwrap(),image);
+        let body=format!("![shared]({image})");
         for id in [a,b]{let m=w.catalog.notes.get_mut(&id).unwrap();m.trashed=true;m.open=false;
-            save_note(&root,id,"","synthetic").unwrap();save_recovery(&app,w.catalog.id,id,"draft").unwrap();}
+            save_note(&root,id,"",&body).unwrap();save_recovery(&app,w.catalog.id,id,"draft").unwrap();}
         w.save_index().unwrap();
         let ws=w.catalog.id;
         assert_eq!(w.purge(&app,&[a]).unwrap(),PurgeReport{count:1,residual:false});
         assert!(!note_path(&root,a).unwrap().exists());assert!(note_path(&root,b).unwrap().exists());
+        assert_eq!(read_note(&root,b).unwrap(),body);
+        assert_eq!(fs::read(asset_file(&root,&image).unwrap()).unwrap(),b"synthetic-long-path-image");
         assert_eq!(pending_recovery(&app,ws,a).unwrap(),None);
         assert_eq!(pending_recovery(&app,ws,b).unwrap().as_deref(),Some("draft"));
+        let reopened=Workspace::open(root.clone(),Some(ws)).unwrap();
+        assert!(!reopened.catalog.notes.contains_key(&a)&&reopened.catalog.notes.contains_key(&b));
+        println!("NOTES PURGE LONG PATH: extended non-clobber move, atomic new/replace, attachment reuse, recovery purge and reopen passed");
     }
 
     #[test]
