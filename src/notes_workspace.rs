@@ -2,7 +2,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap, fs::{self, File, Metadata, OpenOptions},
+    collections::{BTreeMap,BTreeSet}, fs::{self, File, Metadata, OpenOptions},
     io::{ErrorKind, Read}, path::{Component, Path, PathBuf},
 };
 use uuid::Uuid;
@@ -291,6 +291,88 @@ impl Workspace {
         Ok(id)
     }
 
+    /// Only explicitly selected, already trashed notes in this exact
+    /// workspace may be removed. All originals are staged on their own
+    /// volume before committing the index; assets are never enumerated.
+    pub fn purge(&mut self,app_root:&Path,ids:&[Uuid])->Result<PurgeReport>{
+        self.ensure_writable()?;
+        let selected:BTreeSet<_>=ids.iter().copied().collect();
+        ensure!(!selected.is_empty()&&selected.len()==ids.len()&&selected.len()<=MAX_NOTES,
+            "永久删除的便签选择无效");
+        ensure!(selected.iter().all(|id|self.catalog.notes.get(id).is_some_and(|m|m.trashed&&!m.open)),
+            "仅可永久删除当前工作区回收区中已关闭的便签");
+        let index=self.root.join(INDEX);
+        ensure!(optional(&index,4*1024*1024)?==self.written_index,"工作区索引已被外部修改；未删除");
+        let backup=self.root.join(".recovery").join(INDEX);
+        local_root(backup.parent().context("恢复目录无效")?)?;
+        ensure_safe_target(&backup)?;
+        let old_backup=optional(&backup,4*1024*1024)?;
+        let mut next=self.catalog.clone();
+        for id in &selected{next.notes.remove(id);}
+        next.validate()?;
+        let new_index=serde_json::to_vec_pretty(&next)?;
+        let recovery=app_root.join("Notes").join("Recovery");
+        let has_recovery=match fs::symlink_metadata(&recovery){
+            Ok(meta)=>{ensure!(ordinary(&meta)&&meta.is_dir(),"应用恢复目录不安全");local_root(&recovery)?;true},
+            Err(e) if e.kind()==ErrorKind::NotFound=>false,
+            Err(e)=>return Err(e.into()),
+        };
+        let mut files=Vec::new();
+        for id in &selected{
+            files.push(note_path(&self.root,*id)?);
+            files.push(self.root.join(".recovery").join(format!("{id}.previous.md")));
+            if has_recovery{files.push(recovery.join(format!("{}-{id}.md",self.catalog.id)));}
+        }
+        for path in &files{
+            local_root(path.parent().context("便签目录无效")?)?;
+            ensure_safe_target(path)?;
+        }
+        let mut stage=PurgeStage::new();
+        for path in &files{
+            if let Err(error)=stage.stage(path){
+                let retained=stage.rollback();
+                if retained{bail!("无法删除；部分暂存原稿仍在 .pa-notes-purge-*，请勿删除该目录");}
+                return Err(error.context("无法暂存所选便签；原记录及文件已保留"));
+            }
+        }
+        let mut backup_changed=false;
+        let result=(||->Result<()>{
+            // Recheck both authoritative index and its recovery copy
+            // immediately before committing. No stale external overwrite.
+            ensure!(optional(&index,4*1024*1024)?==self.written_index,"暂存期间索引已变化");
+            ensure!(optional(&backup,4*1024*1024)?==old_backup,"暂存期间恢复索引已变化");
+            ensure_safe_target(&backup)?;
+            if old_backup.is_some(){crate::store::atomic(&backup,&new_index)?;}
+            else{crate::store::atomic_new(&backup,&new_index)?;}
+            backup_changed=true;
+            ensure!(optional(&index,4*1024*1024)?==self.written_index,"提交前索引已变化");
+            ensure_safe_target(&index)?;
+            crate::store::atomic(&index,&new_index)?;
+            Ok(())
+        })();
+        if let Err(error)=result{
+            // Restore only our own new bytes; never clobber an outside
+            // writer that changed the recovery copy after our commit.
+            let mut backup_restored=true;
+            if backup_changed{
+                backup_restored=optional(&backup,4*1024*1024).is_ok_and(|bytes|bytes.as_deref()==Some(new_index.as_slice()))&&
+                    match old_backup.as_ref(){
+                        Some(bytes)=>crate::store::atomic(&backup,bytes).is_ok(),
+                        None=>fs::remove_file(&backup).is_ok(),
+                    };
+            }
+            let retained=stage.rollback();
+            if retained||!backup_restored{
+                bail!("索引未提交；暂存原稿或恢复索引需要手动检查，未清除暂存原稿");
+            }
+            return Err(error.context("索引未提交；所选便签已原位恢复"));
+        }
+        self.catalog=next;
+        self.written_index=Some(new_index);
+        let residual=stage.finish();
+        Ok(PurgeReport{count:selected.len(),residual})
+    }
+
     /// A copy for the owner, never a transfer or import of other product data.
     pub fn backup_to(&self, destination: &Path) -> Result<PathBuf> {
         local_root(destination)?;
@@ -323,6 +405,79 @@ impl Workspace {
         fs::rename(root, &result)?;
         Ok(result)
     }
+}
+
+#[derive(Debug,PartialEq,Eq)]
+pub struct PurgeReport{pub count:usize,pub residual:bool}
+
+struct PurgeStage{
+    token:Uuid,
+    dirs:BTreeMap<PathBuf,PathBuf>,
+    files:Vec<(PathBuf,PathBuf)>,
+}
+impl PurgeStage{
+    fn new()->Self{Self{token:Uuid::new_v4(),dirs:BTreeMap::new(),files:Vec::new()}}
+    fn stage(&mut self,path:&Path)->Result<()>{
+        let parent=path.parent().context("暂存目录无效")?;
+        local_root(parent)?;
+        let meta=match fs::symlink_metadata(path){
+            Ok(meta)=>meta,
+            Err(e) if e.kind()==ErrorKind::NotFound=>return Ok(()),
+            Err(e)=>return Err(e.into()),
+        };
+        ensure!(ordinary(&meta)&&meta.is_file(),"不能永久删除链接或非普通文件");
+        let dir=if let Some(dir)=self.dirs.get(parent){dir.clone()}else{
+            let dir=parent.join(format!(".pa-notes-purge-{}",self.token));
+            fs::create_dir(&dir)?;
+            self.dirs.insert(parent.to_owned(),dir.clone());dir
+        };
+        local_root(&dir)?;
+        let to=dir.join(path.file_name().context("暂存文件名无效")?);
+        move_unoccupied(path,&to)?;
+        self.files.push((path.to_owned(),to));
+        Ok(())
+    }
+    fn rollback(self)->bool{
+        let mut retained=false;
+        for (from,to) in self.files.iter().rev(){
+            if local_root(from.parent().unwrap()).is_err()||local_root(to.parent().unwrap()).is_err()||
+                ensure_safe_target(to).is_err()||move_unoccupied(to,from).is_err(){retained=true;}
+        }
+        for dir in self.dirs.values(){
+            if local_root(dir).is_err()||fs::remove_dir(dir).is_err(){retained=true;}
+        }
+        retained
+    }
+    fn finish(self)->bool{
+        let mut residual=false;
+        for (_,to) in &self.files{
+            if local_root(to.parent().unwrap()).is_err()||ensure_safe_target(to).is_err()||
+                fs::remove_file(to).is_err(){residual=true;}
+        }
+        for dir in self.dirs.values(){
+            if local_root(dir).is_err()||fs::remove_dir(dir).is_err(){residual=true;}
+        }
+        residual
+    }
+}
+fn move_unoccupied(from:&Path,to:&Path)->Result<()>{
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+        let from:Vec<u16>=from.as_os_str().encode_wide().chain([0]).collect();
+        let to:Vec<u16>=to.as_os_str().encode_wide().chain([0]).collect();
+        // MoveFileW never replaces an occupied destination. Both paths
+        // belong to the same local parent/volume, also on rollback.
+        if unsafe{MoveFileW(from.as_ptr(),to.as_ptr())}==0{return Err(std::io::Error::last_os_error().into());}
+    }
+    #[cfg(not(windows))]
+    {
+        // Nonshipping host fallback; link/create is non-clobbering.
+        fs::hard_link(from,to)?;
+        if let Err(e)=fs::remove_file(from){let _=fs::remove_file(to);return Err(e.into());}
+    }
+    Ok(())
 }
 
 fn ensure_safe_target(path: &Path) -> Result<()> {
@@ -454,6 +609,70 @@ pub fn insert_asset(root: &Path, bytes: &[u8], extension: &str, authorized: impl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn purge_only_confirmed_trash_and_its_recovery_keeps_shared_assets(){
+        let temp=tempfile::tempdir().unwrap();
+        let root=temp.path().join("workspace");
+        let mut w=Workspace::create(root.clone()).unwrap();
+        let app=temp.path().join("app");fs::create_dir(&app).unwrap();
+        let ids=(0..4).map(|_|w.new_note(None).unwrap()).collect::<Vec<_>>();
+        for id in &ids[..3]{let m=w.catalog.notes.get_mut(id).unwrap();m.open=false;m.trashed=true;}
+        w.save_index().unwrap();
+        let asset=root.join("assets").join("shared.png");fs::write(&asset,b"shared-synthetic").unwrap();
+        for &id in &ids{
+            save_note(&root,id,"","![shared](../assets/shared.png)").unwrap();
+            save_recovery(&app,w.catalog.id,id,"draft").unwrap();
+        }
+        let ws=w.catalog.id;
+        assert!(w.purge(&app,&[ids[0],ids[3]]).is_err());
+        assert!(w.purge(&app,&[ids[0],ids[0]]).is_err());
+        let saved=fs::read(root.join(INDEX)).unwrap();
+        let mut outside=saved.clone();outside.push(b' ');
+        fs::write(root.join(INDEX),&outside).unwrap();
+        assert!(w.purge(&app,&ids[..2]).is_err());
+        for &id in &ids[..2]{assert!(note_path(&root,id).unwrap().exists());}
+        assert_eq!(fs::read(root.join(INDEX)).unwrap(),outside);
+        fs::write(root.join(INDEX),&saved).unwrap();
+        let report=w.purge(&app,&ids[..2]).unwrap();
+        assert_eq!(report,PurgeReport{count:2,residual:false});
+        for &id in &ids[..2]{
+            assert!(!note_path(&root,id).unwrap().exists());
+            assert!(!root.join(".recovery").join(format!("{id}.previous.md")).exists());
+            assert_eq!(pending_recovery(&app,ws,id).unwrap(),None);
+        }
+        for &id in &ids[2..]{
+            assert!(read_note(&root,id).unwrap().contains("shared.png"));
+            assert_eq!(pending_recovery(&app,ws,id).unwrap().as_deref(),Some("draft"));
+        }
+        assert_eq!(fs::read(asset).unwrap(),b"shared-synthetic");
+        let restored=Workspace::open(root.clone(),Some(ws)).unwrap();
+        assert_eq!(restored.catalog.notes.len(),2);
+        let backup=Catalog::decode(&fs::read(root.join(".recovery").join(INDEX)).unwrap()).unwrap();
+        assert!(ids[..2].iter().all(|id|!backup.notes.contains_key(id)));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn purge_locked_second_document_rolls_back_first_and_keeps_index(){
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp=tempfile::tempdir().unwrap();
+        let root=temp.path().join("workspace");
+        let mut w=Workspace::create(root.clone()).unwrap();
+        let app=temp.path().join("app");fs::create_dir(&app).unwrap();
+        let mut ids=vec![w.new_note(None).unwrap(),w.new_note(None).unwrap()];ids.sort();
+        for &id in &ids{
+            let m=w.catalog.notes.get_mut(&id).unwrap();m.open=false;m.trashed=true;
+            save_note(&root,id,"","original").unwrap();
+        }
+        w.save_index().unwrap();
+        let index=fs::read(root.join(INDEX)).unwrap();
+        let locked=OpenOptions::new().read(true).share_mode(0).open(note_path(&root,ids[1]).unwrap()).unwrap();
+        assert!(w.purge(&app,&ids).is_err());
+        drop(locked);
+        assert_eq!(fs::read(root.join(INDEX)).unwrap(),index);
+        for id in ids{assert_eq!(read_note(&root,id).unwrap(),"original");}
+        assert_eq!(w.catalog.notes.len(),2);
+    }
 
     #[test]
     fn hide_all_includes_pins_without_changing_open_or_pin_preferences(){

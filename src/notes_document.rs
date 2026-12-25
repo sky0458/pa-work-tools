@@ -16,6 +16,7 @@ pub const HEADING: Style = 128;
 pub const DONE: Style = 256;
 pub const BOX: Style = 512;
 pub const TASK_PREFIX: Style = 1024;
+pub const BLOCK_CODE: Style = 2048;
 
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct TaskRef {
@@ -84,7 +85,7 @@ fn tag_style(tag: &Tag<'_>) -> Style {
         Tag::Emphasis => ITALIC,
         Tag::Strong => BOLD,
         Tag::Strikethrough => STRIKE,
-        Tag::CodeBlock(_) => CODE,
+        Tag::CodeBlock(_) => CODE | BLOCK_CODE,
         Tag::BlockQuote(_) => QUOTE,
         Tag::Table(_) => TABLE,
         Tag::TableHead => BOLD,
@@ -427,7 +428,7 @@ impl Parsed {
         let active=if raw{Some(&literal_all)}else{active};
         let mut input=0;
         let mut style_pos=0;
-        let mut mask=[0u32;10];
+        let mut mask=[0u32;12];
         let end_item=Substitution{source:source.len()..source.len(),text:String::new(),image:None,task:false,prefix_task:None};
         for item in self.subs.iter().filter(|item|{
             if raw{return false;}
@@ -448,7 +449,7 @@ impl Parsed {
                     if range.start<=input && input<range.end{literal=true;end=end.min(range.end);}
                     else if input<range.start{end=end.min(range.start);}
                 }
-                if let Some(text)=source.get(input..end){out.push(input..end,text,if literal{style&DONE}else{style},None,true);}
+                if let Some(text)=source.get(input..end){out.push(input..end,text,if literal{style&(DONE|BLOCK_CODE|if style&BLOCK_CODE!=0{CODE}else{0})}else{style},None,true);}
                 input=end;
             }
             let style=consume_style(&self.styles,&mut style_pos,&mut mask,input);
@@ -527,7 +528,7 @@ impl Projection {
     }
 }
 
-fn consume_style(events: &[(usize, Style, bool)], index: &mut usize, counts: &mut [u32; 10], offset: usize) -> Style {
+fn consume_style(events: &[(usize, Style, bool)], index: &mut usize, counts: &mut [u32; 12], offset: usize) -> Style {
     while let Some(&(at, style, starts)) = events.get(*index).filter(|(at, _, _)| *at <= offset) {
         let _ = at;
         for (i, count) in counts.iter_mut().enumerate() {
@@ -656,6 +657,59 @@ impl Document {
         self.select(before,reversed);
         self.remember(edit);
         true
+    }
+
+    /// One edit transaction over the touched logical rows. The half-open
+    /// selection does not affect a following row when it ends at its start.
+    /// Caret/selection retain their logical text position and orientation.
+    pub fn indent_lines(&mut self,width:u8,tabs:bool,reverse:bool)->bool{
+        if self.composing()||!(1..=8).contains(&width){return false;}
+        let before=self.selection.clone();
+        let reversed=self.reversed();
+        let bytes=self.text.as_bytes();
+        let start=bytes[..before.start].iter().rposition(|&b|b==b'\n').map_or(0,|i|i+1);
+        let touched=if before.is_empty(){before.end}else{before.end-1};
+        let end=bytes[touched..].iter().position(|&b|b==b'\n').map_or(bytes.len(),|i|touched+i);
+        let unit=if tabs{"\t".to_owned()}else{" ".repeat(width as usize)};
+        // Prefix operations remain in the original byte coordinate space.
+        let mut ops=Vec::<(usize,usize,usize)>::new();
+        let mut at=start;
+        loop{
+            let remove=if reverse{
+                if bytes.get(at)==Some(&b'\t'){1}else{
+                    bytes[at..].iter().take(width as usize).take_while(|&&b|b==b' ').count()
+                }
+            }else{0};
+            let add=if reverse{0}else{unit.len()};
+            if remove!=0||add!=0{ops.push((at,remove,add));}
+            let Some(n)=bytes[at..end].iter().position(|&b|b==b'\n')else{break;};
+            at+=n+1;
+        }
+        if ops.is_empty(){return false;}
+        let delta: isize=ops.iter().map(|&(_,remove,add)|add as isize-remove as isize).sum();
+        if self.text.len().saturating_add_signed(delta)>MAX_TEXT{return false;}
+        let mut replacement=String::with_capacity((end-start).saturating_add_signed(delta));
+        let mut copied=start;
+        for &(pos,remove,add) in &ops{
+            replacement.push_str(&self.text[copied..pos]);
+            if add!=0{replacement.push_str(&unit);}
+            copied=pos+remove;
+        }
+        replacement.push_str(&self.text[copied..end]);
+        let map=|index:usize|{
+            let mut delta=0isize;
+            for &(pos,remove,add) in &ops{
+                if index<pos{break;}
+                if index<pos+remove{return (pos as isize+delta+add as isize)as usize;}
+                delta+=add as isize-remove as isize;
+            }
+            (index as isize+delta)as usize
+        };
+        let after=map(before.start)..map(before.end);
+        let old=self.text[start..end].to_owned();
+        let edit=Edit{start,old,new:replacement,before,reversed,after:after.clone(),after_reversed:reversed};
+        if !self.insert(start..end,&edit.new){return false;}
+        self.select(after,reversed);self.remember(edit);true
     }
 
     pub fn delete_logical_lines(&mut self)->bool{
@@ -939,6 +993,38 @@ mod tests {
     }
 
     #[test]
+    fn indentation_preserves_unicode_crlf_and_half_open_reversed_selection(){
+        let source="头\r\n甲😀\r\n\t乙\r\n尾";
+        let mut doc=Document::new(source.into());
+        let a=source.find('甲').unwrap();let b=source.find('尾').unwrap();
+        doc.select(a..b,true);
+        assert!(doc.indent_lines(2,false,false));
+        assert_eq!(doc.text(),"头\r\n  甲😀\r\n  \t乙\r\n尾");
+        assert!(doc.reversed());
+        let selected=doc.selection.clone();
+        assert!(doc.indent_lines(2,false,true));
+        assert_eq!(doc.text(),source);
+        assert!(doc.undo(false));assert_eq!(doc.selection,selected);assert!(doc.reversed());
+        assert!(doc.undo(false));assert_eq!(doc.text(),source);assert_eq!(doc.selection,a..b);
+        assert!(doc.undo(true));assert_eq!(doc.selection,selected);
+    }
+    #[test]
+    fn indentation_single_caret_blank_end_and_mixed_prefixes(){
+        let mut doc=Document::new("  hello\n\tworld\n".into());
+        doc.move_to(4,false);assert!(doc.indent_lines(4,false,true));assert_eq!(doc.text(),"hello\n\tworld\n");
+        assert_eq!(doc.cursor(),2);
+        doc.move_to(doc.text().find("world").unwrap()+2,false);
+        assert!(doc.indent_lines(2,true,true));assert_eq!(doc.text(),"hello\nworld\n");
+        doc.move_to(doc.text().len(),false);
+        assert!(doc.indent_lines(2,true,false));assert_eq!(doc.text(),"hello\nworld\n\t");
+        assert!(doc.indent_lines(2,true,true));assert_eq!(doc.text(),"hello\nworld\n");
+        doc.mark(0..0,"ni",None);assert!(!doc.indent_lines(2,false,false));
+        let mut empty=Document::new(String::new());
+        assert!(!empty.indent_lines(2,false,true));
+        assert!(empty.indent_lines(2,false,false));assert_eq!(empty.text(),"  ");
+    }
+
+    #[test]
     fn delete_logical_lines_handles_unicode_blank_rows_eof_crlf_and_undo(){
         for (text,needle,expected) in [
             ("a\r\n中😀\r\nz","😀","a\r\nz"),
@@ -999,6 +1085,21 @@ mod tests {
         assert!(preview.text.starts_with("重点 以及 链接"));
         assert_eq!(tree.project(text,true,None,None).text,text);
         assert_eq!(open.source_at(open.view_at("**重".len()),true),"**重".len());
+    }
+
+    #[test]
+    fn fenced_code_has_block_style_and_source_is_visible_during_edit(){
+        let source="before\n\n~~~rust\nlet n = 3;\n\nx\n~~~\n\ninline \x60y\x60";
+        let tree=Parsed::parse(source);
+        let preview=tree.project(source,false,None,None);
+        assert!(!preview.text.contains("~~~rust"));
+        assert!(preview.pieces.iter().any(|p|p.style&BLOCK_CODE!=0&&preview.text[p.view.clone()].contains("let n")));
+        let active=tree.unit(source,source.find("let n").unwrap());
+        let editing=tree.project(source,false,Some(&active),None);
+        assert!(editing.text.contains("~~~rust\nlet n"));
+        assert!(editing.pieces.iter().any(|p|p.style&(BLOCK_CODE|CODE)==(BLOCK_CODE|CODE)&&editing.text[p.view.clone()].contains("~~~rust")));
+        assert_eq!(tree.project(source,true,None,None).text,source);
+        assert!(preview.pieces.iter().any(|p|p.style&CODE!=0&&p.style&BLOCK_CODE==0 && &preview.text[p.view.clone()]=="y"));
     }
 
     #[test]

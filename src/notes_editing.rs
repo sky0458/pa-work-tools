@@ -62,14 +62,21 @@ fn with_syntax<T>(source: &str, cached: Option<&Parsed>, query: impl FnOnce(&Par
 }
 
 fn numbered_task(source: &str, caret: usize, cached: Option<&Parsed>) -> Option<(Range<usize>, String)> {
-    if !source.get(..caret)?.ends_with(['.', ')']) { return None; }
     let (start, line) = line_at(source, caret)?;
     let lead = leader(line);
     if caret != start + line.len() { return None; }
     let tail = &line[lead.marker_at..];
-    let digits = tail.strip_prefix("[] ").or_else(|| tail.strip_prefix("[ ] "))?;
-    let (Marker::Ordered(_), len) = marker(digits)? else { return None; };
-    if len != digits.len() { return None; }
+    // Both the original [] 1. shorthand and the common 1. [] form.
+    // The explicit triggering space is part of the canonical replacement.
+    let digits=if let Some(digits)=tail.strip_prefix("[] ").or_else(||tail.strip_prefix("[ ] ")){
+        let (Marker::Ordered(_),len)=marker(digits)?else{return None;};
+        if len!=digits.len(){return None;}digits
+    }else{
+        let (Marker::Ordered(_),len)=marker(tail)?else{return None;};
+        let rest=&tail[len..];
+        if spaces(rest)==0||!matches!(rest.trim_start_matches([' ','\t']),"[]"|"[ ]"){return None;}
+        &tail[..len]
+    };
     let at = start + lead.marker_at;
     if with_syntax(source, cached, |tree| tree.protected_at(at)) { return None; }
     Some((at..caret, format!("{digits} [ ] ")))
@@ -109,11 +116,12 @@ fn continuation(source: &str, caret: usize, cached: Option<&Parsed>) -> Option<(
             let padding = spaces(&rest[width..]);
             let core = width + padding;
             let remainder = &rest[core..];
-            let task = ["[ ]", "[x]", "[X]"].into_iter().find(|prefix| {
+            let task = ["[ ]", "[x]", "[X]", "[]"].into_iter().find(|prefix| {
                 remainder.strip_prefix(*prefix).is_some_and(|after| after.is_empty() || spaces(after) > 0)
             });
-            let tail = if task.is_some() { &remainder[3..] } else { remainder };
-            let content = core + usize::from(task.is_some()) * 3 + spaces(tail);
+            let marker_len=task.map_or(0,str::len);
+            let tail=&remainder[marker_len..];
+            let content = core + marker_len + spaces(tail);
             // Do not generate syntax while splitting the marker itself.
             if caret < at + content { return None; }
             if tail.trim_matches([' ', '\t']).is_empty() {
@@ -159,6 +167,23 @@ mod tests {
         let mut doc = Document::new(source.to_owned());
         doc.move_to(source.len(), false);
         doc
+    }
+
+    #[test]
+    fn numbered_postfix_shortcut_and_legacy_continuation_keep_exact_trailing_space(){
+        let mut doc=Document::new("1. []".into());
+        doc.move_to(doc.text().len(),false);
+        assert!(type_text(&mut doc,5..5," ",true,None));
+        assert_eq!(doc.text(),"1. [ ] ");
+        assert!(doc.undo(false));assert_eq!(doc.text(),"1. []");
+        let mut legacy=Document::new("4. [] item".into());
+        legacy.move_to(legacy.text().len(),false);
+        assert!(enter(&mut legacy,false,None));
+        assert_eq!(legacy.text(),"4. [] item\n5. [ ] ");
+        let mut fence=Document::new("~~~\n1. []".into());
+        let at=fence.text().len();fence.move_to(at,false);
+        assert!(type_text(&mut fence,at..at," ",true,None));
+        assert_eq!(fence.text(),"~~~\n1. [] ");
     }
 
     #[test]

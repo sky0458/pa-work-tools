@@ -34,6 +34,8 @@ pub struct Prefs {
     pub opacity: u8,
     pub auto_collapse_bar: bool,
     pub delete_line_hotkey: bool,
+    pub indent_spaces: u8,
+    pub indent_tabs: bool,
     pub bar_manually_collapsed: bool,
     pub current: Option<Uuid>,
     pub workspaces: Vec<Location>,
@@ -45,7 +47,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             version: 1, enabled: false, login: false, hotkey: "Shift+F1".into(),
-            opacity: 90, auto_collapse_bar: true, delete_line_hotkey: true, bar_manually_collapsed: false, current: None, workspaces: vec![],
+            opacity: 90, auto_collapse_bar: true, delete_line_hotkey: true, indent_spaces:2, indent_tabs:false, bar_manually_collapsed: false, current: None, workspaces: vec![],
             note_frames: BTreeMap::new(), bar_frames: BTreeMap::new(),
         }
     }
@@ -66,6 +68,7 @@ impl Prefs {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.version == 1 && (OPACITY_MIN..=100).contains(&self.opacity),
             "便签配置版本或透明度无效");
+        ensure!((1..=8).contains(&self.indent_spaces), "缩进空格数必须为1至8");
         ensure!(!self.login || self.enabled, "先启用便签再开启登录自启");
         ensure!(self.workspaces.len() <= 64 && self.bar_frames.len() <= 32, "便签工作区或屏幕记录过多");
         let mut ids = std::collections::BTreeSet::new();
@@ -129,6 +132,19 @@ mod tests {
         prefs.delete_line_hotkey=false;
         prefs.save(temp.path()).unwrap();
         assert!(!Prefs::load(temp.path()).unwrap().delete_line_hotkey);
+    }
+
+    #[test]
+    fn indentation_migrates_to_two_spaces_and_persists_literal_tab(){
+        let temp=tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("notes-prefs.json"),br#"{"version":1}"#).unwrap();
+        let mut prefs=Prefs::load(temp.path()).unwrap();
+        assert_eq!((prefs.indent_spaces,prefs.indent_tabs),(2,false));
+        prefs.indent_spaces=4;prefs.indent_tabs=true;
+        prefs.save(temp.path()).unwrap();
+        let reloaded=Prefs::load(temp.path()).unwrap();
+        assert_eq!((reloaded.indent_spaces,reloaded.indent_tabs),(4,true));
+        prefs.indent_spaces=0;assert!(prefs.validate().is_err());
     }
 
     #[test]

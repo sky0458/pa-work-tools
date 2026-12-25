@@ -45,6 +45,7 @@ pub struct NoteView {
     pub read_only: bool,
     edits_held: bool,
     delete_line_hotkey:bool,
+    indent:(u8,bool),
     pub visible: bool,
     pub opacity: u8,
     high_contrast: bool,
@@ -87,13 +88,13 @@ pub struct NoteView {
 impl NoteView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(ws: Uuid,id:Uuid,root:PathBuf,app_root:PathBuf,commands:Handle,io:Io,
-        meta:Meta,raw_hwnd:u64,read_only:bool,text:String,recovery:Option<String>,opacity:u8,delete_line_hotkey:bool,cx:&mut Context<Self>)->Self{
+        meta:Meta,raw_hwnd:u64,read_only:bool,text:String,recovery:Option<String>,opacity:u8,delete_line_hotkey:bool,indent:(u8,bool),cx:&mut Context<Self>)->Self{
         let doc=Document::new(text.clone());
         let parsed=Parsed::parse(doc.text());
         let key=ProjectionKey{epoch:doc.content_epoch,raw:false,active:None,image:None};
         let projection=Rc::new(parsed.project(doc.text(),false,None,None));
         let recovery=recovery.filter(|draft|draft!=&text);
-        Self{ws,id,root,app_root,commands,io,meta,raw_hwnd,read_only,edits_held:false,delete_line_hotkey,visible:false,opacity,
+        Self{ws,id,root,app_root,commands,io,meta,raw_hwnd,read_only,edits_held:false,delete_line_hotkey,indent,visible:false,opacity,
             high_contrast:native::high_contrast(),paper_alpha:native::transparency(),
             doc,persisted:text,projection,parsed,key,parsed_epoch:0,exact_parse:true,parsing:false,editing:false,
             typed_image:None,fixture:native::fixture_opt_in() && ws.as_u128()==0x9681a67e_5e0f_4036_b7e6_2f349cb87e17,
@@ -133,6 +134,9 @@ impl NoteView {
         cx.notify();
     }
     pub fn set_delete_line_hotkey(&mut self,enabled:bool,cx:&mut Context<Self>){if self.delete_line_hotkey!=enabled{self.delete_line_hotkey=enabled;cx.notify();}}
+    pub fn set_indent(&mut self,spaces:u8,tabs:bool,cx:&mut Context<Self>){
+        if self.indent!=(spaces,tabs){self.indent=(spaces,tabs);cx.notify();}
+    }
     pub fn set_opacity(&mut self,opacity:u8,cx:&mut Context<Self>){
         if self.opacity!=opacity{self.opacity=opacity;cx.notify();}
     }
@@ -667,11 +671,10 @@ impl NoteView {
         if key=="escape" && self.preview.take().is_some(){self.focus(win,cx);cx.notify();cx.stop_propagation();return;}
         if self.doc.composing(){return;}
         if key=="tab" && !mods.control && !mods.alt && !mods.platform {
-            if mods.shift{win.focus_prev(cx);}
-            else if self.focus.is_focused(win) && self.visible && self.can_edit() && self.preview.is_none(){
-                let changed=self.doc.replace(self.doc.selection.clone(),"\t");
+            if self.focus.is_focused(win)&&self.visible&&self.can_edit()&&self.preview.is_none(){
+                let changed=self.doc.indent_lines(self.indent.0,self.indent.1,mods.shift);
                 self.sync(changed,win,cx);
-            }else{win.focus_next(cx);}
+            }else if mods.shift{win.focus_prev(cx);}else{win.focus_next(cx);}
             cx.stop_propagation();return;
         }
         if !self.focus.is_focused(win){return;}
@@ -808,6 +811,7 @@ pub fn icon_button<T:'static>(id:&'static str,name:&'static str,icon:native::Con
 impl Render for NoteView{
     fn render(&mut self,win:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let (paper,strip,ink,selection,placeholder)=self.theme();
+        let code_background=super::theme::Palette::surface(if self.high_contrast{0xe6e6e6}else{0xe4e4e4},self.opacity,self.paper_alpha);
         let palette=super::theme::Palette::new(self.meta.paper,self.high_contrast);
         if self.fixture{
             let active_task=self.key.active.as_ref().is_some_and(|r|self.doc.text().get(r.clone()).is_some_and(|s|s.contains("TaskOne")));
@@ -831,7 +835,8 @@ impl Render for NoteView{
                 | (u32::from(complete)<<17)|(u32::from(struck)<<18)|(u32::from(marker_clear)<<19)
                 | (u32::from(self.delete_line_hotkey)<<20)|(u32::from(self.doc.raw)<<21)
                 | (u32::from(!self.saving&&self.changed_since.is_none()&&!self.doc.composing()&&
-                    self.problem.is_none()&&self.doc.text()==self.persisted)<<22);
+                    self.problem.is_none()&&self.doc.text()==self.persisted)<<22)
+                | (u32::from(self.indent.1)<<23)|(u32::from(self.indent.0)<<24);
             native::publish_fixture(self.raw_hwnd,observed);
         }
         use native::Control::*;
@@ -909,8 +914,11 @@ impl Render for NoteView{
                             .map(|img|img.target.clone()).take(4).collect();
                         (selected,marked,caret,targets,note.focus.clone(),note.io.clone(),note.ws,note.fixture,note.raw_hwnd)
                     };
-                    frame.draw(selected,marked,caret,(selection,ink,placeholder),|asset|io.get(workspace,asset).flatten(),win,app);
-                    if fixture{native::publish_checkbox_fixture(raw,&frame.fixture_geometry(&painter.read(app).projection));}
+                    frame.draw(selected,marked,caret,(selection,ink,placeholder,code_background),|asset|io.get(workspace,asset).flatten(),win,app);
+                    if fixture{
+                        native::publish_checkbox_fixture(raw,&frame.fixture_geometry(&painter.read(app).projection));
+                        native::publish_code_fixture(raw,frame.fixture_code_row());
+                    }
                     if !targets.is_empty(){
                         let weak=painter.downgrade();
                         app.defer(move|app|{let _=weak.update(app,|note,cx|for target in targets{note.request_image(target,cx);});});

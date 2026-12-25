@@ -60,6 +60,7 @@ struct Surface {
     observed:u32,
     checkboxes:[u64;4],
     task_columns:[u64;4],
+    code_row:u64,
     bar:Option<BarContact>,
 }
 thread_local! {
@@ -107,7 +108,7 @@ pub fn install(raw: u64, role: Role, moved: impl Fn(Frame) + 'static, moving:imp
         let cleaned = style & !((WS_MAXIMIZEBOX | WS_MINIMIZEBOX | WS_POPUP | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU) as isize);
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         SURFACES.with_borrow_mut(|surfaces| {
-            surfaces.insert(raw, Surface { role, painted: None, changed: Rc::new(moved),moving:Rc::new(moving),observed:0,checkboxes:[0;4],task_columns:[0;4],bar:None });
+            surfaces.insert(raw, Surface { role, painted: None, changed: Rc::new(moved),moving:Rc::new(moving),observed:0,checkboxes:[0;4],task_columns:[0;4],code_row:0,bar:None });
         });
         if SetWindowSubclass(hwnd, Some(proc), SUBCLASS, 0) == 0 {
             SURFACES.with_borrow_mut(|surfaces| { surfaces.remove(&raw); });
@@ -375,11 +376,22 @@ const CI_BAR_CONTACT:u32=WM_APP+0x3d6;
 const CI_CHECKBOX:u32=WM_APP+0x3d7;
 const CI_TASK_COLUMN:u32=WM_APP+0x3d8;
 const CI_BAR_STYLE:u32=WM_APP+0x3d9;
+const CI_CODE_ROW:u32=WM_APP+0x3db;
 pub fn fixture_opt_in()->bool{
     crate::startup_trace::ci_enabled() && std::env::var("GITHUB_REPOSITORY").as_deref()==Ok("sky0458/pa-work-tools")
 }
 pub fn publish_fixture(hwnd:u64,value:u32){
     SURFACES.with_borrow_mut(|s|{if let Some(window)=s.get_mut(&hwnd){window.observed=value;}});
+}
+
+pub fn publish_code_fixture(hwnd:u64,bounds:Option<Bounds<Pixels>>){
+    let dpi=unsafe{GetDpiForWindow(hwnd as HWND)};
+    if dpi==0{return;}
+    let packed=bounds.map(|b|pixels(b,dpi)).and_then(|r|{
+        Some(u64::from(u16::try_from(r.left).ok()?)|(u64::from(u16::try_from(r.top).ok()?)<<16)|
+             (u64::from(u16::try_from(r.width()).ok()?)<<32)|(u64::from(u16::try_from(r.height()).ok()?)<<48))
+    }).unwrap_or(0);
+    SURFACES.with_borrow_mut(|s|if let Some(window)=s.get_mut(&hwnd){window.code_row=packed;});
 }
 
 pub fn publish_checkbox_fixture(hwnd:u64,boxes:&[(Bounds<Pixels>,Option<(gpui::Point<Pixels>,Pixels)>)]){
@@ -417,6 +429,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: usize, l: isize, id: usi
             }
             CI_CHECKBOX if w<4&&l==0&&fixture_opt_in()=>{
                 return SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).map_or(0,|view|view.checkboxes[w]))as isize;
+            }
+            CI_CODE_ROW if w==0&&l==0&&fixture_opt_in()=>{
+                return SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).map_or(0,|view|view.code_row))as isize;
             }
             CI_TASK_COLUMN if w<4&&l==0&&fixture_opt_in()=>{
                 return SURFACES.with_borrow(|s|s.get(&(hwnd as u64)).map_or(0,|view|view.task_columns[w]))as isize;

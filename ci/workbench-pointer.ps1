@@ -326,6 +326,7 @@ public static class PaColdPointer {
           case "back-tab": vk=0x09; modifier=0xa0; break;
           case "literal-enter": vk=0x0d; modifier=0xa0; break;
           case "select-left": vk=0x25; modifier=0xa0; break;
+          case "select-all": vk=0x41; modifier=0xa2; break;
           case "end": vk=0x23; modifier=0xa2; break;
           case "undo": vk=0x5a; modifier=0xa2; break;
           case "redo": vk=0x59; modifier=0xa2; break;
@@ -2103,7 +2104,7 @@ function Test-NotesEditingAndBar([string]$Exe){
     $frames[$ws][$fixed]=@{monitor='fixture-primary-fallback';x=24;y=128;width=310;height=285}
     $frames[$ws][$normal]=@{monitor='fixture-primary-fallback';x=366;y=144;width=296;height=242}
     $prefs=Join-Path $fx.profile 'notes-prefs.json'
-    @{version=1;enabled=$true;login=$false;hotkey='Shift+F1';opacity=90;current=$ws;workspaces=@(@{id=$ws;path=$workspace});note_frames=$frames} |
+    @{version=1;enabled=$true;login=$false;hotkey='Shift+F1';opacity=100;current=$ws;workspaces=@(@{id=$ws;path=$workspace});note_frames=$frames} |
         ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath $prefs -Encoding utf8NoBOM
     $doc=Join-Path $drafts "$fixed.md"
     [IO.File]::WriteAllText($doc,'QR')
@@ -2133,7 +2134,7 @@ function Test-NotesEditingAndBar([string]$Exe){
         [PaColdPointer]::NotesSpecial($id,$paper,'end')
         [PaColdPointer]::NotesSpecial($id,$paper,'select-left')
         [PaColdPointer]::NotesSpecial($id,$paper,'tab')
-        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq ('Q'+$tab) -and ((Notes-State $id $paper) -band 0x12000) -eq 0x12000 } 'Tab was not one byte replacing selection, with a visible tab advance and editor focus retained'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq '  QR' -and ((Notes-State $id $paper) -band 0x0f802000) -eq 0x02002000 } 'Default Tab did not indent its source row by two spaces and retain editor focus'
         [PaColdPointer]::NotesSpecial($id,$paper,'undo')
         try {
             Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq 'QR' } 'One undo did not restore the Tab selection and source'
@@ -2171,7 +2172,7 @@ function Test-NotesEditingAndBar([string]$Exe){
         try { Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $taskText } 'Numbered task source failed to continue' }catch{ Note ('NOTES KEYS EVIDENCE: fixture source tail '+((([PaColdPointer]::ReadNotesFixture($doc) -split [char]10)|Select-Object -Last 5) -join '|'));throw }
         Confirm-Condition { ((Notes-State $id $paper) -band 0xc000) -eq 0x8000 } 'Inactive checkbox did not render'
         [PaColdPointer]::NotesSpecial($id,$paper,'back-tab')
-        Confirm-Condition { (Notes-Durable $id $paper) -and ((Notes-State $id $paper) -band 0x2000) -eq 0 -and [PaColdPointer]::GetForegroundWindow() -eq $paper -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $taskText } 'Shift+Tab did not navigate focus without inserting or changing the note'
+        Confirm-Condition { (Notes-Durable $id $paper) -and ((Notes-State $id $paper) -band 0x2000) -ne 0 -and [PaColdPointer]::GetForegroundWindow() -eq $paper -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $taskText } 'Shift+Tab on an unindented task changed text or took editor focus'
         [PaColdPointer]::NotesClick($id,$paper,28,61)
         [PaColdPointer]::NotesSpecial($id,$paper,'end')
         [PaColdPointer]::NotesSpecial($id,$paper,'literal-enter')
@@ -2186,7 +2187,14 @@ function Test-NotesEditingAndBar([string]$Exe){
         [PaColdPointer]::NotesTyping($id,$paper,$fence)
         $final=$taskText+$nl+$nl+$fence+'text'+$nl+'[] 1. '+$nl+'1. code'+$nl+$fence
         Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $final } 'Shift+Enter or fenced source acquired unexpected list formatting'
-        Note 'NOTES KEYS PASS: actual Tab replaces selection with U+0009 and remains focused; one undo; actual Enter numbers tasks; active raw/inactive checkbox; Shift+Tab focus; literal fenced typing.'
+        Confirm-Condition {
+            $bits=[PaColdPointer]::Request($id,$paper,0x83db,[IntPtr]::Zero).ToUInt64()
+            $x=[int]($bits -band 65535);$y=[int](($bits -shr 16) -band 65535)
+            $w=[int](($bits -shr 32) -band 65535);$h=[int](($bits -shr 48) -band 65535)
+            $scale=[PaColdPointer]::GetDpiForWindow($paper)/96
+            $w -gt 20 -and $h -gt 0 -and [PaColdPointer]::OwnedPixel($id,$paper,[int](($x+$w-8)/$scale),[int](($y+$h/2)/$scale),228,228,228)
+        } 'Actual active fenced code row did not paint the lightweight gray background'
+        Note 'NOTES KEYS PASS: actual default Tab indents by two spaces and stays focused; one undo; actual Enter numbers tasks; active raw/inactive checkbox; Shift+Tab outdent; literal fenced typing and gray code-row pixels.'
 
         $originalFrame=[PaColdPointer]::Frame($bar)
         $paperFrame=[PaColdPointer]::Frame($paper).ToString()
@@ -2405,11 +2413,13 @@ function Test-NotesTaskActions([string]$Exe){
         Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq '9. [ ] **TodoOne**' } 'Physical Ctrl+D did not remove the entire last logical line and its preceding newline'
         [PaColdPointer]::NotesSpecial($id,$paper,'undo')
         Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $original } 'One undo did not restore the complete line deletion'
-        [PaColdPointer]::NotesSpecial($id,$paper,'back-tab')
-        Confirm-Condition { ((Notes-State $id $paper) -band 0x2000) -eq 0 } 'Actual Shift+Tab did not leave the editor'
+        Click-AccessibleControl $id $paper '置顶便签'
+        Confirm-Condition { ((Notes-State $id $paper) -band 0x2000) -eq 0 -and ![PaColdPointer]::Pinned($id,$paper) } 'Real title control did not leave editor focus'
         [PaColdPointer]::NotesSpecial($id,$paper,'delete-line')
         Start-Sleep -Milliseconds 500
         if([PaColdPointer]::ReadNotesFixture($doc) -cne $original){throw 'Ctrl+D mutated a note outside the editor focus'}
+        Click-AccessibleControl $id $paper '置顶便签'
+        Confirm-Condition { [PaColdPointer]::Pinned($id,$paper) } 'Title pin did not restore after scope test'
         Click-AccessibleControl $id $bar '便签设置'
         $menu=Wait-Owned $app 'PA Work Tools · 便签菜单' $false $true
         Click-AccessibleControl $id $menu 'Ctrl+D 删除整行：开'
@@ -2469,6 +2479,201 @@ function Test-NotesTaskActions([string]$Exe){
         Reveal-NotesBarByHover $id $bar
         Note 'NOTES THEME PASS: default paper title, expanded Bar and folded grip actual shared colour at full opacity; paper stayed visible.'
         Note "NOTES TASKS PASS: real $($box.Width)x$($box.Height) physical-pixel checkbox, DPI=$([PaColdPointer]::GetDpiForWindow($paper)), interior ink=$ink0->$ink1, marker/body render evidence, exact source toggling, retained caret, unchecked Enter, one-step undo/redo, Ctrl+D editor-only + persisted opt-out/restart/re-enable."
+        return $true
+    }finally{
+        if([PaColdPointer]::Held()){[PaColdPointer]::Button($false)}
+        foreach($key in @(0xa0,0xa2,0x0d,0x1b)){if([PaColdPointer]::KeyHeld($key)){[PaColdPointer]::Key($key,$false)}}
+        [PaColdPointer]::Move($cursor)
+        if(!$app.HasExited){$app.Kill();$null=$app.WaitForExit(3000)}
+        $app.Dispose()
+    }
+}
+
+function Test-NotesIndentAndPurge([string]$Exe){
+    $fx=New-Fixture 'candidate-notes-indent-purge' $false
+    $workspace=Join-Path $fx.folder 'workspace'
+    $other=Join-Path $fx.folder 'other-workspace'
+    $drafts=Join-Path $workspace 'notes'
+    $recovery=Join-Path $workspace '.recovery'
+    $assets=Join-Path $workspace 'assets'
+    $appRecovery=Join-Path $fx.profile 'Notes/Recovery'
+    $null=New-Item -ItemType Directory -Path $drafts,$recovery,$assets,$appRecovery,(Join-Path $other 'notes'),(Join-Path $other 'assets'),(Join-Path $other '.recovery') -Force
+    $ws='9681a67e-5e0f-4036-b7e6-2f349cb87e17'
+    $otherWs='b0451c12-dbe6-402f-9f26-7aa6c2af0380'
+    $edit='80935a74-16a0-4e8d-9677-fe6611655cb9'
+    $a='6e2231c1-01b9-4a2e-9096-a45cb06ca111'
+    $b='6e2231c1-01b9-4a2e-9096-a45cb06ca222'
+    $keep='6e2231c1-01b9-4a2e-9096-a45cb06ca333'
+    $marks=@{};$marks[$edit]=@{title='Indent witness';open=$true;pinned=$false}
+    $marks[$a]=@{title='Purge A';trashed=$true}
+    $marks[$b]=@{title='Purge B';trashed=$true}
+    $marks[$keep]=@{title='Keep trash';trashed=$true}
+    $index=Join-Path $workspace 'workspace.json'
+    @{version=1;id=$ws;name='Isolated indent and purge';groups=@{};notes=$marks} |
+        ConvertTo-Json -Depth 6 -Compress | Set-Content -LiteralPath $index -Encoding utf8NoBOM
+    $outside=@{};$outside[$a]=@{title='Other workspace same UUID';trashed=$true}
+    @{version=1;id=$otherWs;name='Other isolated workspace';groups=@{};notes=$outside} |
+        ConvertTo-Json -Depth 6 -Compress | Set-Content -LiteralPath (Join-Path $other 'workspace.json') -Encoding utf8NoBOM
+    [IO.File]::WriteAllText((Join-Path $other "notes/$a.md"),'must survive')
+    [IO.File]::WriteAllText((Join-Path $appRecovery "$otherWs-$a.md"),'other recovery')
+    $doc=Join-Path $drafts "$edit.md";$nl=[string][char]10;$crlf=([string][char]13)+$nl;$tab=[string][char]9
+    $original='alpha'+$crlf+'beta'+$crlf+'gamma'
+    [IO.File]::WriteAllText($doc,$original)
+    $asset=Join-Path $assets 'shared.png'
+    [IO.File]::WriteAllBytes($asset,[byte[]](23,42,85,171))
+    foreach($n in @($a,$b,$keep)){
+        [IO.File]::WriteAllText((Join-Path $drafts "$n.md"),'![shared](../assets/shared.png)')
+        [IO.File]::WriteAllText((Join-Path $recovery "$n.previous.md"),'previous')
+        [IO.File]::WriteAllText((Join-Path $appRecovery "$ws-$n.md"),'recovery')
+    }
+    $frames=@{};$frames[$ws]=@{};$frames[$ws][$edit]=@{monitor='fixture-primary-fallback';x=24;y=128;width=350;height=330}
+    $prefs=Join-Path $fx.profile 'notes-prefs.json'
+    @{version=1;enabled=$true;login=$false;hotkey='Shift+F1';opacity=100;auto_collapse_bar=$false;current=$ws;
+        workspaces=@(@{id=$ws;path=$workspace},@{id=$otherWs;path=$other});note_frames=$frames} |
+        ConvertTo-Json -Depth 8 -Compress | Set-Content -LiteralPath $prefs -Encoding utf8NoBOM
+    $psi=[Diagnostics.ProcessStartInfo]::new($Exe)
+    $psi.UseShellExecute=$false;$psi.WorkingDirectory=$fx.folder
+    $psi.Environment['LOCALAPPDATA']=$fx.local;$psi.Environment['APPDATA']=$fx.roam
+    $psi.Environment['PA_CI_STARTUP_TRACE']='1';[void]$psi.Environment.Remove('PA_POINTER_ACTIONS_TOKEN')
+    $cursor=[PaColdPointer]::Cursor();$app=[Diagnostics.Process]::Start($psi)
+    try{
+        $id=[uint32]$app.Id
+        $work=Wait-Owned $app 'PA Work Tools' $false $true
+        $null=Wait-Owned $app 'RolanTrayWindow' $true $false
+        Notes-Hotkey
+        $bar=Wait-Owned $app 'PA Work Tools · 便签工具栏' $false $true
+        $paper=Wait-Owned $app 'PA Work Tools · 独立便签' $false $true
+        [PaColdPointer]::NotesClick($id,$paper,240,155)
+        [PaColdPointer]::NotesSpecial($id,$paper,'select-all')
+        [PaColdPointer]::NotesSpecial($id,$paper,'tab')
+        $indented='  alpha'+$crlf+'  beta'+$crlf+'  gamma'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $indented } 'Real multi-line default indent did not preserve CRLF'
+        [PaColdPointer]::NotesSpecial($id,$paper,'back-tab')
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $original } 'Real Shift+Tab did not unindent the complete selection'
+        [PaColdPointer]::NotesSpecial($id,$paper,'undo')
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $indented } 'One undo did not restore the multi-line outdent'
+        [PaColdPointer]::NotesSpecial($id,$paper,'undo')
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $original } 'One undo did not restore the multi-line indent'
+        Click-AccessibleControl $id $bar '便签设置'
+        $menu=Wait-Owned $app 'PA Work Tools · 便签菜单' $false $true
+        Click-AccessibleControl $id $menu '增加空格'
+        Click-AccessibleControl $id $menu '增加空格'
+        $stamp=(Get-Item -LiteralPath $prefs).LastWriteTimeUtc
+        Click-AccessibleControl $id $menu '保存设置'
+        Confirm-Condition { (Get-Item -LiteralPath $prefs).LastWriteTimeUtc -ne $stamp -and
+            ([PaColdPointer]::ReadNotesFixture($prefs)|ConvertFrom-Json).indent_spaces -eq 4 } 'Four-space preference did not durably save'
+        [PaColdPointer]::NotesMenuKey($id,$menu,0x1b)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($menu) } 'Indent setting menu did not dismiss'
+        [PaColdPointer]::NotesClick($id,$paper,240,155)
+        [PaColdPointer]::NotesSpecial($id,$paper,'end')
+        [PaColdPointer]::NotesSpecial($id,$paper,'tab')
+        $four='alpha'+$crlf+'beta'+$crlf+'    gamma'
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $four } 'Live editor did not apply four-space setting'
+        [PaColdPointer]::NotesSpecial($id,$paper,'back-tab')
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $original } 'Four-space reverse did not restore the last logical row'
+        Click-AccessibleControl $id $bar '便签设置'
+        $menu=Wait-Owned $app 'PA Work Tools · 便签菜单' $false $true
+        Click-AccessibleControl $id $menu '缩进：空格'
+        $stamp=(Get-Item -LiteralPath $prefs).LastWriteTimeUtc
+        Click-AccessibleControl $id $menu '保存设置'
+        Confirm-Condition { (Get-Item -LiteralPath $prefs).LastWriteTimeUtc -ne $stamp -and
+            ([PaColdPointer]::ReadNotesFixture($prefs)|ConvertFrom-Json).indent_tabs -eq $true } 'Literal tab setting did not persist'
+        [PaColdPointer]::NotesMenuKey($id,$menu,0x1b)
+        Confirm-Condition { ![PaColdPointer]::IsWindowVisible($menu) } 'Tab mode settings did not dismiss'
+        $app.Kill();$null=$app.WaitForExit(3000);$app.Dispose()
+        $app=[Diagnostics.Process]::Start($psi);$id=[uint32]$app.Id
+        $work=Wait-Owned $app 'PA Work Tools' $false $true
+        $null=Wait-Owned $app 'RolanTrayWindow' $true $false
+        Notes-Hotkey
+        $bar=Wait-Owned $app 'PA Work Tools · 便签工具栏' $false $true
+        $paper=Wait-Owned $app 'PA Work Tools · 独立便签' $false $true
+        [PaColdPointer]::NotesClick($id,$paper,240,155)
+        Confirm-Condition { ((Notes-State $id $paper) -band 0x0f800000) -eq 0x04800000 } 'Restart did not apply saved tab/width setting'
+        [PaColdPointer]::NotesSpecial($id,$paper,'end')
+        [PaColdPointer]::NotesSpecial($id,$paper,'tab')
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq ('alpha'+$crlf+'beta'+$crlf+$tab+'gamma') -and ((Notes-State $id $paper) -band 0x10000) -ne 0 } 'Actual literal U+0009 indent was not rendered and persisted after restart'
+        [PaColdPointer]::NotesSpecial($id,$paper,'back-tab')
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $original } 'Literal reverse did not remove the tab'
+        [PaColdPointer]::NotesSpecial($id,$paper,'end')
+        [PaColdPointer]::NotesSpecial($id,$paper,'literal-enter')
+        [PaColdPointer]::NotesSpecial($id,$paper,'literal-enter')
+        [PaColdPointer]::NotesTyping($id,$paper,'1. []')
+        [PaColdPointer]::Key(0x20,$true);[PaColdPointer]::Key(0x20,$false)
+        $prefix=$original+$nl+$nl
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq ($prefix+'1. [ ] ') } 'Postfix task shortcut lost its exact trailing space'
+        [PaColdPointer]::NotesTyping($id,$paper,'task')
+        [PaColdPointer]::Key(0x0d,$true);[PaColdPointer]::Key(0x0d,$false)
+        $complete=$prefix+'1. [ ] task'+$nl+'2. [ ] '
+        Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $complete } 'Task auto-numbering lost its trailing space'
+        Note 'NOTES INDENT PASS: actual multiline CRLF Tab/Shift+Tab + one-step undo, four-space setting live, literal U+0009 after restart, postfix 1. [] and continued unchecked item exact trailing space.'
+        # The normal Workbench title area is outside the paper's frame.
+        # Click the actual native caption first rather than force activation.
+        [PaColdPointer]::Click($id,$work,'top-caption',2)
+        Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $work } 'Actual Workbench caption did not activate management'
+        Click-AccessibleControl $id $work '便签'
+        Click-AccessibleControl $id $work '分组和回收区'
+        Click-AccessibleControl $id $work '回收区'
+        Click-AccessibleControl $id $work '☐ Purge A' $true
+        Click-AccessibleControl $id $work '☐ Purge B' $true
+        Click-AccessibleControl $id $work '永久删除选中便签'
+        Confirm-Condition { $null -ne (Find-AccessibleControl $work '确认永久删除 2 张') } 'Explicit exact-count second confirmation absent'
+        Click-AccessibleControl $id $work '取消永久删除'
+        if(!(Test-Path (Join-Path $drafts "$a.md")) -or !(Test-Path (Join-Path $drafts "$b.md"))){throw 'Canceled confirmation deleted a document'}
+        Click-AccessibleControl $id $work '永久删除选中便签'
+        $stamp=(Get-Item -LiteralPath $index).LastWriteTimeUtc
+        Click-AccessibleControl $id $work '确认永久删除 2 张'
+        Confirm-Condition {
+            if((Get-Item -LiteralPath $index).LastWriteTimeUtc -eq $stamp){return $false}
+            $saved=[PaColdPointer]::ReadNotesFixture($index)|ConvertFrom-Json -AsHashtable
+            !$saved.notes.ContainsKey($a) -and !$saved.notes.ContainsKey($b) -and $saved.notes.ContainsKey($keep) -and $saved.notes.ContainsKey($edit) -and
+                !(Test-Path (Join-Path $drafts "$a.md")) -and !(Test-Path (Join-Path $drafts "$b.md"))
+        } 'Confirmed selected-only purge did not commit exact index and files'
+        foreach($n in @($a,$b)){
+            if((Test-Path (Join-Path $recovery "$n.previous.md")) -or (Test-Path (Join-Path $appRecovery "$ws-$n.md"))){throw 'Purged selected note recovery was retained'}
+        }
+        $backup=[PaColdPointer]::ReadNotesFixture((Join-Path $recovery 'workspace.json'))|ConvertFrom-Json -AsHashtable
+        if($backup.notes.ContainsKey($a) -or $backup.notes.ContainsKey($b)){throw 'Purged IDs are still in the app recovery index'}
+        if([PaColdPointer]::ReadNotesFixture((Join-Path $drafts "$keep.md")) -cne '![shared](../assets/shared.png)' -or
+            [PaColdPointer]::ReadNotesFixture((Join-Path $other "notes/$a.md")) -cne 'must survive' -or
+            [PaColdPointer]::ReadNotesFixture((Join-Path $appRecovery "$otherWs-$a.md")) -cne 'other recovery' -or
+            [Convert]::ToHexString([IO.File]::ReadAllBytes($asset)) -cne '172A55AB' -or
+            [PaColdPointer]::ReadNotesFixture($doc) -cne $complete){throw 'Purge affected shared asset, unrelated note, active editor or another workspace'}
+        Confirm-Condition {
+            $residual=@($drafts,$recovery,$appRecovery | ForEach-Object {
+                Get-ChildItem -LiteralPath $_ -Directory -Filter '.pa-notes-purge-*'
+            })
+            $residual.Count -eq 0
+        } 'Successful purge left exact selected staging originals on disk'
+        Confirm-Condition { $null -ne (Find-AccessibleControl $work '☐ Keep trash' $true) -and
+            $null -eq (Find-AccessibleControl $work '☐ Purge A' $true) } 'Visible trash did not reflect durable exact selected removal'
+        $restoreStamp=(Get-Item -LiteralPath $index).LastWriteTimeUtc
+        Click-AccessibleControl $id $work '恢复便签'
+        Confirm-Condition {
+            if((Get-Item -LiteralPath $index).LastWriteTimeUtc -eq $restoreStamp){return $false}
+            $saved=[PaColdPointer]::ReadNotesFixture($index)|ConvertFrom-Json -AsHashtable
+            $saved.notes[$keep].trashed -eq $false
+        } 'Unselected remaining trash could not restore'
+        $app.Kill();$null=$app.WaitForExit(3000);$app.Dispose()
+        $app=[Diagnostics.Process]::Start($psi);$id=[uint32]$app.Id
+        $work=Wait-Owned $app 'PA Work Tools' $false $true
+        $null=Wait-Owned $app 'RolanTrayWindow' $true $false
+        Notes-Hotkey
+        $null=Wait-Owned $app 'PA Work Tools · 便签工具栏' $false $true
+        $null=Wait-Owned $app 'PA Work Tools · 独立便签' $false $true
+        [PaColdPointer]::Click($id,$work,'top-caption',2)
+        Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $work } 'Restart Workbench caption did not activate'
+        Click-AccessibleControl $id $work '便签'
+        Click-AccessibleControl $id $work '分组和回收区'
+        Click-AccessibleControl $id $work '回收区'
+        Confirm-Condition {
+            $saved=[PaColdPointer]::ReadNotesFixture($index)|ConvertFrom-Json -AsHashtable
+            !$saved.notes.ContainsKey($a) -and !$saved.notes.ContainsKey($b) -and
+                $saved.notes.ContainsKey($keep) -and $saved.notes[$keep].trashed -eq $false -and
+                !(Test-Path (Join-Path $drafts "$a.md")) -and !(Test-Path (Join-Path $drafts "$b.md")) -and
+                $null -eq (Find-AccessibleControl $work '☐ Purge A' $true) -and
+                $null -eq (Find-AccessibleControl $work '☐ Purge B' $true)
+        } 'Restart brought back deleted note IDs or lost the unselected restored note'
+        Note 'NOTES PURGE PASS: actual multi-select two UUIDs, explicit confirmation/cancel, exact selected-only permanent removal incl. application recovery, shared asset and another workspace same UUID preserved, remaining trash restore and normal process restart.'
         return $true
     }finally{
         if([PaColdPointer]::Held()){[PaColdPointer]::Button($false)}
@@ -2646,12 +2851,14 @@ try {
     try { $editingBarPassed = Test-NotesEditingAndBar $candidate } catch { Note "NOTES KEYS/BAR FAIL: $($_.Exception.Message)" }
     $taskActionsPassed=$false
     try { $taskActionsPassed=Test-NotesTaskActions $candidate } catch { Note "NOTES TASKS FAIL: $($_.Exception.Message)" }
+    $indentPurgePassed=$false
+    try { $indentPurgePassed=Test-NotesIndentAndPurge $candidate } catch { Note "NOTES INDENT/PURGE FAIL: $($_.Exception.Message)" }
     $inactive = $true
     foreach ($area in @('top-caption','page-header','body')) {
         $passed = Invoke-Case $candidate 'candidate' $area $true
         if (!$passed) { $inactive = $false }
     }
-    if (!$system -or !$page -or !$controls -or !$inactive -or !$keyboard -or !$notesPassed -or !$rolanPassed -or !$pumpPassed -or !$capturePassed -or !$editingBarPassed -or !$taskActionsPassed) {
+    if (!$system -or !$page -or !$controls -or !$inactive -or !$keyboard -or !$notesPassed -or !$rolanPassed -or !$pumpPassed -or !$capturePassed -or !$editingBarPassed -or !$taskActionsPassed -or !$indentPurgePassed) {
         throw 'Real-input Workbench/launcher qualification failed on verified interactive desktop; inspect workbench-input-* evidence.'
     }
     Note 'PASS: custom frame moved on both mouse routes and after tray reopen; tested initial inactive drag and inactive client activation separately.'

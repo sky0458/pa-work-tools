@@ -49,8 +49,9 @@ pub enum Command {
     New(Option<Uuid>,Option<Uuid>),
     Open(Uuid,Uuid),
     Mutate(Uuid,Uuid,Mutation),
+    Purge(Uuid,Vec<Uuid>),
     Group(Uuid,Option<Uuid>,Option<String>),
-    Settings{enabled:bool,login:bool,hotkey:String,opacity:u8,auto_collapse_bar:bool,delete_line_hotkey:bool,lease:u64,revision:u64},
+    Settings{enabled:bool,login:bool,hotkey:String,opacity:u8,auto_collapse_bar:bool,delete_line_hotkey:bool,indent_spaces:u8,indent_tabs:bool,lease:u64,revision:u64},
     Preview{lease:u64,revision:u64,value:u8}, CancelPreview(u64), Switch(Uuid),
     Pick(Picker), Picked(Picker,Option<PathBuf>), Reveal,
     NoteFrame(Uuid,Uuid,Frame), BarFrame(Frame),
@@ -92,7 +93,7 @@ impl Handle {
             return;
         }
         let next=matches!(&command,Command::Switch(_)|Command::Picked(Picker::Open|Picker::Create,Some(_))|Command::Flush(_)|
-            Command::Mutate(_,_,Mutation::Close|Mutation::Trash));
+            Command::Mutate(_,_,Mutation::Close|Mutation::Trash)|Command::Purge(_, _));
         let fence=if next{self.fence.fetch_add(1,Ordering::AcqRel)+1}else{self.fence.load(Ordering::Acquire)};
         let _=self.tx.try_send((fence,command));
     }
@@ -531,6 +532,7 @@ impl Controller{
         let io=self.io.clone();
         let alpha=self.shade();
         let delete_line_hotkey=self.prefs.delete_line_hotkey;
+        let indent=(self.prefs.indent_spaces,self.prefs.indent_tabs);
         let opened=self.data.open(cx,native::Role::Note,328.,254.,move|win,cx|{
             win.set_window_title("PA Work Tools · 独立便签");
             cx.new(|cx:&mut gpui::Context<NoteView>|{
@@ -544,7 +546,7 @@ impl Controller{
                     if !win.is_window_active(){note.deactivated(cx);}
                 }).detach();
                 win.bounds_changed(cx);
-                let note=NoteView::new(ws,id,root,app_root,api,io,meta,if ready{raw}else{0},read_only,text,recovery,alpha,delete_line_hotkey,cx);
+                let note=NoteView::new(ws,id,root,app_root,api,io,meta,if ready{raw}else{0},read_only,text,recovery,alpha,delete_line_hotkey,indent,cx);
                 note.bind_editor_focus(win,cx);
                 note
             })
@@ -565,6 +567,7 @@ impl Controller{
             let visible=entries.iter().any(|(i,_)|i==id) && self.prefs.enabled;
             let _=window.update(cx,|note,_,c|{
                 note.set_delete_line_hotkey(self.prefs.delete_line_hotkey,c);
+                note.set_indent(self.prefs.indent_spaces,self.prefs.indent_tabs,c);
                 if !visible{note.hide(c);}
             });
         }
@@ -692,6 +695,58 @@ impl Controller{
         Ok(())
     }
 
+    async fn purge_trash(&mut self,ws:Uuid,ids:Vec<Uuid>,cx:&mut AsyncApp)->Result<()>{
+        let Some(work)=self.ws.as_ref().filter(|w|w.catalog.id==ws&&!w.read_only)else{return Ok(());};
+        let selected:std::collections::BTreeSet<_>=ids.iter().copied().collect();
+        if selected.is_empty()||selected.len()!=ids.len()||!selected.iter().all(|id|
+            work.catalog.notes.get(id).is_some_and(|m|m.trashed&&!m.open)){
+            self.error=Some("选择已变化；请重新选择当前回收区便签。".into());return Ok(());
+        }
+        // A normal trashed note has no live window. If an earlier close
+        // retained a recovery writer, quiesce it before any physical move.
+        for id in &selected{
+            if let Some(w)=self.windows.get(id){let _=w.update(cx,|note,_,c|{note.hold_edits(true,c);note.hide(c);});}
+        }
+        for id in &selected{
+            if !self.flush_writes(Some(*id),true,cx).await{
+                for id in &selected{if let Some(w)=self.windows.get(id){let _=w.update(cx,|note,_,c|note.hold_edits(false,c));}}
+                self.error=Some("有选中便签的未结束写入；保留原稿，请稍后重试。".into());return Ok(());
+            }
+        }
+        for id in &selected{
+            if let Some(w)=self.windows.remove(id){
+                self.surfaces.borrow_mut().notes.remove(id);
+                let _=w.update(cx,|_,win,_|win.remove_window());
+            }
+        }
+        let Some(mut work)=self.ws.take()else{return Ok(());};
+        let app=self.desk.root.clone();
+        let (work,result)=cx.background_executor().spawn(async move{
+            let result=work.purge(&app,&ids);(work,result)
+        }).await;
+        if result.is_ok(){self.snapshot=Some(Rc::new(work.catalog.clone()));}
+        self.ws=Some(work);
+        match result{
+            Ok(report)=>{
+                let mut next=self.prefs.clone();
+                if let Some(frames)=next.note_frames.get_mut(&ws){for id in &selected{frames.remove(id);}}
+                let prefs_ok=if next!=self.prefs{self.save_prefs(next,false,cx).await.is_ok()}else{true};
+                self.error=Some(if report.residual{format!("已移出 {} 张；部分暂存文件未清理，请检查 .pa-notes-purge-*。",report.count)}
+                    else if !prefs_ok{format!("已永久删除 {} 张；窗口位置记录未清理。",report.count)}
+                    else{format!("已永久删除 {} 张便签；保留共享附件。",report.count)});
+            }
+            Err(error)=>{
+                // Error text is intentionally bounded to the product's
+                // own recovery guidance, never OS paths or note contents.
+                let detail=error.to_string();
+                self.error=Some(if detail.contains(".pa-notes-purge-")||detail.contains("暂存原稿"){
+                    "未完成删除；原稿仍在原位或 .pa-notes-purge-* 暂存目录，请勿清理。".into()
+                }else{"未完成永久删除；索引或文件不可写，已保留原记录。".into()});
+            }
+        }
+        Ok(())
+    }
+
     fn opacity(&mut self,cx:&mut AsyncApp){
         let alpha=self.shade();
         for w in self.windows.values(){
@@ -771,7 +826,7 @@ impl Controller{
             Command::CancelPreview(lease)=>{
                 if self.preview.is_some_and(|p|p.lease==lease){self.preview=None;self.opacity(cx);}
             }
-            Command::Settings{enabled,login,hotkey,opacity,auto_collapse_bar,delete_line_hotkey,lease,revision}=>{
+            Command::Settings{enabled,login,hotkey,opacity,auto_collapse_bar,delete_line_hotkey,indent_spaces,indent_tabs,lease,revision}=>{
                 if revision!=self.pref_revision || self.preview.is_some_and(|p|p.lease>lease){
                     self.error=Some("另一处已更新便签设置；请使用当前值重新保存。".into());
                     return Ok(());
@@ -779,6 +834,7 @@ impl Controller{
                 let mut next=self.prefs.clone();
                 next.enabled=enabled;next.login=login;next.hotkey=hotkey;next.opacity=opacity;
                 next.auto_collapse_bar=auto_collapse_bar;next.delete_line_hotkey=delete_line_hotkey;
+                next.indent_spaces=indent_spaces;next.indent_tabs=indent_tabs;
                 match self.save_prefs(next,true,cx).await{
                     Ok(())=>{
                         self.error=Some("便签设置已保存。".into());
@@ -814,6 +870,7 @@ impl Controller{
                 }
             }
             Command::Mutate(ws,id,change)=>self.edit(ws,id,change,cx).await?,
+            Command::Purge(ws,ids)=>self.purge_trash(ws,ids,cx).await?,
             Command::Group(ws,id,name)=>{
                 if let Some(work)=self.ws.as_ref().filter(|w|w.catalog.id==ws && !w.read_only){
                     let mut next=work.catalog.clone();

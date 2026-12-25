@@ -3,7 +3,7 @@
 use gpui::{div, prelude::*, px, rgb, uniform_list, Context, Entity, FocusHandle,
     KeyDownEvent, Task, UniformListScrollHandle, Window, WindowBackgroundAppearance};
 use rolan_ui::field::Field;
-use std::{collections::BTreeMap, ops::Range, rc::Rc,path::PathBuf,time::Duration};
+use std::{collections::{BTreeMap,BTreeSet}, ops::Range, rc::Rc,path::PathBuf,time::Duration};
 use uuid::Uuid;
 use rolan_core::geometry::Rect;
 use super::{editor::{button,caption,chrome_edge,icon_button}, native::{self,Control}, prefs::Prefs,
@@ -212,6 +212,8 @@ pub struct Flyout {
     group_scroll:UniformListScrollHandle,
     row_scroll:UniformListScrollHandle,
     selected:Option<Uuid>,
+    trash_selected:BTreeSet<Uuid>,
+    purge_prompt:Option<(Uuid,Vec<Uuid>)>,
     form:Option<Form>,
     data:Data,
     index:Index,
@@ -221,6 +223,8 @@ pub struct Flyout {
     draft_login:bool,
     draft_auto_collapse:bool,
     draft_delete_line:bool,
+    draft_indent_spaces:u8,
+    draft_indent_tabs:bool,
     fixture_save_clicks:u8,
     draft_revision:u64,
     lease:u64,
@@ -245,13 +249,14 @@ impl Flyout{
         let index=Index::build(data.catalog.as_deref());
         let draft_auto_collapse=data.prefs.auto_collapse_bar;
         let draft_delete_line=data.prefs.delete_line_hotkey;
+        let draft_indent_spaces=data.prefs.indent_spaces;let draft_indent_tabs=data.prefs.indent_tabs;
         let mut this=Self{hwnd,serial:0,hub:hwnd==0,fixture:hwnd!=0 && native::fixture_opt_in(),handle,focus:cx.focus_handle(),search,
             field:cx.new(|c|Field::new("例：Shift+F1",String::new(),c)),
             edit:cx.new(|c|Field::new("名称",String::new(),c)),
             pane:if hwnd==0{Pane::Manage}else{Pane::View},filter:Filter::All,groups_at:0,rows_at:0,
             opened_group:false,in_rows:false,flip:false,file_at:0,file_scroll:Default::default(),group_scroll:Default::default(),row_scroll:Default::default(),
-            selected:None,form:None,data,index,matches:Rc::new(Vec::new()),draft_opacity:90,draft_enabled:false,
-            draft_login:false,draft_auto_collapse,draft_delete_line,fixture_save_clicks:0,draft_revision:0,lease:0};
+            selected:None,trash_selected:BTreeSet::new(),purge_prompt:None,form:None,data,index,matches:Rc::new(Vec::new()),draft_opacity:90,draft_enabled:false,
+            draft_login:false,draft_auto_collapse,draft_delete_line,draft_indent_spaces,draft_indent_tabs,fixture_save_clicks:0,draft_revision:0,lease:0};
         this.rebuild_rows(cx);
         this
     }
@@ -261,6 +266,7 @@ impl Flyout{
             (Some(a),Some(b))=>!Rc::ptr_eq(a,b),(None,None)=>false,_=>true
         };
         let replaced=self.ws()!=data.catalog.as_ref().map(|c|c.id);
+        if replaced||!data.visible{self.trash_selected.clear();self.purge_prompt=None;}
         if replaced{self.filter=Filter::All;self.form=None;self.selected=None;self.groups_at=0;self.rows_at=0;self.opened_group=false;self.in_rows=false;}
         self.data=data;
         if new_catalog{
@@ -277,12 +283,18 @@ impl Flyout{
     fn group(&self)->Option<Uuid>{if let Filter::Group(id)=self.filter{Some(id)}else{None}}
     fn rebuild_rows(&mut self,cx:&gpui::App){
         let value=self.search.read(cx).text().to_lowercase();
-        let Some(ws)=self.data.catalog.as_deref()else{self.matches=Rc::new(Vec::new());return;};
+        let Some(ws)=self.data.catalog.as_deref()else{self.matches=Rc::new(Vec::new());self.trash_selected.clear();self.purge_prompt=None;return;};
         let ids=self.index.rows.get(&self.filter).map_or(&[][..],|row|row.as_slice());
         self.matches=Rc::new(ids.iter().copied().filter(|id|{
             value.is_empty() || ws.notes[id].name().to_lowercase().contains(&value) ||
                 ws.notes[id].group.and_then(|group|ws.groups.get(&group)).is_some_and(|name|name.to_lowercase().contains(&value))
         }).collect());
+        let old=self.trash_selected.len();
+        if self.filter==Filter::Trash{
+            let shown:BTreeSet<_>=self.matches.iter().copied().collect();
+            self.trash_selected.retain(|id|shown.contains(id));
+        }else{self.trash_selected.clear();}
+        if old!=self.trash_selected.len(){self.purge_prompt=None;}
     }
     fn load_draft(&mut self,cx:&mut Context<Self>){
         self.draft_opacity=self.data.prefs.opacity;
@@ -290,6 +302,7 @@ impl Flyout{
         self.draft_login=self.data.prefs.login;
         self.draft_auto_collapse=self.data.prefs.auto_collapse_bar;
         self.draft_delete_line=self.data.prefs.delete_line_hotkey;
+        self.draft_indent_spaces=self.data.prefs.indent_spaces;self.draft_indent_tabs=self.data.prefs.indent_tabs;
         self.draft_revision=self.data.pref_revision;
         self.lease=self.handle.lease();
         self.field.update(cx,|f,c|{
@@ -312,7 +325,7 @@ impl Flyout{
     }
     fn set_pane(&mut self,pane:Pane,w:&mut Window,cx:&mut Context<Self>){
         if self.pane==Pane::Settings && self.lease!=0{self.handle.send(Command::CancelPreview(self.lease));self.lease=0;}
-        self.pane=pane;self.form=None;self.selected=None;
+        self.pane=pane;self.form=None;self.selected=None;self.trash_selected.clear();self.purge_prompt=None;
         self.file_at=0;self.file_scroll.scroll_to_item(0,gpui::ScrollStrategy::Top);
         self.filter=Filter::All;self.groups_at=0;self.rows_at=0;self.opened_group=false;self.in_rows=false;
         self.search.update(cx,|f,c|{f.input=rolan_core::textinput::SearchInput::new(String::new());c.notify();});
@@ -323,7 +336,7 @@ impl Flyout{
     }
     pub fn dimensions(&self)->(i32,i32){
         match self.pane{
-            Pane::File=>(260, (4+self.data.prefs.workspaces.len().min(5))as i32*30+38),Pane::Settings=>(362,342),Pane::Manage=>(586,350),
+            Pane::File=>(260, (4+self.data.prefs.workspaces.len().min(5))as i32*30+38),Pane::Settings=>(362,394),Pane::Manage=>(586,350),
             Pane::View=>{
                 let rows=self.index.groups.len().max(if self.opened_group{self.matches.len()+1}else{0});
                 (if self.opened_group{480}else{199},(81+30*rows.min(8)as i32).max(146))
@@ -341,14 +354,16 @@ impl Flyout{
         if enter{self.in_rows=true;cx.notify();}else if refresh{cx.notify();}
     }
     fn filter(&mut self,f:Filter,cx:&mut Context<Self>){
-        self.filter=f;self.rows_at=0;self.selected=None;self.form=None;self.rebuild_rows(cx);cx.notify();
+        self.filter=f;self.rows_at=0;self.selected=None;self.form=None;self.trash_selected.clear();self.purge_prompt=None;self.rebuild_rows(cx);cx.notify();
     }
     fn close_menu(&self,focus:bool){
         if !self.hub{self.handle.send(Command::DismissMenu(self.serial,focus));}
     }
-    fn open_row(&mut self,id:Uuid,_:&mut Window,_:&mut Context<Self>){
+    fn open_row(&mut self,id:Uuid,_:&mut Window,cx:&mut Context<Self>){
         if let Some(ws)=self.ws(){
-            if self.filter==Filter::Trash{self.handle.send(Command::Mutate(ws,id,Mutation::Restore));return;}
+            if self.filter==Filter::Trash{
+                self.toggle_trash(id,cx);return;
+            }
             if self.hub && !self.data.visible{self.handle.send(Command::Show);}
             self.close_menu(false);
             self.handle.send(Command::Open(ws,id));
@@ -378,10 +393,12 @@ impl Flyout{
         self.handle.send(Command::Settings {enabled:self.draft_enabled,login:self.draft_enabled && self.draft_login,
             hotkey:self.field.read(cx).text().trim().to_owned(),opacity:self.draft_opacity,
             auto_collapse_bar:self.draft_auto_collapse,delete_line_hotkey:self.draft_delete_line,
+            indent_spaces:self.draft_indent_spaces,indent_tabs:self.draft_indent_tabs,
             lease:self.lease,revision:self.draft_revision});
     }
     fn key(&mut self,event:&KeyDownEvent,w:&mut Window,cx:&mut Context<Self>){
         let key=event.keystroke.key.as_str();
+        if key=="escape"&&self.purge_prompt.take().is_some(){cx.notify();cx.stop_propagation();return;}
         if self.hub && key=="escape" && self.form.is_none(){return;}
         if event.keystroke.modifiers.control && key=="f" && matches!(self.pane,Pane::Manage|Pane::View){
             self.search.update(cx,|f,c|f.focus(w,c));cx.stop_propagation();return;
@@ -533,6 +550,16 @@ impl Flyout{
                 cx,|s,_,c|{s.draft_auto_collapse=!s.draft_auto_collapse;c.notify();}))
             .child(button("notes-delete-line",if self.draft_delete_line{"Ctrl+D 删除整行：开"}else{"Ctrl+D 删除整行：关"},
                 cx,|s,_,c|{s.draft_delete_line=!s.draft_delete_line;c.notify();}))
+            .child(div().flex().items_center().gap_1()
+                .child(button("notes-indent-mode",if self.draft_indent_tabs{"缩进：制表符"}else{"缩进：空格"},
+                    cx,|s,_,c|{s.draft_indent_tabs=!s.draft_indent_tabs;c.notify();}))
+                .child(button("notes-indent-less","减少空格",cx,|s,_,c|{
+                    s.draft_indent_spaces=s.draft_indent_spaces.saturating_sub(1).max(1);c.notify();
+                }))
+                .child(format!("{} 空格",self.draft_indent_spaces))
+                .child(button("notes-indent-more","增加空格",cx,|s,_,c|{
+                    s.draft_indent_spaces=(s.draft_indent_spaces+1).min(8);c.notify();
+                })))
             .child(button("notes-save-settings","保存设置",cx,|s,_,c|s.save_settings(c)))
     }
 
@@ -584,6 +611,49 @@ impl Flyout{
         out
     }
 
+    fn toggle_trash(&mut self,id:Uuid,cx:&mut Context<Self>){
+        if self.data.read_only||self.filter!=Filter::Trash||!self.matches.contains(&id){return;}
+        if !self.trash_selected.remove(&id){self.trash_selected.insert(id);}
+        self.purge_prompt=None;cx.notify();
+    }
+    fn request_purge(&mut self,cx:&mut Context<Self>){
+        if self.data.read_only||self.filter!=Filter::Trash||self.trash_selected.is_empty(){return;}
+        if let Some(ws)=self.ws(){
+            self.purge_prompt=Some((ws,self.trash_selected.iter().copied().collect()));cx.notify();
+        }
+    }
+    fn confirm_purge(&mut self,cx:&mut Context<Self>){
+        let Some((ws,ids))=self.purge_prompt.take()else{return;};
+        if !self.data.read_only&&self.ws()==Some(ws)&&self.filter==Filter::Trash&&
+            ids==self.trash_selected.iter().copied().collect::<Vec<_>>() {
+            self.handle.send(Command::Purge(ws,ids));
+        }
+        // A rejected transaction leaves the real trash rows selectable.
+        self.trash_selected.clear();cx.notify();
+    }
+    fn trash_actions(&self,cx:&Context<Self>)->gpui::Div{
+        let mut area=div().flex().flex_col().gap_1();
+        let count=self.trash_selected.len();
+        area=area.child(format!("回收区 · 已选择 {count} 张"));
+        if self.data.read_only{return area.child("工作区只读，不能永久删除。");}
+        area=area.child(div().flex().items_center().gap_2()
+            .child(button("notes-trash-all","选择当前列表",cx,|s,_,c|{
+                s.trash_selected=s.matches.iter().copied().collect();s.purge_prompt=None;c.notify();
+            }))
+            .child(button("notes-trash-none","取消选择",cx,|s,_,c|{
+                s.trash_selected.clear();s.purge_prompt=None;c.notify();
+            }))
+            .when(count>0,|row|row.child(button("notes-purge-request","永久删除选中便签",cx,|s,_,c|s.request_purge(c)))));
+        if let Some((_,ids))=&self.purge_prompt{
+            area=area.child(div().flex().flex_col().gap_1().p_2().bg(rgb(0xffe7dc))
+                .child(format!("将永久删除 {} 张选中便签及其应用恢复稿，无法撤销；共享图片、其他便签和手工备份不删除。",ids.len()))
+                .child(div().flex().gap_2()
+                    .child(button("notes-purge-cancel","取消永久删除",cx,|s,_,c|{s.purge_prompt=None;c.notify();}))
+                    .child(button("notes-purge-confirm",format!("确认永久删除 {} 张",ids.len()),cx,|s,_,c|s.confirm_purge(c)))));
+        }
+        area
+    }
+
     fn manage(&self,cx:&Context<Self>)->gpui::Div{
         let ws=self.data.catalog.as_ref();
         let mut root=div().flex().flex_col().min_h_0().flex_1().gap_2();
@@ -607,7 +677,9 @@ impl Flyout{
                 s.filter(Filter::Ungrouped,c);
             }));
         }
-        root=root.child(groups).child(self.search.clone()).child(head);
+        root=root.child(groups).child(self.search.clone());
+        if self.filter==Filter::Trash{root=root.child(self.trash_actions(cx));}
+        else{root=root.child(head);}
         if let Some(id)=self.selected.filter(|_|self.filter!=Filter::Trash){root=root.child(self.note_ops(id,cx));}
         if self.form.is_some(){
             root=root.child(div().flex().gap_2().child(self.edit.clone()).child(button("notes-apply-name","确定",cx,|s,_,c|s.commit_name(c))));
@@ -618,11 +690,23 @@ impl Flyout{
             range.filter_map(|i|{
                 let id=ids[i];
                 let note=data.as_ref()?.notes.get(&id)?;
-                Some(div().id(("hub-note",i)).h(px(30.)).flex().items_center().justify_between().w_full()
-                    .child(button("hub-open",Self::title(note),c,move|s,w,c|s.open_row(id,w,c)))
-                    .when(!note.trashed,|el|el.child(button("hub-options","更多",c,move|s,_,c|{
-                        s.selected=(s.selected!=Some(id)).then_some(id);s.form=None;c.notify();
-                    }))))
+                if note.trashed{
+                    let picked=this.trash_selected.contains(&id);
+                    Some(div().id(("hub-note",i)).h(px(30.)).flex().items_center().justify_between().w_full()
+                        .when(picked,|row|row.bg(rgb(super::theme::Palette::chrome(native::high_contrast()).selected)))
+                        .child(button("hub-trash-select",format!("{} {}",if picked{"☑"}else{"☐"},Self::title(note)),
+                            c,move|s,_,c|s.toggle_trash(id,c)))
+                        .when(!this.data.read_only,|row|row.child(button("hub-restore","恢复便签",c,move|s,_,c|{
+                            if let Some(ws)=s.ws(){s.handle.send(Command::Mutate(ws,id,Mutation::Restore));}
+                            s.trash_selected.remove(&id);s.purge_prompt=None;c.notify();
+                        }))))
+                }else{
+                    Some(div().id(("hub-note",i)).h(px(30.)).flex().items_center().justify_between().w_full()
+                        .child(button("hub-open",Self::title(note),c,move|s,w,c|s.open_row(id,w,c)))
+                        .child(button("hub-options","更多",c,move|s,_,c|{
+                            s.selected=(s.selected!=Some(id)).then_some(id);s.form=None;c.notify();
+                        })))
+                }
             }).collect::<Vec<_>>()
         })).flex_1().min_h_0())
     }

@@ -24,6 +24,7 @@ pub struct Row {
     pub height: Pixels,
     pub part: Part,
     boxes:Vec<Checkbox>,
+    code_block:bool,
 }
 struct Checkbox{
     task:TaskRef,
@@ -67,7 +68,7 @@ impl Layout {
             let title = win.text_system().shape_text(label.into(),px(13.),&[run],Some(available),Some(1))
                 .ok().and_then(|lines|lines.into_iter().next());
             out.rows.push(Row {range:range.clone(),top:out.height,height,
-                part:Part::Image{image:image.clone(),title,mode,aspect},boxes:Vec::new()});
+                part:Part::Image{image:image.clone(),title,mode,aspect},boxes:Vec::new(),code_block:false});
             out.height += height;
             cursor = range.end;
         }
@@ -100,6 +101,8 @@ impl Layout {
         let mut text=p.text[range.clone()].replace('\r'," ");
         let mut heading=false;
         let i=p.pieces.partition_point(|piece|piece.view.end<=range.start);
+        let code_block=if range.is_empty(){p.pieces.get(i).is_some_and(|p|p.style&document::BLOCK_CODE!=0&&p.view.contains(&range.start))}
+            else{p.pieces[i..].iter().take_while(|piece|piece.view.start<range.end).any(|p|p.style&document::BLOCK_CODE!=0)};
         for piece in p.pieces[i..].iter().take_while(|piece|piece.view.start<range.end) {
             let lo=piece.view.start.max(range.start);
             let hi=piece.view.end.min(range.end);
@@ -156,7 +159,7 @@ impl Layout {
                 boxes.push(Checkbox{task:task.task.clone(),bounds:rect,graphical:task.graphical});
             }
         }
-        self.rows.push(Row{range,top:self.height,height,part:Part::Text{shaped,line_height},boxes});
+        self.rows.push(Row{range,top:self.height,height,part:Part::Text{shaped,line_height},boxes,code_block});
         self.height+=height;
     }
 
@@ -201,6 +204,16 @@ impl Painted {
             p.x>=b.left()&&p.x<b.right()&&p.y>=b.top()&&p.y<b.bottom()
         }).map(|check|check.task.clone())
     }
+    pub fn fixture_code_row(&self)->Option<Bounds<Pixels>>{
+        let i=self.layout.rows.partition_point(|r|r.top+r.height<=self.scroll);
+        self.layout.rows[i..].iter().take_while(|r|r.top<self.scroll+self.area.size.height)
+            .find_map(|row|{
+                let rect=Bounds::new(point(self.area.left()+px(INSET),self.area.top()+row.top-self.scroll),
+                    size((self.area.size.width-px(INSET*2.)).max(px(1.)),row.height));
+                (row.code_block&&rect.top()>=self.area.top()&&rect.bottom()<=self.area.bottom()).then_some(rect)
+            })
+    }
+
     pub fn fixture_geometry(&self,projection:&Projection)->Vec<(Bounds<Pixels>,Option<(Point<Pixels>,Pixels)>)>{
         let i=self.layout.rows.partition_point(|r|r.top+r.height<=self.scroll);
         self.layout.rows[i..].iter().take_while(|r|r.top<self.scroll+self.area.size.height)
@@ -256,8 +269,8 @@ impl Painted {
     }
 
     pub fn draw(&self,selected:Range<usize>,marked:Option<Range<usize>>,caret:Option<usize>,
-        theme:(Hsla,Hsla,Hsla),mut image_for:impl FnMut(&str)->Option<Picture>,win:&mut Window,cx:&mut App){
-        let (selection,accent,placeholder)=theme;
+        theme:(Hsla,Hsla,Hsla,Hsla),mut image_for:impl FnMut(&str)->Option<Picture>,win:&mut Window,cx:&mut App){
+        let (selection,accent,placeholder,code_background)=theme;
         let clip=self.area.intersect(&win.content_mask().bounds);
         let first=self.layout.rows.partition_point(|row|row.top+row.height<=self.scroll);
         win.with_content_mask(Some(ContentMask{bounds:clip}),|win|{
@@ -268,6 +281,12 @@ impl Painted {
                 let selected_row=selected.start<row.range.end && row.range.start<selected.end;
                 match &row.part{
                     Part::Text{shaped,line_height}=>{
+                        if row.code_block{
+                            // One plain quad per visual block row, no parser,
+                            // syntax colours, runtime or GPU resource per language.
+                            win.paint_quad(fill(Bounds::new(point(x,y),size(max_w,row.height)),
+                                code_background));
+                        }
                         if selected_row{
                             let a=selected.start.max(row.range.start)-row.range.start;
                             let b=selected.end.min(row.range.end)-row.range.start;
