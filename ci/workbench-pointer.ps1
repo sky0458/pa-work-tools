@@ -2489,6 +2489,34 @@ function Test-NotesTaskActions([string]$Exe){
     }
 }
 
+function Activate-NotesWorkbench([uint32]$Id,[IntPtr]$Work){
+    # The floating Bar can physically cover the usual center-caption probe.
+    # Select an exposed point on exactly the same native title strip, then
+    # prove USER32 ownership and HTCAPTION both before and after pointer move.
+    # No SetForegroundWindow, PostMessage activation, or input retry.
+    $frame=[PaColdPointer]::Frame($Work)
+    $middle=[PaColdPointer]::Start($Work,'top-caption',$true)
+    $at=$null
+    foreach($fraction in @(0.25,0.75,0.15,0.85,0.5)){
+        $point=[PaColdPointer+Point]::new($frame.Left+[int]($frame.Width*$fraction),$middle.Y)
+        if([PaColdPointer]::WindowFromPoint($point) -eq $Work -and [PaColdPointer]::Hint($Id,$Work,$point) -eq 2){
+            $at=$point;break
+        }
+    }
+    if($null -eq $at -or [PaColdPointer]::Held()){throw 'No exposed owned Workbench title point, or non-neutral mouse'}
+    [PaColdPointer]::Move($at)
+    Confirm-Condition {
+        $actual=[PaColdPointer]::Cursor()
+        [Math]::Abs($actual.X-$at.X) -le 2 -and [Math]::Abs($actual.Y-$at.Y) -le 2 -and
+            [PaColdPointer]::WindowFromPoint($actual) -eq $Work -and [PaColdPointer]::Hint($Id,$Work,$actual) -eq 2
+    } 'Pointer did not reach the selected real Workbench title strip'
+    if([PaColdPointer]::Held()){throw 'Mouse not neutral at the exposed title'}
+    [PaColdPointer]::Button($true)
+    try{Start-Sleep -Milliseconds 40}finally{[PaColdPointer]::Button($false)}
+    Confirm-Condition { ![PaColdPointer]::Held() -and [PaColdPointer]::GetForegroundWindow() -eq $Work } 'Actual exposed Workbench caption did not activate management'
+    Note "NOTES WORKBENCH CAPTION: native exposed title owned, HTCAPTION=2, actual click foreground; midpoint-covered=$([PaColdPointer]::WindowFromPoint($middle) -ne $Work)"
+}
+
 function Test-NotesIndentAndPurge([string]$Exe){
     $fx=New-Fixture 'candidate-notes-indent-purge' $false
     $workspace=Join-Path $fx.folder 'workspace'
@@ -2606,10 +2634,7 @@ function Test-NotesIndentAndPurge([string]$Exe){
         $complete=$prefix+'1. [ ] task'+$nl+'2. [ ] '
         Confirm-Condition { (Notes-Durable $id $paper) -and [PaColdPointer]::ReadNotesFixture($doc) -ceq $complete } 'Task auto-numbering lost its trailing space'
         Note 'NOTES INDENT PASS: actual multiline CRLF Tab/Shift+Tab + one-step undo, four-space setting live, literal U+0009 after restart, postfix 1. [] and continued unchecked item exact trailing space.'
-        # The normal Workbench title area is outside the paper's frame.
-        # Click the actual native caption first rather than force activation.
-        [PaColdPointer]::Click($id,$work,'top-caption',2)
-        Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $work } 'Actual Workbench caption did not activate management'
+        Activate-NotesWorkbench $id $work
         Click-AccessibleControl $id $work '便签'
         Click-AccessibleControl $id $work '分组和回收区'
         Click-AccessibleControl $id $work '回收区'
@@ -2660,8 +2685,7 @@ function Test-NotesIndentAndPurge([string]$Exe){
         Notes-Hotkey
         $null=Wait-Owned $app 'PA Work Tools · 便签工具栏' $false $true
         $null=Wait-Owned $app 'PA Work Tools · 独立便签' $false $true
-        [PaColdPointer]::Click($id,$work,'top-caption',2)
-        Confirm-Condition { [PaColdPointer]::GetForegroundWindow() -eq $work } 'Restart Workbench caption did not activate'
+        Activate-NotesWorkbench $id $work
         Click-AccessibleControl $id $work '便签'
         Click-AccessibleControl $id $work '分组和回收区'
         Click-AccessibleControl $id $work '回收区'
