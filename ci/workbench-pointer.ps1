@@ -2643,16 +2643,33 @@ function Test-NotesIndentAndPurge([string]$Exe){
         Click-AccessibleControl $id $work '永久删除选中便签'
         Confirm-Condition { $null -ne (Find-AccessibleControl $work '确认永久删除 2 张') } 'Explicit exact-count second confirmation absent'
         Click-AccessibleControl $id $work '取消永久删除'
+        Confirm-Condition {
+            $null -eq (Find-AccessibleControl $work '确认永久删除 2 张') -and
+                $null -ne (Find-AccessibleControl $work '☑ Purge A' $true) -and
+                $null -ne (Find-AccessibleControl $work '☑ Purge B' $true)
+        } 'Canceled confirmation did not disappear while retaining the two explicit choices'
         if(!(Test-Path (Join-Path $drafts "$a.md")) -or !(Test-Path (Join-Path $drafts "$b.md"))){throw 'Canceled confirmation deleted a document'}
         Click-AccessibleControl $id $work '永久删除选中便签'
+        Confirm-Condition { $null -ne (Find-AccessibleControl $work '确认永久删除 2 张') } 'Second request did not paint a new exact-count confirmation'
         $stamp=(Get-Item -LiteralPath $index).LastWriteTimeUtc
+        $stageWitness=Join-Path $appRecovery ('.pa-notes-purge-'+[Guid]::Empty.ToString()+"/$ws-$a.md")
+        Note "NOTES PURGE PRECONDITION: actual two selected after cancel; application recovery staging UTF16=$($stageWitness.Length), original index entries=4"
         Click-AccessibleControl $id $work '确认永久删除 2 张'
-        Confirm-Condition {
-            if((Get-Item -LiteralPath $index).LastWriteTimeUtc -eq $stamp){return $false}
+        try {
+            Confirm-Condition {
+                if((Get-Item -LiteralPath $index).LastWriteTimeUtc -eq $stamp){return $false}
+                $saved=[PaColdPointer]::ReadNotesFixture($index)|ConvertFrom-Json -AsHashtable
+                !$saved.notes.ContainsKey($a) -and !$saved.notes.ContainsKey($b) -and $saved.notes.ContainsKey($keep) -and $saved.notes.ContainsKey($edit) -and
+                    !(Test-Path (Join-Path $drafts "$a.md")) -and !(Test-Path (Join-Path $drafts "$b.md"))
+            } 'Confirmed selected-only purge did not commit exact index and files'
+        }finally{
+            $null=Export-CandidateTrace $id $work $fx.profile 'candidate-notes-purge' $false 0
+            $trace=Get-Content -LiteralPath (Join-Path $fx.profile 'workbench-input-ci.txt') -Raw
+            $stages=@([regex]::Matches($trace,'stage=notes-purge-[a-z-]+')|ForEach-Object {$_.Value})
             $saved=[PaColdPointer]::ReadNotesFixture($index)|ConvertFrom-Json -AsHashtable
-            !$saved.notes.ContainsKey($a) -and !$saved.notes.ContainsKey($b) -and $saved.notes.ContainsKey($keep) -and $saved.notes.ContainsKey($edit) -and
-                !(Test-Path (Join-Path $drafts "$a.md")) -and !(Test-Path (Join-Path $drafts "$b.md"))
-        } 'Confirmed selected-only purge did not commit exact index and files'
+            Note "NOTES PURGE EVIDENCE: stages=$($stages -join ','); index-stamp-changed=$((Get-Item -LiteralPath $index).LastWriteTimeUtc -ne $stamp) entries=$($saved.notes.Count) A=$($saved.notes.ContainsKey($a)) B=$($saved.notes.ContainsKey($b)) fileA=$(Test-Path (Join-Path $drafts "$a.md")) fileB=$(Test-Path (Join-Path $drafts "$b.md"))"
+        }
+        if($stages -notcontains 'stage=notes-purge-confirm-dispatched' -or $stages -notcontains 'stage=notes-purge-controller-enter' -or $stages -notcontains 'stage=notes-purge-committed'){throw 'Actual confirmed request did not traverse UI dispatch, controller and zero-residual transaction'}
         foreach($n in @($a,$b)){
             if((Test-Path (Join-Path $recovery "$n.previous.md")) -or (Test-Path (Join-Path $appRecovery "$ws-$n.md"))){throw 'Purged selected note recovery was retained'}
         }

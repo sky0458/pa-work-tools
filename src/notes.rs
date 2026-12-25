@@ -58,6 +58,10 @@ pub enum Command {
     Flush(async_channel::Sender<bool>), Resume,
 }
 
+fn purge_trace(ws:Uuid,stage:&'static str){
+    if ws.as_u128()==0x9681a67e_5e0f_4036_b7e6_2f349cb87e17&&native::fixture_opt_in(){crate::startup_trace::mark(stage);}
+}
+
 const HIDDEN:u8=0;
 const SUMMONED:u8=1;
 const MANUAL:u8=2;
@@ -696,10 +700,12 @@ impl Controller{
     }
 
     async fn purge_trash(&mut self,ws:Uuid,ids:Vec<Uuid>,cx:&mut AsyncApp)->Result<()>{
-        let Some(work)=self.ws.as_ref().filter(|w|w.catalog.id==ws&&!w.read_only)else{return Ok(());};
+        purge_trace(ws,"notes-purge-controller-enter");
+        let Some(work)=self.ws.as_ref().filter(|w|w.catalog.id==ws&&!w.read_only)else{purge_trace(ws,"notes-purge-unavailable");return Ok(());};
         let selected:std::collections::BTreeSet<_>=ids.iter().copied().collect();
         if selected.is_empty()||selected.len()!=ids.len()||!selected.iter().all(|id|
             work.catalog.notes.get(id).is_some_and(|m|m.trashed&&!m.open)){
+            purge_trace(ws,"notes-purge-selection-changed");
             self.error=Some("选择已变化；请重新选择当前回收区便签。".into());return Ok(());
         }
         // A normal trashed note has no live window. If an earlier close
@@ -710,6 +716,7 @@ impl Controller{
         for id in &selected{
             if !self.flush_writes(Some(*id),true,cx).await{
                 for id in &selected{if let Some(w)=self.windows.get(id){let _=w.update(cx,|note,_,c|note.hold_edits(false,c));}}
+                purge_trace(ws,"notes-purge-writes-incomplete");
                 self.error=Some("有选中便签的未结束写入；保留原稿，请稍后重试。".into());return Ok(());
             }
         }
@@ -721,6 +728,7 @@ impl Controller{
         }
         let Some(mut work)=self.ws.take()else{return Ok(());};
         let app=self.desk.root.clone();
+        purge_trace(ws,"notes-purge-transaction-start");
         let (work,result)=cx.background_executor().spawn(async move{
             let result=work.purge(&app,&ids);(work,result)
         }).await;
@@ -728,6 +736,7 @@ impl Controller{
         self.ws=Some(work);
         match result{
             Ok(report)=>{
+                purge_trace(ws,if report.residual{"notes-purge-committed-residual"}else{"notes-purge-committed"});
                 let mut next=self.prefs.clone();
                 if let Some(frames)=next.note_frames.get_mut(&ws){for id in &selected{frames.remove(id);}}
                 let prefs_ok=if next!=self.prefs{self.save_prefs(next,false,cx).await.is_ok()}else{true};
@@ -739,6 +748,7 @@ impl Controller{
                 // Error text is intentionally bounded to the product's
                 // own recovery guidance, never OS paths or note contents.
                 let detail=error.to_string();
+                purge_trace(ws,if detail.contains("暂存"){"notes-purge-failed-staging"}else if detail.contains("索引"){"notes-purge-failed-index"}else{"notes-purge-failed-preflight"});
                 self.error=Some(if detail.contains(".pa-notes-purge-")||detail.contains("暂存原稿"){
                     "未完成删除；原稿仍在原位或 .pa-notes-purge-* 暂存目录，请勿清理。".into()
                 }else{"未完成永久删除；索引或文件不可写，已保留原记录。".into()});

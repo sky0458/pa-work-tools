@@ -619,15 +619,17 @@ impl Flyout{
     fn request_purge(&mut self,cx:&mut Context<Self>){
         if self.data.read_only||self.filter!=Filter::Trash||self.trash_selected.is_empty(){return;}
         if let Some(ws)=self.ws(){
-            self.purge_prompt=Some((ws,self.trash_selected.iter().copied().collect()));cx.notify();
+            self.purge_prompt=Some((ws,self.trash_selected.iter().copied().collect()));
+            super::purge_trace(ws,"notes-purge-prompt");cx.notify();
         }
     }
     fn confirm_purge(&mut self,cx:&mut Context<Self>){
         let Some((ws,ids))=self.purge_prompt.take()else{return;};
         if !self.data.read_only&&self.ws()==Some(ws)&&self.filter==Filter::Trash&&
             ids==self.trash_selected.iter().copied().collect::<Vec<_>>() {
+            super::purge_trace(ws,"notes-purge-confirm-dispatched");
             self.handle.send(Command::Purge(ws,ids));
-        }
+        }else{super::purge_trace(ws,"notes-purge-confirm-rejected");}
         // A rejected transaction leaves the real trash rows selectable.
         self.trash_selected.clear();cx.notify();
     }
@@ -648,7 +650,7 @@ impl Flyout{
             area=area.child(div().flex().flex_col().gap_1().p_2().bg(rgb(0xffe7dc))
                 .child(format!("将永久删除 {} 张选中便签及其应用恢复稿，无法撤销；共享图片、其他便签和手工备份不删除。",ids.len()))
                 .child(div().flex().gap_2()
-                    .child(button("notes-purge-cancel","取消永久删除",cx,|s,_,c|{s.purge_prompt=None;c.notify();}))
+                    .child(button("notes-purge-cancel","取消永久删除",cx,|s,_,c|{if let Some((ws,_))=s.purge_prompt.take(){super::purge_trace(ws,"notes-purge-cancelled");}c.notify();}))
                     .child(button("notes-purge-confirm",format!("确认永久删除 {} 张",ids.len()),cx,|s,_,c|s.confirm_purge(c)))));
         }
         area

@@ -463,12 +463,13 @@ impl PurgeStage{
 fn move_unoccupied(from:&Path,to:&Path)->Result<()>{
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::MoveFileW;
-        let from:Vec<u16>=from.as_os_str().encode_wide().chain([0]).collect();
-        let to:Vec<u16>=to.as_os_str().encode_wide().chain([0]).collect();
+        let from=local_move_path(from)?;
+        let to=local_move_path(to)?;
         // MoveFileW never replaces an occupied destination. Both paths
         // belong to the same local parent/volume, also on rollback.
+        // The extended-length path avoids MAX_PATH even when the application
+        // has no longPathAware manifest. Do not canonicalize through links.
         if unsafe{MoveFileW(from.as_ptr(),to.as_ptr())}==0{return Err(std::io::Error::last_os_error().into());}
     }
     #[cfg(not(windows))]
@@ -478,6 +479,33 @@ fn move_unoccupied(from:&Path,to:&Path)->Result<()>{
         if let Err(e)=fs::remove_file(from){let _=fs::remove_file(to);return Err(e.into());}
     }
     Ok(())
+}
+
+/// Match Rust's local absolute filesystem path handling when calling
+/// USER32/Win32 APIs directly. In particular the application recovery name
+/// contains TWO UUIDs, and adding a staging directory can exceed MAX_PATH.
+#[cfg(windows)]
+fn local_move_path(path:&Path)->Result<Vec<u16>>{
+    use std::{ffi::OsString,os::windows::ffi::OsStrExt,path::Prefix};
+    let absolute=std::path::absolute(path)?;
+    let Some(Component::Prefix(prefix))=absolute.components().next()else{bail!("暂存路径不是本机磁盘");};
+    let wide=match prefix.kind(){
+        Prefix::VerbatimDisk(_)=>absolute.as_os_str().to_owned(),
+        Prefix::Disk(_)=>{
+            // An extended namespace does not apply legacy trailing-dot/space
+            // aliases. Refuse ambiguous input instead of moving a different
+            // file. All generated note/recovery names satisfy this.
+            ensure!(absolute.components().all(|part|match part{
+                Component::Normal(name)=>!name.encode_wide().last().is_some_and(|u|u==46||u==32),
+                _=>true,
+            }),"暂存路径含不明确的尾部点或空格");
+            let mut path=OsString::from(r"\\?\");
+            path.push(absolute.as_os_str());
+            path
+        }
+        _=>bail!("暂存路径不是本机磁盘"),
+    };
+    Ok(wide.encode_wide().chain([0]).collect())
 }
 
 fn ensure_safe_target(path: &Path) -> Result<()> {
@@ -672,6 +700,50 @@ mod tests {
         assert_eq!(fs::read(root.join(INDEX)).unwrap(),index);
         for id in ids{assert_eq!(read_note(&root,id).unwrap(),"original");}
         assert_eq!(w.catalog.notes.len(),2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn purge_long_local_recovery_paths_no_clobber_and_selected_only(){
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+        let temp=tempfile::tempdir().unwrap();
+        let base=temp.path().join("a".repeat(88)).join("b".repeat(88)).join("c".repeat(55));
+        fs::create_dir_all(&base).unwrap();
+        let original=base.join("source.md");let moved=base.join("destination.md");
+        fs::write(&original,b"synthetic").unwrap();
+        let from:Vec<u16>=original.as_os_str().encode_wide().chain([0]).collect();
+        let to:Vec<u16>=moved.as_os_str().encode_wide().chain([0]).collect();
+        assert!(from.len()>260&&to.len()>260);
+        // Observe the old API call under the runner's actual long-path
+        // policy, never rely on its failure to guarantee the new behavior.
+        let legacy=unsafe{MoveFileW(from.as_ptr(),to.as_ptr())};
+        if legacy!=0{
+            println!("NOTES PURGE LONG PATH: legacy raw Win32 unexpectedly supported this host policy ({} UTF16); new explicit path still required on 1809 policies",to.len());
+            move_unoccupied(&moved,&original).unwrap();
+        }else{
+            println!("NOTES PURGE LONG PATH: legacy raw Win32 error {:?} at {} UTF16; retained source",std::io::Error::last_os_error().raw_os_error(),to.len());
+            assert_eq!(fs::read(&original).unwrap(),b"synthetic");
+        }
+        fs::write(&moved,b"occupied").unwrap();
+        assert!(move_unoccupied(&original,&moved).is_err());
+        assert_eq!(fs::read(&original).unwrap(),b"synthetic");
+        assert_eq!(fs::read(&moved).unwrap(),b"occupied");
+        fs::remove_file(&moved).unwrap();
+        move_unoccupied(&original,&moved).unwrap();
+        assert!(!original.exists());assert_eq!(fs::read(&moved).unwrap(),b"synthetic");
+        let root=base.join("workspace");
+        let app=base.join("application");fs::create_dir(&app).unwrap();
+        let mut w=Workspace::create(root.clone()).unwrap();
+        let a=w.new_note(None).unwrap();let b=w.new_note(None).unwrap();
+        for id in [a,b]{let m=w.catalog.notes.get_mut(&id).unwrap();m.trashed=true;m.open=false;
+            save_note(&root,id,"","synthetic").unwrap();save_recovery(&app,w.catalog.id,id,"draft").unwrap();}
+        w.save_index().unwrap();
+        let ws=w.catalog.id;
+        assert_eq!(w.purge(&app,&[a]).unwrap(),PurgeReport{count:1,residual:false});
+        assert!(!note_path(&root,a).unwrap().exists());assert!(note_path(&root,b).unwrap().exists());
+        assert_eq!(pending_recovery(&app,ws,a).unwrap(),None);
+        assert_eq!(pending_recovery(&app,ws,b).unwrap().as_deref(),Some("draft"));
     }
 
     #[test]
